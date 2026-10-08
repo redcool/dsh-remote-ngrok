@@ -12,3 +12,6 @@ proxy/node_modules/
 proxy/dsh_token.txt
 /logs
 /watchdog.log
+# proxy 请求日志
+proxy/proxy.log
+proxy/sessions.json

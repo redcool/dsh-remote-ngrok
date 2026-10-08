@@ -20,9 +20,13 @@
 //      /plugins/??...&rev=<hash>；dsh 重启/升级后 rev 会变）。index 若不禁止缓存会被浏览器/边缘
 //      缓存 → 手机请求旧 rev → 404 → "Failed to load plugins"。html 分支强制回
 //      cache-control: no-store，每次都拿当前 index / 当前 rev。
+//   8. 保守的静态资源再压缩：只对内容寻址的 JS/CSS 合包缓存 br；聊天 API、JSON、SSE、错误、
+//      HEAD/Range 和不可安全转换的响应原样透传。上游 gzip/deflate 在客户端支持 br 时先异步转为 br，
+//      明文冷请求则先完整透传并后台填充缓存；热请求返回 br，避免手机首访被错误响应头或重复下载拖住。
 // 适配版本基线：@deepseek-ai/dsh 系列（dsh / dsh-client-connection / dsh-web-frontend /
-//      dsh-web-app）0.1.2-rc.1（2026-09-07 实测）。耦合点清单与 dsh 升级后的再适配指引
-//      见 dsh-remote/README.md §13（§13.4 runbook：升级后 ~10 分钟自查）。
+//      dsh-web-app）0.1.5-rc.3（2026-09-23 实测：本次再加功能 8 起因——rc.3 升级致 rev 全变，
+//      手机一次性重下 12MB 合包慢 20-30s）。耦合点清单与升级后再适配指引见 dsh-remote/
+//      README.md §13（§13.4 runbook：升级后 ~10 分钟自查）。
 // 用法：
 //   set DSH_PROXY_USER=dsh && set DSH_PROXY_PASSWORD=你的强密码
 //   set DSH_PROXY_DSH_TOKEN=当前 dsh web 的启动 token （可选；缺省读本目录 dsh_token.txt）
@@ -49,7 +53,44 @@ if (!PASSWORD) {
 const SESSION_TTL_MS = 24 * 3600 * 1000; // 24h
 
 const sessions = new Map(); // token -> expiresAt
+// 会话持久化：dsh_session 存在内存 → proxy 一重启全部手机被踢下线（401/403 → 应用转圈）。
+// 落盘 sessions.json，重启后恢复未过期会话，手机无需重新登录。
+const SESSION_FILE = path.join(__dirname, 'sessions.json');
+function persistSessions() {
+  try {
+    const now = Date.now();
+    const out = {};
+    for (const [k, exp] of sessions) if (exp > now) out[k] = exp;
+    fs.writeFileSync(SESSION_FILE, JSON.stringify(out));
+  } catch (e) {}
+}
+function loadSessions() {
+  try {
+    const raw = fs.readFileSync(SESSION_FILE, 'utf8');
+    const obj = JSON.parse(raw);
+    const now = Date.now();
+    let n = 0;
+    for (const [k, exp] of Object.entries(obj)) {
+      if (exp > now) { sessions.set(k, Number(exp)); n++; }
+    }
+    logLine('[dsh-proxy] restored ' + n + ' sessions from ' + SESSION_FILE);
+  } catch (e) { /* 首次启动无文件，正常 */ }
+}
 const proxy = httpProxy.createProxyServer({ target: TARGET, ws: true, selfHandleResponse: true });
+proxy.on("open", (proxySocket) => { if (proxySocket && typeof proxySocket.setKeepAlive === "function") proxySocket.setKeepAlive(true, 8000); });
+
+// 功能 8：brotli 内存缓存 —— key=目标/Host/URL，value=br-6 压缩后的 Buffer。
+// 12 项上限约 48 MiB，内容寻址 rev 变化时自然产生新缓存键。
+const brCache = new Map();
+
+// ---------- 请求日志（proxy.log）：排查手机卡顿/失败用 ----------
+const LOG_FILE = path.join(__dirname, 'proxy.log');
+const LOG_W = fs.createWriteStream(LOG_FILE, { flags: 'a' });
+function logLine(s) {
+  const line = '[' + new Date().toISOString().replace('T', ' ').slice(0, 23) + '] ' + s;
+  try { LOG_W.write(line + '\n'); } catch (e) {}
+  try { console.log(line); } catch (e) {}
+}
 
 // ---------- 会话 ----------
 function grantSession(res) {
@@ -61,6 +102,7 @@ function grantSession(res) {
     for (const [k, exp] of sessions) if (now > exp) sessions.delete(k);
   }
   res.setHeader('Set-Cookie', `dsh_session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`);
+  persistSessions(); // 落盘：重启后该手机会话仍有效
 }
 function sessionOk(req) {
   const m = /(?:^|;\s*)dsh_session=([^;]+)/.exec(req.headers.cookie || '');
@@ -157,6 +199,17 @@ const POLYFILL = `(function(){
         return ctrl.signal;
       };
     }
+    // iOS 16.4 < Safari 17.2 无 AbortSignal.prototype.throwIfAborted——dsh 客户端在网关 mux 路径
+    // 调用它 ~15 次，缺了必崩 → ready 永不触发 → 15s generation 超时 → “Remote stream WebSocket failed”
+    if (AbortSignal.prototype && typeof AbortSignal.prototype.throwIfAborted !== 'function') {
+      AbortSignal.prototype.throwIfAborted = function(){
+        if (this.aborted) {
+          var r = this.reason;
+          if (r !== undefined) throw r;
+          throw new DOMException('The operation was aborted.', 'AbortError');
+        }
+      };
+    }
   }
   if (typeof Promise !== 'undefined' && typeof Promise.withResolvers !== 'function') {
     Promise.withResolvers = function(){
@@ -178,6 +231,15 @@ const POLYFILL = `(function(){
     }
     if (typeof Array.prototype.at !== 'function') {
       Array.prototype.at = function(n){ n = Math.trunc(n) || 0; if (n < 0) n += this.length; return n >= 0 && n < this.length ? this[n] : undefined; };
+    }
+  }
+  // ---- Map upsert helpers (used by PDF.js 6.x; absent on iOS 16.4) ----
+  if (typeof Map !== 'undefined' && Map.prototype) {
+    if (typeof Map.prototype.getOrInsert !== 'function') {
+      Map.prototype.getOrInsert = function(key, value){ if (this.has(key)) return this.get(key); this.set(key, value); return value; };
+    }
+    if (typeof Map.prototype.getOrInsertComputed !== 'function') {
+      Map.prototype.getOrInsertComputed = function(key, callback){ if (this.has(key)) return this.get(key); var value = callback(key); this.set(key, value); return value; };
     }
   }
   // ---- ES2024 Iterator Helpers shim (iOS < 17.4 lacks global Iterator) ----
@@ -249,8 +311,37 @@ function injectPolyfill(html) {
 }
 
 // ---------- 请求处理 ----------
+function reqShort(req) {
+  const u = new URL(req.url, 'http://proxy.invalid');
+  const rev = (u.searchParams.get('rev') || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  return req.method + ' ' + u.pathname.replace(/[\r\n\t ]+/g, '').slice(0, 90) + (rev ? ' rev=' + rev : '');
+}
 const server = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://x');
+  res.__t0 = Date.now();
+  res.__tag = '';
+  const _rs = reqShort(req);
+  let responseBytes = 0;
+  const countChunk = (chunk, encoding) => {
+    if (typeof chunk === 'string') responseBytes += Buffer.byteLength(chunk, typeof encoding === 'string' ? encoding : undefined);
+    else if (Buffer.isBuffer(chunk) || ArrayBuffer.isView(chunk)) responseBytes += chunk.byteLength;
+  };
+  const originalWrite = res.write, originalEnd = res.end;
+  res.write = function(chunk, encoding, callback) { countChunk(chunk, encoding); return originalWrite.apply(this, arguments); };
+  res.end = function(chunk, encoding, callback) { countChunk(chunk, encoding); return originalEnd.apply(this, arguments); };
+  res.on('finish', () => {
+    const ms = Date.now() - res.__t0;
+    let line = res.statusCode + ' ' + _rs + ' ip=' + clientIp(req).slice(0, 14);
+    line += ' n=' + responseBytes + 'B ce=' + (res.getHeader('content-encoding') || 'identity');
+    line += ' ct=' + String(res.getHeader('content-type') || '').split(';')[0];
+    if (res.__tag) line += ' ' + res.__tag;
+    if (ms >= 3000) line += ' SLOW=' + (ms / 1000).toFixed(1) + 's';
+    line += ' ' + ms + 'ms';
+    logLine(line);
+  });
+  res.on('close', () => {
+    if (!res.writableEnded) logLine('ABORT ' + _rs + ' ip=' + clientIp(req).slice(0, 14) + ' stopped=' + (Date.now() - res.__t0) + 'ms n=' + (res.socket ? res.socket.bytesWritten : 0) + 'B');
+  });
 
   // 登录提交
   if (u.pathname === '/__login' && req.method === 'POST') {
@@ -282,10 +373,12 @@ const server = http.createServer((req, res) => {
   if (!authed) {
     const accept = req.headers.accept || '';
     if (accept.includes('text/html') || u.pathname === '/') {
+      res.__tag = 'noauth';
       res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(LOGIN_HTML);
       return;
     }
+    res.__tag = 'noauth';
     res.writeHead(401, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'unauthorized' }));
     return;
@@ -293,6 +386,8 @@ const server = http.createServer((req, res) => {
 
   // 已认证 → 转发；剥离 Origin：让 fence 走"无 Origin → 放行"分支（Host 白名单校验仍在）
   delete req.headers.origin;
+  // 客户端原始 Accept-Encoding（功能 8 brotli 判断用；静态资源不外剥，非静态被剥，先留存）
+  req._clientAE = String(req.headers['accept-encoding'] || '');
   // 压缩策略：仅 HTML 页面请求剥离 Accept-Encoding（polyfill 注入依赖明文 HTML，压缩流注入
   // 会损坏响应——手机端即表现为连接中断/超时）。静态资源（JS/CSS/字体/图等）保留
   // Accept-Encoding，让 dsh 上游 gzip/br 压缩（实测 740KB→~210KB，约 -72%）后原样透传，
@@ -308,6 +403,136 @@ const server = http.createServer((req, res) => {
   });
 });
 
+// ---------- 功能 8：保守的静态资源 brotli 缓存 ----------
+// 只处理内容寻址的 JS/CSS 合包；聊天 API、JSON、SSE、错误和 Range 不进入缓存。
+const BR_MAX_INPUT = 24 * 1024 * 1024;
+const BR_MAX_OUTPUT = 4 * 1024 * 1024;
+const brInflight = new Set();
+function brKey(req) { return JSON.stringify([TARGET, req.headers.host || "", req.url]); }
+function versionedStatic(req) {
+  const u = new URL(req.url, "http://proxy.invalid");
+  const plugin = u.pathname === "/plugins/" && req.url.startsWith("/plugins/??") && /^[a-zA-Z0-9_-]+$/.test(u.searchParams.get("rev") || "");
+  const asset = /^\/assets\/[^/]+-[a-zA-Z0-9_-]{8,}\.(?:js|css)$/.test(u.pathname);
+  return plugin || asset;
+}
+function wantsBrotli(proxyRes, req) {
+  if (req.method !== "GET" || proxyRes.statusCode !== 200 || req.headers.range || !versionedStatic(req)) return false;
+  const br = String(req._clientAE || "").split(",").map(x => x.trim()).find(x => /^br(?:\s*;|$)/i.test(x));
+  if (!br) return false;
+  const q = /;\s*q\s*=\s*([0-9.]+)/i.exec(br);
+  if (q && !(Number(q[1]) > 0)) return false;
+  const h = proxyRes.headers;
+  if (!/^(?:text|application)\/(?:javascript|x-javascript|css)(?:;|$)/i.test(h["content-type"] || "")) return false;
+  if (h["set-cookie"] || h["content-range"] || /\b(?:private|no-store|no-cache|no-transform)\b/i.test(h["cache-control"] || "")) return false;
+  if (String(h.vary || "").split(",").some(x => x.trim() && x.trim().toLowerCase() !== "accept-encoding")) return false;
+  const encoding = String(h["content-encoding"] || "").toLowerCase();
+  if (encoding && encoding !== "identity" && encoding !== "gzip" && encoding !== "x-gzip" && encoding !== "deflate") return false;
+  const length = Number(h["content-length"]);
+  return h["content-length"] === undefined || (length >= 32768 && length <= BR_MAX_INPUT);
+}
+function withVary(headers) {
+  const h = Object.assign({}, headers);
+  const vary = String(h.vary || "");
+  if (!/(^|,\s*)accept-encoding(\s*,|$)/i.test(vary)) h.vary = vary ? vary + ", Accept-Encoding" : "Accept-Encoding";
+  return h;
+}
+function originalHeaders(headers, bodyLength) {
+  const h = Object.assign({}, headers);
+  delete h.connection; delete h["transfer-encoding"];
+  if (bodyLength !== undefined) h["content-length"] = String(bodyLength);
+  return h;
+}
+function encodedHeaders(headers, size) {
+  const h = withVary(headers);
+  for (const name of ["content-length", "transfer-encoding", "connection", "content-encoding", "etag", "content-md5", "digest", "content-digest", "accept-ranges"]) delete h[name];
+  h["content-encoding"] = "br"; h["content-length"] = String(size);
+  return h;
+}
+function storeBrotli(key, out, owner) {
+  if (!owner) return;
+  brInflight.delete(key);
+  if (!out || out.length > BR_MAX_OUTPUT) return;
+  if (brCache.size >= 12) brCache.delete(brCache.keys().next().value);
+  brCache.set(key, out);
+  logLine("[dsh-proxy] brotli cached " + key.slice(0, 50) + "... -> " + (out.length / 1048576).toFixed(2) + "MB");
+}
+function decodeEncoding(body, encoding, callback) {
+  if (!encoding || encoding === "identity") return callback(null, body);
+  const fn = encoding === "gzip" || encoding === "x-gzip" ? zlib.gunzip : zlib.inflate;
+  fn(body, { maxOutputLength: BR_MAX_INPUT }, callback);
+}
+function sendOriginal(res, proxyRes, body) {
+  res.writeHead(proxyRes.statusCode, originalHeaders(proxyRes.headers, body.length));
+  res.end(body);
+}
+function serveBrotli(proxyRes, req, res) {
+  const key = brKey(req), cached = brCache.get(key);
+  if (cached) {
+    res.__tag = (res.__tag || '') + ' br-hit';
+    res.writeHead(proxyRes.statusCode, encodedHeaders(proxyRes.headers, cached.length));
+    res.end(cached);
+    proxyRes.on('error', () => {}); proxyRes.resume();
+    return;
+  }
+  let owns = !brInflight.has(key) && brInflight.size < 2;
+  if (owns) brInflight.add(key);
+  let stopped = false, passthrough = false, chunks = [], bytes = 0;
+  const release = () => { if (owns) { brInflight.delete(key); owns = false; } };
+  const finish = out => { if (owns) { owns = false; storeBrotli(key, out, true); } };
+  const stop = () => { stopped = true; chunks = []; release(); res.destroy(); };
+  proxyRes.on('error', stop); proxyRes.on('aborted', stop);
+  proxyRes.on('close', () => { if (!proxyRes.readableEnded) stop(); });
+  res.on('close', () => { if (!res.writableFinished) { stopped = true; chunks = []; release(); proxyRes.destroy(); } });
+  const encoding = String(proxyRes.headers['content-encoding'] || '').toLowerCase();
+  if (!encoding || encoding === 'identity' || !owns) {
+    // 并发转码槽满或重复请求原样透传；明文只在预算内后台填缓存。
+    res.__tag = (res.__tag || '') + ' br-miss';
+    const h = withVary(proxyRes.headers); delete h.connection;
+    if (h['transfer-encoding']) delete h['content-length'];
+    res.writeHead(proxyRes.statusCode, h);
+    proxyRes.on('data', chunk => {
+      if (!owns) return;
+      bytes += chunk.length;
+      if (bytes > BR_MAX_INPUT) { chunks = []; release(); } else chunks.push(chunk);
+    });
+    proxyRes.on('end', () => {
+      if (!owns || stopped) return;
+      const plain = Buffer.concat(chunks); chunks = [];
+      zlib.brotliCompress(plain, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 6 } }, (err, out) => {
+        if (!stopped) finish(err ? null : out);
+      });
+    });
+    proxyRes.pipe(res);
+    return;
+  }
+  res.__tag = (res.__tag || '') + ' br-transcode';
+  const onData = chunk => {
+    bytes += chunk.length;
+    chunks.push(chunk);
+    if (bytes <= BR_MAX_INPUT) return;
+    // 未知长度越界时完整转发已读前缀 + 剩余流；绝不能截断后伪装成功。
+    passthrough = true; release(); proxyRes.pause(); proxyRes.removeListener('data', onData);
+    res.writeHead(proxyRes.statusCode, originalHeaders(proxyRes.headers));
+    const prefix = Buffer.concat(chunks); chunks = [];
+    const startPipe = () => { if (!stopped) proxyRes.pipe(res); };
+    if (res.write(prefix)) startPipe(); else res.once('drain', startPipe);
+  };
+  proxyRes.on('data', onData);
+  proxyRes.on('end', () => {
+    if (passthrough || stopped) return;
+    const body = Buffer.concat(chunks); chunks = [];
+    decodeEncoding(body, encoding, (decodeErr, plain) => {
+      if (stopped) return;
+      if (decodeErr) { release(); sendOriginal(res, proxyRes, body); return; }
+      zlib.brotliCompress(plain, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 6 } }, (err, out) => {
+        if (stopped) return;
+        if (err || !out || out.length > BR_MAX_OUTPUT) { release(); sendOriginal(res, proxyRes, body); return; }
+        res.writeHead(proxyRes.statusCode, encodedHeaders(proxyRes.headers, out.length));
+        res.end(out); finish(out);
+      });
+    });
+  });
+}
 // 拦截响应做 polyfill 注入（selfHandleResponse:true 后由本处理器统一回写）
 proxy.on('proxyRes', (proxyRes, req, res) => {
   // 功能 5：dsh web 返回 "authentication required"（401，缺浏览器会话）且客户端已过本 proxy 认证
@@ -320,15 +545,17 @@ proxy.on('proxyRes', (proxyRes, req, res) => {
       const dshToken = loadDshToken();
       if (dshToken) {
         proxyRes.resume(); // 排空上游 401 响应体
+        res.__tag += ' heal';
         res.writeHead(302, { 'cache-control': 'no-store', location: '/?token=' + encodeURIComponent(dshToken) });
         res.end();
-        console.log('[dsh-proxy] redirect to dsh token exchange (authority=' + String(req.headers.host) + ')');
+        logLine('[dsh-proxy] redirect to dsh token exchange (authority=' + String(req.headers.host) + ')');
         return;
       }
     }
   }
   const ct = proxyRes.headers['content-type'] || '';
   if (ct.includes('text/html')) {
+    if (res.__tag) res.__tag += ' html'; else res.__tag = ' html';
     const chunks = [];
     proxyRes.on('data', (c) => chunks.push(c));
     proxyRes.on('end', () => {
@@ -363,7 +590,13 @@ proxy.on('proxyRes', (proxyRes, req, res) => {
     proxyRes.on('error', (e) => {               // 上游读流异常：兜底关连接，防挂起
       res.destroy();
     });
+  } else if (wantsBrotli(proxyRes, req)) {
+    // 功能 8：客户端支持 br 且为大型文本资源 → brotli-11 再压缩（按 rev URL 内存缓存）
+    serveBrotli(proxyRes, req, res);
   } else {
+    if (req.method === 'GET' && !proxyRes.headers['cache-control'] && /\.(?:js|mjs|cjs|css|woff2?|ttf|svg|png|jpe?g|gif|ico|webmanifest|map)(?:[?,&]|$)/i.test(req.url)) {
+      proxyRes.headers['cache-control'] = 'public, max-age=86400';
+    }
     res.writeHead(proxyRes.statusCode, proxyRes.headers);
     proxyRes.pipe(res);
     proxyRes.on('error', (e) => res.destroy());
@@ -372,17 +605,28 @@ proxy.on('proxyRes', (proxyRes, req, res) => {
 
 // WebSocket 转发（握手带 cookie → 通过；无 cookie → 403 应用层拒绝，不弹 basic 框）
 server.on('upgrade', (req, socket, head) => {
+  const us = Date.now(); const uip = clientIp(req).slice(0, 14); const uu = req.url.slice(0, 60);
   if (!sessionOk(req)) {
     socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
     socket.destroy();
+    logLine('WS-403 ' + uu + ' ip=' + uip);
     return;
   }
   delete req.headers.origin; // 同正文转发：剥 Origin，避免 fence 误拦
   proxy.ws(req, socket, head, { target: TARGET }, (err) => {
-    socket.destroy();
+    socket.destroy(); logLine('WS-ERR ' + uu + ' ip=' + uip + ' ' + (err && err.message));
+  });
+  // 不向原始 WebSocket TCP 流直接插入 0x89 ping：proxySocket.pipe(socket) 可能正处于帧体中，插入会破坏帧边界。
+  // 使用 TCP keepalive 只能探测半连接，不伪造 WebSocket 帧；应用层心跳由 dsh 自身协议负责。
+  if (typeof socket.setKeepAlive === "function") socket.setKeepAlive(true, 8000);
+  socket.on('close', () => {
+    logLine('WS-END ' + uu + ' ip=' + uip + ' ' + (Date.now() - us) + 'ms');
   });
 });
 
+loadSessions();
+setInterval(persistSessions, 60000); // 周期性落盘（过期项在 persistSessions 内被裁剪）
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[dsh-proxy] listening on http://127.0.0.1:${PORT} -> ${TARGET}`);
+  logLine(`[dsh-proxy] listening on http://127.0.0.1:${PORT} -> ${TARGET} (PID ${process.pid})`);
+  // 静态缓存惰性填充；不在启动时额外进行认证或整包下载。
 });

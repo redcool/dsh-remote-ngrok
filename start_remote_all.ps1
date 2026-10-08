@@ -127,16 +127,24 @@ function _Dsh-Line([string]$line) {
 
 # ① dsh-proxy（3200：cookie 会话认证 + iOS polyfill + Origin 剥离 + dsh token 换票——手机能用的关键层）
 # 2026-09-07：与 dsh web 同理，proxy 也强制重启——保证最新代理代码生效（proxy/dsh_token.txt 每请求读取，token 变化无需重启）
+# 2026-09-23：杀旧进程后【轮询等待 3200 真正释放】再启动，避免旧 node 未退出 → 新进程 EADDRINUSE 秒退（proxy 空转）
 $proxyConn = Get-NetTCPConnection -LocalPort 3200 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($proxyConn) {
   Stop-Process -Id $proxyConn.OwningProcess -Force -ErrorAction SilentlyContinue
-  Start-Sleep -Seconds 2
-  Write-Host "[*] 已停旧 proxy（强制重启：3200 旧进程 PID $($proxyConn.OwningProcess)）"
+  Write-Host "[*] 已停旧 proxy（强制重启：3200 旧进程 PID $($proxyConn.OwningProcess)），等待端口释放..."
+  for ($i = 0; $i -lt 16; $i++) {
+    Start-Sleep -Milliseconds 500
+    if (-not (Test-PortListen 3200)) { break }
+  }
 }
 Write-Host "[*] 启动 dsh-proxy（3200）..."
 Start-Process -FilePath "node" -ArgumentList "server.js" -WorkingDirectory $proxyDir -WindowStyle Hidden
-Start-Sleep -Seconds 3
-if (Test-PortListen 3200) { Write-Host "[+] proxy 3200 在线" } else { Write-Host "[!] proxy 启动失败（查 DSH_PROXY_PASSWORD 环境变量 / proxy/node_modules）" -ForegroundColor Red }
+$up = $false
+for ($i = 0; $i -lt 20; $i++) {
+  Start-Sleep -Milliseconds 500
+  if (Test-PortListen 3200) { $up = $true; break }
+}
+if ($up) { Write-Host "[+] proxy 3200 在线" } else { Write-Host "[!] proxy 启动失败（查 DSH_PROXY_USER/PASSWORD 环境变量 / proxy/node_modules / proxy 目录）" -ForegroundColor Red }
 
 # ② ngrok（→3200！不要直连 3080——绕过 proxy 手机会崩）
 if (Test-PortListen 4040) {
