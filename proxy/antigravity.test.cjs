@@ -555,3 +555,248 @@ test('loadTranscriptMessages sorts interleaved desktop and CLI turns strictly by
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('fs-explorer blocks path traversal, browses host dirs, and moves deleted files to .trash', () => {
+  const fsExplorer = require('./fs-explorer');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-fs-unit-'));
+  const subDir = path.join(tmpDir, 'docs');
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.writeFileSync(path.join(subDir, 'readme.md'), '# Hello\n', 'utf8');
+
+  // 1. 路径穿越拦截
+  assert.throws(
+    () => fsExplorer.resolveSafePath(tmpDir, '../outside.txt'),
+    (err) => err && err.statusCode === 403
+  );
+  assert.throws(
+    () => fsExplorer.resolveSafePath(tmpDir, 'docs/../../outside.txt'),
+    (err) => err && err.statusCode === 403
+  );
+
+  // 2. 宿主机目录浏览（Windows 空路径返回盘符；指定目录返回子目录与上级）
+  const rootBrowse = fsExplorer.browseHostDirectories('');
+  assert.ok(Array.isArray(rootBrowse.entries) && rootBrowse.entries.length > 0);
+  const subBrowse = fsExplorer.browseHostDirectories(tmpDir);
+  assert.equal(path.resolve(subBrowse.current), path.resolve(tmpDir));
+  assert.ok(subBrowse.entries.some((e) => e.name === 'docs'));
+
+  // 3. 安全删除移入 .trash，绝不永久删除
+  const trashed = fsExplorer.trashWorkspaceEntry(tmpDir, 'docs/readme.md');
+  assert.equal(trashed.ok, true);
+  assert.equal(fs.existsSync(path.join(subDir, 'readme.md')), false);
+  assert.ok(trashed.trashRelPath.startsWith('.trash/'));
+  assert.equal(fs.existsSync(path.join(tmpDir, trashed.trashRelPath)), true);
+  assert.equal(fs.readFileSync(path.join(tmpDir, trashed.trashRelPath), 'utf8'), '# Hello\n');
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('adapter workspace APIs add/remove projects cleanly and preserve unrelated config keys', async () => {
+  const { Readable } = require('node:stream');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ws-api-'));
+  const cfgFile = path.join(tmpDir, 'config.json');
+  const existingDir = path.join(tmpDir, 'ExistingProj');
+  const newDir = path.join(tmpDir, 'NewSub', '测试项目');
+  fs.mkdirSync(existingDir, { recursive: true });
+
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    ngrok_token: 'SECRET_TOKEN_KEEP',
+    proxy_password: 'SECRET_PASS_KEEP',
+    antigravity: {
+      projects: [{ id: 'openGamePrj', name: 'openGamePrj 根目录', cwd: existingDir }],
+    },
+  }, null, 2));
+
+  const adapter = createAntigravityAdapter({ configFile: cfgFile, disablePersistence: true });
+
+  async function callApi(method, url, body) {
+    const req = body !== undefined ? Readable.from([JSON.stringify(body)]) : Readable.from([]);
+    req.method = method;
+    req.url = url;
+    let status = 0;
+    const chunks = [];
+    await adapter.handleRequest(req, {
+      writeHead(code) { status = code; },
+      end(chunk) { if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk))); },
+    });
+    const buf = Buffer.concat(chunks);
+    return { status, buf, json: () => JSON.parse(buf.toString('utf8')) };
+  }
+
+  // 宿主机目录浏览接口
+  const br = await callApi('GET', '/ag/api/fs/browse?path=' + encodeURIComponent(tmpDir));
+  assert.equal(br.status, 200);
+  assert.ok(br.json().entries.some((e) => e.name === 'ExistingProj'));
+
+  // 不存在的目录未勾选 createIfMissing 时应返回 400
+  const badAdd = await callApi('POST', '/ag/api/projects', { cwd: newDir, name: '新测试区' });
+  assert.equal(badAdd.status, 400);
+
+  // 勾选 createIfMissing 后自动创建目录并写入 config.json，且插入到 openGamePrj 之前
+  const okAdd = await callApi('POST', '/ag/api/projects', {
+    cwd: newDir,
+    name: '新测试区',
+    createIfMissing: true,
+  });
+  assert.equal(okAdd.status, 201);
+  const addedId = okAdd.json().project.id;
+  assert.match(addedId, /^ws_[0-9a-f]{6}$/);
+  assert.equal(fs.existsSync(newDir), true);
+  assert.equal(okAdd.json().projects[0].id, addedId);
+  assert.equal(okAdd.json().projects[1].id, 'openGamePrj');
+
+  // 验证 config.json 中原有密钥字段未被破坏
+  const savedCfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+  assert.equal(savedCfg.ngrok_token, 'SECRET_TOKEN_KEEP');
+  assert.equal(savedCfg.proxy_password, 'SECRET_PASS_KEEP');
+
+  // 重复 ID 返回 409
+  const dupAdd = await callApi('POST', '/ag/api/projects', { id: addedId, cwd: newDir });
+  assert.equal(dupAdd.status, 409);
+
+  // 移除工作区只移出 config，不删硬盘目录
+  const delRes = await callApi('DELETE', '/ag/api/projects/' + addedId);
+  assert.equal(delRes.status, 200);
+  assert.equal(fs.existsSync(newDir), true);
+  assert.equal(delRes.json().projects.some((p) => p.id === addedId), false);
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('adapter session file tree, preview, edit conflict detection, create, rename, and trash APIs work end-to-end', async () => {
+  const { Readable } = require('node:stream');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-files-api-'));
+  const projDir = path.join(tmpDir, 'proj');
+  const extraDir = path.join(tmpDir, 'assets');
+  fs.mkdirSync(path.join(projDir, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(projDir, 'node_modules', 'pkg'), { recursive: true });
+  fs.mkdirSync(extraDir, { recursive: true });
+
+  fs.writeFileSync(path.join(projDir, 'README.md'), '# 项目说明\n初始内容', 'utf8');
+  fs.writeFileSync(path.join(projDir, 'src', 'app.js'), 'console.log(1);\n', 'utf8');
+  fs.writeFileSync(path.join(projDir, 'logo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]));
+  fs.writeFileSync(path.join(projDir, 'data.bin'), Buffer.from([1, 2, 0, 3, 4]));
+
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      extra_dirs: [extraDir],
+      projects: [{ id: 'Demo', name: '演示工程', cwd: projDir }],
+    },
+  }));
+
+  const adapter = createAntigravityAdapter({ configFile: cfgFile, disablePersistence: true });
+  const s = adapter._internal.createSession({ projectId: 'Demo', title: '自定义标题会话' });
+  assert.equal(s.title, '自定义标题会话');
+
+  async function callApi(method, url, body) {
+    const req = body !== undefined ? Readable.from([JSON.stringify(body)]) : Readable.from([]);
+    req.method = method;
+    req.url = url;
+    let status = 0;
+    const chunks = [];
+    await adapter.handleRequest(req, {
+      writeHead(code) { status = code; },
+      end(chunk) { if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk))); },
+    });
+    const buf = Buffer.concat(chunks);
+    return { status, buf, json: () => JSON.parse(buf.toString('utf8')) };
+  }
+
+  // 1. roots 返回当前工作区 + extra_dirs
+  const rootsRes = await callApi('GET', '/ag/api/sessions/' + s.id + '/files/roots');
+  assert.equal(rootsRes.status, 200);
+  assert.equal(rootsRes.json().roots.length, 2);
+
+  // 2. tree 默认过滤 node_modules；showHidden=1 时可见
+  const tree1 = await callApi('GET', '/ag/api/sessions/' + s.id + '/files/tree?root=0');
+  assert.equal(tree1.status, 200);
+  assert.equal(tree1.json().entries.some((e) => e.name === 'node_modules'), false);
+  assert.ok(tree1.json().entries.some((e) => e.name === 'src' && e.isDir));
+
+  const tree2 = await callApi('GET', '/ag/api/sessions/' + s.id + '/files/tree?root=0&showHidden=1');
+  assert.equal(tree2.json().entries.some((e) => e.name === 'node_modules'), true);
+
+  // 3. 读取 Markdown、图片、二进制文件
+  const mdRes = await callApi('GET', '/ag/api/sessions/' + s.id + '/files/content?root=0&path=README.md');
+  assert.equal(mdRes.status, 200);
+  const mdData = mdRes.json();
+  assert.equal(mdData.kind, 'text');
+  assert.equal(mdData.isMarkdown, true);
+  assert.equal(mdData.editable, true);
+
+  const imgRes = await callApi('GET', '/ag/api/sessions/' + s.id + '/files/content?root=0&path=logo.png');
+  assert.equal(imgRes.json().kind, 'image');
+  assert.ok(imgRes.json().rawUrl.includes('/files/raw?'));
+  const rawImg = await callApi('GET', imgRes.json().rawUrl);
+  assert.equal(rawImg.status, 200);
+  assert.equal(rawImg.buf[0], 0x89);
+
+  const binRes = await callApi('GET', '/ag/api/sessions/' + s.id + '/files/content?root=0&path=data.bin');
+  assert.equal(binRes.json().kind, 'binary');
+  assert.equal(binRes.json().editable, false);
+
+  // 4. 保存 + mtime 乐观锁冲突检测 + force 覆盖
+  const save1 = await callApi('PUT', '/ag/api/sessions/' + s.id + '/files/content', {
+    root: 0,
+    path: 'README.md',
+    content: '# 项目说明\n已修改',
+    expectedMtimeMs: mdData.mtimeMs,
+  });
+  assert.equal(save1.status, 200);
+  assert.equal(fs.readFileSync(path.join(projDir, 'README.md'), 'utf8'), '# 项目说明\n已修改');
+
+  // 模拟过期 expectedMtimeMs（相差超过 500ms）触发 409 CONFLICT
+  const conflict = await callApi('PUT', '/ag/api/sessions/' + s.id + '/files/content', {
+    root: 0,
+    path: 'README.md',
+    content: '# 冲突覆盖',
+    expectedMtimeMs: save1.json().mtimeMs - 5000,
+  });
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.json().code, 'CONFLICT');
+
+  const forced = await callApi('PUT', '/ag/api/sessions/' + s.id + '/files/content', {
+    root: 0,
+    path: 'README.md',
+    content: '# 强制覆盖成功',
+    expectedMtimeMs: save1.json().mtimeMs - 5000,
+    force: true,
+  });
+  assert.equal(forced.status, 200);
+  assert.equal(fs.readFileSync(path.join(projDir, 'README.md'), 'utf8'), '# 强制覆盖成功');
+
+  // 5. 新建文件（不覆盖同名）、重命名、移入 .trash
+  const mkFile = await callApi('POST', '/ag/api/sessions/' + s.id + '/files/create', {
+    root: 0,
+    path: 'src/notes.md',
+    type: 'file',
+  });
+  assert.equal(mkFile.status, 201);
+  const mkDup = await callApi('POST', '/ag/api/sessions/' + s.id + '/files/create', {
+    root: 0,
+    path: 'src/notes.md',
+    type: 'file',
+  });
+  assert.equal(mkDup.status, 409);
+
+  const ren = await callApi('POST', '/ag/api/sessions/' + s.id + '/files/rename', {
+    root: 0,
+    path: 'src/notes.md',
+    newName: 'todo.md',
+  });
+  assert.equal(ren.status, 200);
+  assert.equal(ren.json().relPath, 'src/todo.md');
+
+  const tr = await callApi('POST', '/ag/api/sessions/' + s.id + '/files/trash', {
+    root: 0,
+    path: 'src/todo.md',
+  });
+  assert.equal(tr.status, 200);
+  assert.ok(tr.json().trashRelPath.startsWith('.trash/'));
+  assert.equal(fs.existsSync(path.join(projDir, tr.json().trashRelPath)), true);
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

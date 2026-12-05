@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const { URL } = require('url');
 const bus = require('./bus');
+const fsExplorer = require('./fs-explorer');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const CONFIG_FILE = path.join(ROOT_DIR, 'config.json');
@@ -398,6 +399,120 @@ function createAntigravityAdapter(options) {
     } catch (e) {
       return cachedConfig || {};
     }
+  }
+
+  function mutateAntigravityConfig(mutator) {
+    let full = {};
+    try {
+      if (fs.existsSync(configFile)) {
+        full = JSON.parse(fs.readFileSync(configFile, 'utf8')) || {};
+      }
+    } catch (e) {
+      throw new Error('读取 config.json 失败：' + e.message);
+    }
+    if (!full.antigravity || typeof full.antigravity !== 'object') full.antigravity = {};
+    if (!Array.isArray(full.antigravity.projects)) full.antigravity.projects = [];
+    const result = mutator(full.antigravity);
+    fs.writeFileSync(configFile, JSON.stringify(full, null, 4), 'utf8');
+    cachedConfig = full.antigravity;
+    cachedConfigMtime = -1;
+    return result;
+  }
+
+  function addWorkspaceProject(params) {
+    const rawCwd = String((params && params.cwd) || '').trim();
+    if (!rawCwd) throw new Error('工作区目录路径不能为空');
+    const resolvedCwd = path.resolve(rawCwd);
+    const createIfMissing = Boolean(params && params.createIfMissing);
+    if (!fs.existsSync(resolvedCwd)) {
+      if (createIfMissing) {
+        fs.mkdirSync(resolvedCwd, { recursive: true });
+      } else {
+        throw new Error('目录不存在（可勾选“不存在时自动创建”）：' + resolvedCwd);
+      }
+    } else if (!fs.statSync(resolvedCwd).isDirectory()) {
+      throw new Error('指定路径不是目录：' + resolvedCwd);
+    }
+
+    const baseName = path.basename(resolvedCwd) || 'workspace';
+    const rawId = String((params && params.id) || '').trim() || baseName;
+    const id = rawId.replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48) || ('ws_' + crypto.randomBytes(3).toString('hex'));
+    const name = String((params && params.name) || '').trim() || baseName;
+    const syncFile = String((params && params.syncFile) || '').trim();
+    const aliases = Array.isArray(params && params.aliases)
+      ? params.aliases.map((x) => String(x || '').trim()).filter(Boolean)
+      : [];
+
+    const entry = { id, name, cwd: resolvedCwd };
+    if (aliases.length) entry.aliases = aliases;
+    if (syncFile) entry.sync_file = path.resolve(syncFile);
+
+    mutateAntigravityConfig((ag) => {
+      if (ag.projects.some((p) => p && String(p.id).toLowerCase() === id.toLowerCase())) {
+        const err = new Error('工作区 ID 已存在：' + id);
+        err.statusCode = 409;
+        throw err;
+      }
+      // 插入到 openGamePrj 根目录之前，便于快速访问
+      const rootIdx = ag.projects.findIndex((p) => p && String(p.id).toLowerCase() === 'opengameprj');
+      if (rootIdx >= 0) ag.projects.splice(rootIdx, 0, entry);
+      else ag.projects.push(entry);
+    });
+    log('[ag] added workspace project: ' + id + ' -> ' + resolvedCwd);
+    return getProjects().find((p) => p.id === id) || entry;
+  }
+
+  function removeWorkspaceProject(id) {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) throw new Error('工作区 ID 不能为空');
+    let removed = false;
+    mutateAntigravityConfig((ag) => {
+      const before = ag.projects.length;
+      ag.projects = ag.projects.filter((p) => !p || p.id !== cleanId);
+      removed = ag.projects.length < before;
+    });
+    if (!removed) {
+      const err = new Error('未找到工作区：' + cleanId);
+      err.statusCode = 404;
+      throw err;
+    }
+    log('[ag] removed workspace project: ' + cleanId);
+    return true;
+  }
+
+  function getSessionFileRoots(s) {
+    const roots = [];
+    const seen = new Set();
+    const pushRoot = (label, dirPath) => {
+      if (!dirPath) return;
+      const resolved = path.resolve(dirPath);
+      const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+      if (seen.has(key)) return;
+      try {
+        if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) return;
+      } catch (e) {
+        return;
+      }
+      seen.add(key);
+      roots.push({ index: roots.length, label, path: resolved });
+    };
+    pushRoot((s.projectName || path.basename(s.cwd)) + '（当前工作区）', s.cwd);
+    for (const d of getExtraDirs()) {
+      pushRoot(path.basename(d) || d, d);
+    }
+    return roots;
+  }
+
+  function resolveSessionFileRoot(s, rootParam) {
+    const roots = getSessionFileRoots(s);
+    const idx = Number(rootParam) || 0;
+    const picked = roots[idx] || roots[0];
+    if (!picked) {
+      const err = new Error('当前会话无可用工作区目录');
+      err.statusCode = 404;
+      throw err;
+    }
+    return picked;
   }
 
   function getExtraDirs() {
@@ -1756,6 +1871,29 @@ ${cards}
         return true;
       }
 
+      if (p === '/ag/api/projects' && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const body = await readJsonBody(req);
+        const project = addWorkspaceProject(body || {});
+        sendJson(res, 201, { ok: true, project, projects: getProjects() });
+        return true;
+      }
+
+      const projDelMatch = /^\/ag\/api\/projects\/([A-Za-z0-9_-]+)$/.exec(p);
+      if (projDelMatch && req.method === 'DELETE') {
+        res.__tag = 'ag-api';
+        removeWorkspaceProject(projDelMatch[1]);
+        sendJson(res, 200, { ok: true, projects: getProjects() });
+        return true;
+      }
+
+      if (p === '/ag/api/fs/browse' && req.method === 'GET') {
+        res.__tag = 'ag-api';
+        const dirPath = u.searchParams.get('path') || '';
+        sendJson(res, 200, fsExplorer.browseHostDirectories(dirPath));
+        return true;
+      }
+
       if (p === '/ag/api/models' && req.method === 'GET') {
         res.__tag = 'ag-api';
         const force = u.searchParams.get('refresh') === '1';
@@ -1810,6 +1948,112 @@ ${cards}
           sendUserMessage(s, body.initialPrompt);
         }
         sendJson(res, 201, { session: serializeSession(s) });
+        return true;
+      }
+
+      // 会话工作区文件树与读写接口：/ag/api/sessions/:id/files/(roots|tree|content|raw|create|rename|trash)
+      const filesMatch = /^\/ag\/api\/sessions\/([a-zA-Z0-9_-]+)\/files\/(roots|tree|content|raw|create|rename|trash)$/.exec(p);
+      if (filesMatch) {
+        const sid = filesMatch[1];
+        const fAction = filesMatch[2];
+        const s = sessions.get(sid);
+        if (!s) {
+          sendJson(res, 404, { error: '会话不存在或已删除' });
+          return true;
+        }
+
+        if (fAction === 'roots' && req.method === 'GET') {
+          res.__tag = 'ag-fs';
+          sendJson(res, 200, { roots: getSessionFileRoots(s) });
+          return true;
+        }
+
+        if (fAction === 'tree' && req.method === 'GET') {
+          res.__tag = 'ag-fs';
+          const rootObj = resolveSessionFileRoot(s, u.searchParams.get('root'));
+          const relPath = u.searchParams.get('path') || '';
+          const showHidden = u.searchParams.get('showHidden') === '1';
+          const tree = fsExplorer.listTree(rootObj.path, relPath, { showHidden });
+          sendJson(res, 200, Object.assign({ rootIndex: rootObj.index, rootLabel: rootObj.label }, tree));
+          return true;
+        }
+
+        if (fAction === 'content' && req.method === 'GET') {
+          res.__tag = 'ag-fs';
+          const rootObj = resolveSessionFileRoot(s, u.searchParams.get('root'));
+          const relPath = u.searchParams.get('path') || '';
+          const fileInfo = fsExplorer.readWorkspaceFile(rootObj.path, relPath);
+          if (fileInfo.kind === 'image') {
+            fileInfo.rawUrl = '/ag/api/sessions/' + encodeURIComponent(sid) + '/files/raw?root=' + rootObj.index + '&path=' + encodeURIComponent(fileInfo.relPath) + '&t=' + Math.floor(fileInfo.mtimeMs);
+          }
+          sendJson(res, 200, Object.assign({ rootIndex: rootObj.index }, fileInfo));
+          return true;
+        }
+
+        if (fAction === 'raw' && req.method === 'GET') {
+          res.__tag = 'ag-fs';
+          const rootObj = resolveSessionFileRoot(s, u.searchParams.get('root'));
+          const relPath = u.searchParams.get('path') || '';
+          const target = fsExplorer.resolveSafePath(rootObj.path, relPath);
+          if (!fs.existsSync(target.full) || fs.statSync(target.full).isDirectory()) {
+            sendJson(res, 404, { error: '文件不存在' });
+            return true;
+          }
+          const ext = path.extname(target.full).toLowerCase();
+          const mime = fsExplorer.IMAGE_MIMES[ext] || 'application/octet-stream';
+          const buf = fs.readFileSync(target.full);
+          res.writeHead(200, {
+            'Content-Type': mime,
+            'Content-Length': String(buf.length),
+            'Cache-Control': 'no-store',
+          });
+          res.end(buf);
+          return true;
+        }
+
+        if (fAction === 'content' && (req.method === 'PUT' || req.method === 'POST')) {
+          res.__tag = 'ag-fs';
+          const body = await readJsonBody(req, 3 * 1024 * 1024);
+          const rootObj = resolveSessionFileRoot(s, body && body.root);
+          const out = fsExplorer.writeWorkspaceFile(
+            rootObj.path,
+            body && body.path,
+            body && body.content,
+            body && body.expectedMtimeMs,
+            Boolean(body && body.force)
+          );
+          sendJson(res, 200, out);
+          return true;
+        }
+
+        if (fAction === 'create' && req.method === 'POST') {
+          res.__tag = 'ag-fs';
+          const body = await readJsonBody(req);
+          const rootObj = resolveSessionFileRoot(s, body && body.root);
+          const out = fsExplorer.createWorkspaceEntry(rootObj.path, body && body.path, body && body.type);
+          sendJson(res, 201, out);
+          return true;
+        }
+
+        if (fAction === 'rename' && req.method === 'POST') {
+          res.__tag = 'ag-fs';
+          const body = await readJsonBody(req);
+          const rootObj = resolveSessionFileRoot(s, body && body.root);
+          const out = fsExplorer.renameWorkspaceEntry(rootObj.path, body && body.path, body && body.newName);
+          sendJson(res, 200, out);
+          return true;
+        }
+
+        if (fAction === 'trash' && req.method === 'POST') {
+          res.__tag = 'ag-fs';
+          const body = await readJsonBody(req);
+          const rootObj = resolveSessionFileRoot(s, body && body.root);
+          const out = fsExplorer.trashWorkspaceEntry(rootObj.path, body && body.path);
+          sendJson(res, 200, out);
+          return true;
+        }
+
+        sendJson(res, 405, { error: '不支持的请求方法' });
         return true;
       }
 
@@ -2046,7 +2290,11 @@ ${cards}
       return true;
     } catch (err) {
       log('[ag] request error ' + p + ': ' + (err && err.message));
-      sendJson(res, 400, { error: (err && err.message) || '请求失败' });
+      const code = (err && Number(err.statusCode)) || 400;
+      const payload = { error: (err && err.message) || '请求失败' };
+      if (err && err.code) payload.code = err.code;
+      if (err && err.currentMtimeMs) payload.currentMtimeMs = err.currentMtimeMs;
+      sendJson(res, code, payload);
       return true;
     }
   }
