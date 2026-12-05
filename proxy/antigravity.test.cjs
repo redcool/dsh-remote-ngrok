@@ -437,3 +437,68 @@ test('adapter filters desktop-only update_focus tool errors and injects one-time
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('adapter merges desktop and CLI transcripts chronologically and never wipes CLI turns on reopen', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-merge-'));
+  const desktopDir = path.join(tmpDir, 'desktop');
+  const cliDir = path.join(tmpDir, 'cli');
+  const projDir = path.join(tmpDir, 'openGamePrj');
+  const convId = '44a85be7-a261-42a7-88eb-e999e3578214';
+
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.mkdirSync(path.join(desktopDir, 'conversations'), { recursive: true });
+  fs.mkdirSync(path.join(cliDir, 'conversations'), { recursive: true });
+  fs.mkdirSync(path.join(desktopDir, 'brain', convId, '.system_generated', 'logs'), { recursive: true });
+  fs.mkdirSync(path.join(cliDir, 'brain', convId, '.system_generated', 'logs'), { recursive: true });
+
+  fs.writeFileSync(path.join(desktopDir, 'conversations', convId + '.db'), Buffer.from('APP_DB'));
+  fs.writeFileSync(path.join(cliDir, 'conversations', convId + '.db'), Buffer.from('CLI_DB'));
+  fs.writeFileSync(
+    path.join(desktopDir, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl'),
+    [
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-04T13:26:00Z', content: '<USER_REQUEST>\n桌面端首条消息\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-04T13:27:00Z', content: '桌面端首条回复' }),
+    ].join('\n')
+  );
+  fs.writeFileSync(
+    path.join(cliDir, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl'),
+    [
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-05T02:29:00Z', content: '<USER_REQUEST>\n[环境说明：当前运行在 agy CLI 远程环境，不含桌面端 UI 工具 update_focus / update_steps，请勿调用这两个工具，直接使用现有工具作答。]\n\n废土世界观小说讨论\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-05T02:32:00Z', content: '已完成废土世界观与小说总纲校准' }),
+    ].join('\n')
+  );
+
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: { projects: [{ id: 'PM', name: '项目经理', cwd: projDir }] },
+  }));
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    desktopDataDir: desktopDir,
+    cliDataDir: cliDir,
+    disablePersistence: true,
+  });
+
+  // 即使通过桌面入口（source: 'app'）打开，也应合并展示桌面端 + 远程 CLI 全部历史
+  const s = adapter._internal.createSession({ projectId: 'PM', conversationId: convId, source: 'app' });
+  const texts = s.messages.map((m) => m.text);
+  assert.ok(texts.includes('桌面端首条消息'));
+  assert.ok(texts.includes('桌面端首条回复'));
+  assert.ok(texts.includes('废土世界观小说讨论'));
+  assert.ok(texts.includes('已完成废土世界观与小说总纲校准'));
+
+  // 再次点桌面入口（模拟重启后 historyLoaded=false）也不得覆盖抹掉 CLI 消息
+  s.historyLoaded = false;
+  const s2 = adapter._internal.createSession({ projectId: 'PM', conversationId: convId, source: 'app' });
+  assert.equal(s2.id, s.id);
+  assert.ok(s2.messages.some((m) => m.text === '废土世界观小说讨论'));
+
+  // 校验前端 HTML 不存在 .tag.app 与全屏 .app 容器类冲突
+  const uiHtml = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  assert.equal(uiHtml.includes('tag app'), false);
+  assert.equal(/\.app\s*\{[^}]*100vh/.test(uiHtml), false);
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

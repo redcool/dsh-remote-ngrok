@@ -163,10 +163,15 @@ function parsePbtxtTitle(raw) {
 function extractUserPromptText(raw) {
   const s = String(raw || '');
   const m = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/.exec(s);
-  if (m) return m[1].trim();
-  return s
-    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '')
-    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, '')
+  const body = m
+    ? m[1].trim()
+    : s
+        .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '')
+        .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, '')
+        .trim();
+  // 剥离远程 CLI 自动注入的环境说明前缀，保持历史消息整洁
+  return body
+    .replace(/^\[环境说明：当前运行在 agy CLI 远程环境[^\]]*\]\s*/g, '')
     .trim();
 }
 
@@ -552,53 +557,91 @@ function createAntigravityAdapter(options) {
     return '';
   }
 
+  function readSingleTranscript(tp, limit) {
+    try {
+      const compactText = fs.readFileSync(tp.compact, 'utf8');
+      let fullLines = null;
+      if (compactText.includes('"truncated_fields"') && fs.existsSync(tp.full)) {
+        try {
+          if (fs.statSync(tp.full).size <= 16 * 1024 * 1024) {
+            fullLines = fs.readFileSync(tp.full, 'utf8').split(/\r?\n/);
+          }
+        } catch (e) {}
+      }
+      return parseTranscriptJsonl(compactText, fullLines, limit || DEFAULT_HISTORY_LIMIT);
+    } catch (e) {
+      return { messages: [], totalMessages: 0, truncatedCount: 0 };
+    }
+  }
+
   function loadTranscriptMessages(convId, preferredSource, limit) {
     if (!UUID_RE.test(convId)) return { messages: [], totalMessages: 0, truncatedCount: 0, source: '' };
-    const candidates = [];
+    const maxMsgs = limit || DEFAULT_HISTORY_LIMIT;
     const cliTp = getTranscriptPaths(cliDataDir, convId);
     const appTp = getTranscriptPaths(desktopDataDir, convId);
     const cliExists = fs.existsSync(cliTp.compact);
     const appExists = fs.existsSync(appTp.compact);
 
-    if (preferredSource === 'app') {
-      if (appExists) candidates.push({ source: 'app', tp: appTp });
-      if (cliExists) candidates.push({ source: 'cli', tp: cliTp });
-    } else if (preferredSource === 'cli') {
-      if (cliExists) candidates.push({ source: 'cli', tp: cliTp });
-      if (appExists) candidates.push({ source: 'app', tp: appTp });
-    } else {
-      // 自动选修改时间更新的 transcript
-      const cliMt = cliExists ? fs.statSync(cliTp.compact).mtimeMs : 0;
-      const appMt = appExists ? fs.statSync(appTp.compact).mtimeMs : 0;
-      if (cliMt >= appMt) {
-        if (cliExists) candidates.push({ source: 'cli', tp: cliTp });
-        if (appExists) candidates.push({ source: 'app', tp: appTp });
-      } else {
-        if (appExists) candidates.push({ source: 'app', tp: appTp });
-        if (cliExists) candidates.push({ source: 'cli', tp: cliTp });
-      }
+    if (preferredSource === 'app-only') {
+      if (!appExists) return { messages: [], totalMessages: 0, truncatedCount: 0, source: '' };
+      const parsed = readSingleTranscript(appTp, maxMsgs);
+      parsed.source = 'app';
+      return parsed;
     }
 
-    if (candidates.length === 0) return { messages: [], totalMessages: 0, truncatedCount: 0, source: '' };
-    const pick = candidates[0];
-    try {
-      const compactText = fs.readFileSync(pick.tp.compact, 'utf8');
-      let fullLines = null;
-      if (compactText.includes('"truncated_fields"') && fs.existsSync(pick.tp.full)) {
-        try {
-          // 仅在文件合理体积内加载完整版以还原被截断的长回复
-          if (fs.statSync(pick.tp.full).size <= 16 * 1024 * 1024) {
-            fullLines = fs.readFileSync(pick.tp.full, 'utf8').split(/\r?\n/);
-          }
-        } catch (e) {}
-      }
-      const parsed = parseTranscriptJsonl(compactText, fullLines, limit || DEFAULT_HISTORY_LIMIT);
-      parsed.source = pick.source;
+    if (preferredSource === 'cli-only') {
+      if (!cliExists) return { messages: [], totalMessages: 0, truncatedCount: 0, source: '' };
+      const parsed = readSingleTranscript(cliTp, maxMsgs);
+      parsed.source = 'cli';
       return parsed;
-    } catch (e) {
-      log('[ag] loadTranscriptMessages error [' + convId + ']: ' + e.message);
-      return { messages: [], totalMessages: 0, truncatedCount: 0, source: '' };
     }
+
+    // 默认合并桌面端（较早基础轮次）与 CLI/移动端（续接后的新增轮次），绝不因打开桌面入口而丢掉手机端聊过的内容
+    if (appExists && cliExists) {
+      const appParsed = readSingleTranscript(appTp, 500);
+      const cliParsed = readSingleTranscript(cliTp, 500);
+      const seen = new Set();
+      const merged = [];
+      const pushUnique = (list, originTag) => {
+        for (const m of list) {
+          const sig = m.role + '|' + Math.floor((m.ts || 0) / 1000) + '|' + String(m.text || '').slice(0, 80);
+          if (seen.has(sig)) continue;
+          seen.add(sig);
+          merged.push(Object.assign({}, m, { id: originTag + '_' + m.id, origin: originTag }));
+        }
+      };
+      pushUnique(appParsed.messages, 'app');
+      if (appParsed.messages.length > 0 && cliParsed.messages.length > 0) {
+        merged.push({
+          id: 'hist_sep_app_cli',
+          role: 'system',
+          text: '以上为 Antigravity 桌面端历史 · 以下为远程 / CLI 续接记录',
+          ts: cliParsed.messages[0].ts || Date.now(),
+          fromHistory: true,
+        });
+      }
+      pushUnique(cliParsed.messages, 'cli');
+      const totalMessages = appParsed.totalMessages + cliParsed.totalMessages;
+      const sliced = merged.length > maxMsgs ? merged.slice(merged.length - maxMsgs) : merged;
+      return {
+        messages: sliced,
+        totalMessages,
+        truncatedCount: Math.max(0, totalMessages - sliced.filter((x) => x.role !== 'system').length),
+        source: 'merged',
+      };
+    }
+
+    if (cliExists) {
+      const parsed = readSingleTranscript(cliTp, maxMsgs);
+      parsed.source = 'cli';
+      return parsed;
+    }
+    if (appExists) {
+      const parsed = readSingleTranscript(appTp, maxMsgs);
+      parsed.source = 'app';
+      return parsed;
+    }
+    return { messages: [], totalMessages: 0, truncatedCount: 0, source: '' };
   }
 
   function listDesktopConversations() {
@@ -734,13 +777,30 @@ function createAntigravityAdapter(options) {
     msgs.push({
       id: 'hist_div_' + Date.now(),
       role: 'system',
-      text: (loaded.source === 'app' ? '以上为 Antigravity 桌面端历史记录' : '以上为历史会话记录') + ' · 可直接在下方继续对话',
+      text: (loaded.source === 'app'
+        ? '以上为 Antigravity 桌面端历史记录'
+        : loaded.source === 'merged'
+          ? '以上为桌面端 + 远程/CLI 完整合并历史记录'
+          : '以上为历史会话记录') + ' · 可直接在下方继续对话',
       ts: Date.now(),
       fromHistory: true,
     });
     s.messages = msgs.slice(-MAX_MESSAGES_PER_SESSION);
     s.historyLoaded = true;
     return true;
+  }
+
+  function ensureLatestHistoryLoaded(s) {
+    if (!s || !s.conversationId || !UUID_RE.test(s.conversationId) || s.status === 'running') return false;
+    const loaded = loadTranscriptMessages(s.conversationId, 'merged', DEFAULT_HISTORY_LIMIT);
+    const diskCount = loaded.messages.filter((m) => m.role !== 'system').length;
+    const memCount = (s.messages || []).filter((m) => m.role !== 'system').length;
+    if (diskCount > memCount) {
+      hydrateSessionFromTranscript(s, 'merged');
+      persistSessions();
+      return true;
+    }
+    return false;
   }
 
   function persistSessions() {
@@ -784,7 +844,7 @@ function createAntigravityAdapter(options) {
           usage: item.usage || null,
           numTurns: Number(item.numTurns) || 0,
           permissionMode: item.permissionMode || '',
-          historyLoaded: Boolean(item.historyLoaded),
+          historyLoaded: Boolean(item.historyLoaded) || (Array.isArray(item.messages) && item.messages.some((m) => m && m.role !== 'system')),
           cliEnvHintSent: Boolean(item.cliEnvHintSent),
           messages: Array.isArray(item.messages) ? item.messages.slice(-MAX_MESSAGES_PER_SESSION) : [],
           sseClients: new Set(),
@@ -904,6 +964,7 @@ function createAntigravityAdapter(options) {
 
   function appendMessage(s, msg) {
     s.messages.push(msg);
+    if (msg && msg.role !== 'system') s.historyLoaded = true;
     if (s.messages.length > MAX_MESSAGES_PER_SESSION) {
       s.messages.splice(0, s.messages.length - MAX_MESSAGES_PER_SESSION);
     }
@@ -1242,8 +1303,11 @@ function createAntigravityAdapter(options) {
           if (mode) existing.mode = mode;
           if (effort) existing.effort = effort;
           if (title && (!existing.title || existing.title === existing.projectName)) existing.title = title;
-          if (syncFromDesktop || !existing.historyLoaded || existing.messages.filter((m) => m.role !== 'system').length === 0) {
-            hydrateSessionFromTranscript(existing, syncFromDesktop ? 'app' : (source || undefined));
+          if (syncFromDesktop) {
+            hydrateSessionFromTranscript(existing, 'app-only');
+          } else {
+            // 绝不用旧的桌面端快照覆盖已有的远程/CLI 对话；仅当磁盘合并记录更完整时自动补全
+            ensureLatestHistoryLoaded(existing);
           }
           existing.updatedAt = Date.now();
           persistSessions();
@@ -1282,7 +1346,7 @@ function createAntigravityAdapter(options) {
     };
 
     if (conversationId) {
-      const hydrated = hydrateSessionFromTranscript(s, source || (hasDesktopDb && !hasCliDb ? 'app' : undefined));
+      const hydrated = hydrateSessionFromTranscript(s, syncFromDesktop ? 'app-only' : 'merged');
       if (!hydrated) {
         appendMessage(s, {
           id: 'm_' + crypto.randomBytes(6).toString('hex'),
@@ -1696,9 +1760,7 @@ ${cards}
 
         if (!action && req.method === 'GET') {
           res.__tag = 'ag-api';
-          if (s.conversationId && !s.historyLoaded && s.messages.filter((x) => x.role !== 'system').length === 0) {
-            hydrateSessionFromTranscript(s, s.originSource);
-          }
+          ensureLatestHistoryLoaded(s);
           sendJson(res, 200, { session: serializeSession(s) });
           return true;
         }
@@ -1718,9 +1780,7 @@ ${cards}
 
         if (action === 'events' && req.method === 'GET') {
           res.__tag = 'ag-sse';
-          if (s.conversationId && !s.historyLoaded && s.messages.filter((x) => x.role !== 'system').length === 0) {
-            hydrateSessionFromTranscript(s, s.originSource);
-          }
+          ensureLatestHistoryLoaded(s);
           res.writeHead(200, {
             'Content-Type': 'text/event-stream; charset=utf-8',
             'Cache-Control': 'no-cache, no-transform',
@@ -1778,7 +1838,7 @@ ${cards}
           }
           await releaseProcess(s, false);
           importDesktopConversationToCli(s.conversationId, true);
-          hydrateSessionFromTranscript(s, 'app');
+          hydrateSessionFromTranscript(s, 'app-only');
           s.updatedAt = Date.now();
           persistSessions();
           broadcast(s, 'snapshot', serializeSession(s));

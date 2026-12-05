@@ -9,7 +9,7 @@
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;padding:0;height:100%;height:-webkit-fill-available;background:#0f1219;color:#e6ebf5;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;overflow:hidden}
-.app{display:flex;flex-direction:column;height:100vh;height:-webkit-fill-available;height:100dvh;width:100%;position:relative}
+.app-shell{display:flex;flex-direction:column;height:100vh;height:-webkit-fill-available;height:100dvh;width:100%;position:relative}
 
 /* 顶栏 */
 .topbar{flex:0 0 auto;display:flex;align-items:center;gap:8px;padding:calc(8px + env(safe-area-inset-top)) 10px 8px;background:#151a26;border-bottom:1px solid #242d40;z-index:10}
@@ -94,7 +94,7 @@ details.tool summary::-webkit-details-marker{display:none}
 .drawer.open{transform:translateX(0)}
 .drawer-head{display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid #232c40}
 .drawer-head strong{font-size:15px;color:#fff}
-.drawer-body{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:10px 12px 24px}
+.drawer-body{flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:10px 12px 24px}
 .sec-title{font-size:11px;letter-spacing:.05em;color:#7aa2ff;text-transform:uppercase;margin:14px 0 8px;display:flex;align-items:center;justify-content:space-between}
 .sec-title:first-child{margin-top:4px}
 .item{background:#1a2132;border:1px solid #28334b;border-radius:10px;padding:10px 11px;margin-bottom:8px;cursor:pointer}
@@ -107,7 +107,7 @@ details.tool summary::-webkit-details-marker{display:none}
 .tag{font-size:10px;padding:2px 6px;border-radius:99px;background:#23304d;color:#9bbdff;flex:0 0 auto}
 .tag.live{background:#143628;color:#5ce0a0}
 .tag.busy{background:#472c15;color:#fbbf24}
-.tag.app{background:#2d2252;color:#c4b5fd}
+.tag.origin-app{background:#2d2252;color:#c4b5fd}
 .perm-fix{margin-top:6px;padding:7px 9px;border-radius:8px;background:#2b2112;border:1px solid #6b4e1e;color:#fcd34d;font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 
 /* 文件记忆交接弹窗 */
@@ -116,7 +116,7 @@ details.tool summary::-webkit-details-marker{display:none}
 .modal{width:100%;max-width:540px;max-height:86vh;background:#151b29;border:1px solid #2b3752;border-radius:16px 16px 0 0;display:flex;flex-direction:column;padding-bottom:calc(12px + env(safe-area-inset-bottom))}
 .modal-head{display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid #242e44}
 .modal-head strong{font-size:15px;color:#fff}
-.modal-body{padding:12px 14px;overflow-y:auto;-webkit-overflow-scrolling:touch;display:flex;flex-direction:column;gap:10px}
+.modal-body{padding:12px 14px;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;display:flex;flex-direction:column;gap:10px}
 .modal-file{background:#101521;border:1px solid #253048;border-radius:10px;padding:9px 11px;font-size:12px;color:#9eb0cc}
 .modal-file b{color:#e8eefc;display:block;margin-bottom:3px;font-size:13px}
 .modal-input{width:100%;background:#0e121b;color:#f0f4fc;border:1px solid #2d3850;border-radius:9px;padding:9px 11px;font-size:16px;font-family:inherit;outline:none}
@@ -146,7 +146,7 @@ details.tool summary::-webkit-details-marker{display:none}
 </style>
 </head>
 <body>
-<div class="app">
+<div class="app-shell">
   <div class="topbar">
     <button class="btn" id="btnMenu" type="button">☰ 会话</button>
     <div class="title-box">
@@ -601,7 +601,7 @@ details.tool summary::-webkit-details-marker{display:none}
       var isCurrent = state.activeSession && state.activeSession.conversationId === dc.id;
       var statusTag = dc.desktopNewer
         ? '<span class="tag busy">桌面有更新</span>'
-        : (dc.importedToCli ? '<span class="tag live">已接入</span>' : '<span class="tag app">桌面端</span>');
+        : (dc.importedToCli ? '<span class="tag live">已接入</span>' : '<span class="tag origin-app">桌面端</span>');
       dHtml +=
         '<div class="item ' + (isCurrent ? 'active' : '') + '" data-open-desktop="' + escHtml(dc.id) + '" data-proj="' + escHtml(dc.projectId || '') + '" data-title="' + escHtml(dc.title) + '">' +
           '<div class="item-row"><span class="item-name">' + escHtml(dc.title) + '</span>' + statusTag + '</div>' +
@@ -911,7 +911,7 @@ details.tool summary::-webkit-details-marker{display:none}
     for (var j = 0; j < filtered.length; j++) {
       var tk = filtered[j];
       var cls = tk.status === 'PENDING' ? 'pending' : (tk.status === 'DISPATCHED' ? 'dispatched' : '');
-      var tagCls = tk.status === 'PENDING' ? 'busy' : (tk.status === 'DONE' ? 'live' : (tk.status === 'DISPATCHED' ? 'app' : ''));
+      var tagCls = tk.status === 'PENDING' ? 'busy' : (tk.status === 'DONE' ? 'live' : (tk.status === 'DISPATCHED' ? 'origin-app' : ''));
       var actions = '';
       if (tk.status === 'PENDING') {
         actions += '<button class="btn sm primary" type="button" data-bus-dispatch="' + escHtml(tk.id) + '">批准并派发执行</button>';
