@@ -293,6 +293,14 @@ details.sec-group summary::-webkit-details-marker{display:none}
       <button class="btn sm warn" id="btnSyncBanner" type="button">同步桌面进度</button>
     </div>
 
+    <div class="sync-banner" id="adBanner" style="display:none;background:#16283d;border-bottom-color:#2b4f7a;color:#dbeafe">
+      <span id="adBannerText">🤖 有界自治状态</span>
+      <div style="display:flex;gap:6px;flex:0 0 auto">
+        <button class="btn sm danger" id="btnAdBannerStop" type="button" style="display:none">🔴 一键急停</button>
+        <a class="btn sm" href="/hub">总控台</a>
+      </div>
+    </div>
+
     <div class="settings-bar" id="settingsBar">
       <label class="field">模型
         <select id="selModel"><option value="">CLI 默认</option></select>
@@ -505,6 +513,9 @@ details.sec-group summary::-webkit-details-marker{display:none}
   var elMask = document.getElementById('mask');
   var elSettings = document.getElementById('settingsBar');
   var elSyncBanner = document.getElementById('syncBanner');
+  var elAdBanner = document.getElementById('adBanner');
+  var elAdBannerText = document.getElementById('adBannerText');
+  var elBtnAdBannerStop = document.getElementById('btnAdBannerStop');
   var elBtnSyncDesktop = document.getElementById('btnSyncDesktop');
   var elBtnHandoff = document.getElementById('btnHandoff');
   var elBtnFiles = document.getElementById('btnFiles');
@@ -830,11 +841,21 @@ details.sec-group summary::-webkit-details-marker{display:none}
     scrollToBottom(forceScroll || near);
   }
 
-  function findLatestDesktopForProject(projId) {
+  function findLatestConvForProject(projId) {
+    var best = null;
     for (var i = 0; i < state.desktopConversations.length; i++) {
-      if (state.desktopConversations[i].projectId === projId) return state.desktopConversations[i];
+      var dc = state.desktopConversations[i];
+      if (dc.projectId === projId) {
+        if (!best || (dc.modifiedMs || 0) > (best.modifiedMs || 0)) best = dc;
+      }
     }
-    return null;
+    for (var j = 0; j < state.cliConversations.length; j++) {
+      var cc = state.cliConversations[j];
+      if (cc.projectId === projId) {
+        if (!best || (cc.modifiedMs || 0) > (best.modifiedMs || 0)) best = cc;
+      }
+    }
+    return best;
   }
 
   function matchesFilter(text) {
@@ -849,19 +870,22 @@ details.sec-group summary::-webkit-details-marker{display:none}
     var pCnt = 0;
     for (var i = 0; i < state.projects.length; i++) {
       var p = state.projects[i];
-      var latestDesktop = findLatestDesktopForProject(p.id);
-      if (!matchesFilter(p.name + ' ' + p.id + ' ' + (latestDesktop ? latestDesktop.title : ''))) continue;
+      var latestConv = findLatestConvForProject(p.id);
+      if (!matchesFilter(p.name + ' ' + p.id + ' ' + (latestConv ? latestConv.title : ''))) continue;
       pCnt++;
+      var openAttr = latestConv
+        ? (latestConv.source === 'cli' ? 'data-open-cli' : 'data-open-desktop')
+        : '';
       pHtml +=
         '<div class="item">' +
           '<div class="item-row"><span class="item-name">' + escHtml(p.name) + '</span>' +
           '<span class="tag ' + (p.exists ? 'live' : '') + '">' + (p.exists ? p.id : '缺失') + '</span></div>' +
-          '<div class="item-sub">' + escHtml(latestDesktop ? ('最近会话：' + latestDesktop.title + ' · ' + latestDesktop.modified) : p.cwd) + '</div>' +
+          '<div class="item-sub">' + escHtml(latestConv ? ('最近' + (latestConv.source === 'cli' ? 'CLI' : '桌面') + '会话：' + latestConv.title + ' · ' + latestConv.modified) : p.cwd) + '</div>' +
           '<div class="item-actions">' +
-            (latestDesktop
-              ? '<button class="btn sm primary" type="button" data-open-desktop="' + escHtml(latestDesktop.id) + '" data-proj="' + escHtml(p.id) + '" data-title="' + escHtml(latestDesktop.title) + '">继续会话</button>'
+            (latestConv
+              ? '<button class="btn sm primary" type="button" ' + openAttr + '="' + escHtml(latestConv.id) + '" data-proj="' + escHtml(p.id) + '" data-title="' + escHtml(latestConv.title) + '">继续会话</button>'
               : '') +
-            '<button class="btn sm ' + (latestDesktop ? '' : 'primary') + '" type="button" data-new-proj="' + escHtml(p.id) + '">+ 新会话</button>' +
+            '<button class="btn sm ' + (latestConv ? '' : 'primary') + '" type="button" data-new-proj="' + escHtml(p.id) + '">+ 新会话</button>' +
             (p.id.toLowerCase() !== 'opengameprj'
               ? '<button class="btn sm danger" type="button" data-del-proj="' + escHtml(p.id) + '" data-del-proj-name="' + escHtml(p.name) + '">移除</button>'
               : '') +
@@ -917,19 +941,21 @@ details.sec-group summary::-webkit-details-marker{display:none}
     elCntDesk.textContent = String(dCnt);
     elDesktopConvList.innerHTML = dHtml || '<div class="item-sub">无匹配桌面会话</div>';
 
-    // 4. CLI 本地历史会话
+    // 4. CLI 本地历史会话（含 antigravity-cli 顶层会话，如 _QA_）
     var cHtml = '';
     var cCnt = 0;
     for (var k = 0; k < state.cliConversations.length; k++) {
       var c = state.cliConversations[k];
-      if (!matchesFilter(c.title + ' ' + (c.preview || ''))) continue;
+      if (!matchesFilter(c.title + ' ' + (c.projectName || '') + ' ' + (c.preview || ''))) continue;
       cCnt++;
       var busy = c.status === 'active';
+      var isCurCli = state.activeSession && state.activeSession.conversationId === c.id;
       cHtml +=
-        '<div class="item" data-open-cli="' + escHtml(c.id) + '" data-proj="' + escHtml(c.projectId || '') + '" data-title="' + escHtml(c.title) + '">' +
+        '<div class="item ' + (isCurCli ? 'active' : '') + '" data-open-cli="' + escHtml(c.id) + '" data-proj="' + escHtml(c.projectId || '') + '" data-title="' + escHtml(c.title) + '">' +
           '<div class="item-row"><span class="item-name">' + escHtml(c.title) + '</span>' +
-          '<span class="tag ' + (busy ? 'busy' : 'live') + '">' + (busy ? '活跃' : 'idle') + '</span></div>' +
-          '<div class="item-sub">' + escHtml(c.id.slice(0, 8) + ' · ' + c.modified + ' · ' + c.size) + '</div>' +
+          '<span class="tag ' + (busy ? 'busy' : 'live') + '">' + (busy ? '活跃' : 'CLI') + '</span></div>' +
+          '<div class="item-sub">' + escHtml((c.projectName ? c.projectName + ' · ' : '') + c.id.slice(0, 8) + ' · ' + c.modified + ' · ' + c.size) + '</div>' +
+          (c.preview ? '<div class="item-preview">' + escHtml(c.preview) + '</div>' : '') +
         '</div>';
     }
     elCntCli.textContent = String(cCnt);
@@ -1174,6 +1200,49 @@ details.sec-group summary::-webkit-details-marker{display:none}
   function autoResize() {
     elInput.style.height = '40px';
     elInput.style.height = Math.min(elInput.scrollHeight, 160) + 'px';
+  }
+
+  function updateAutoDriverBanner(adState) {
+    if (!elAdBanner || !adState) return;
+    var s = adState.status || 'IDLE';
+    if (s === 'IDLE') {
+      elAdBanner.style.display = 'none';
+      return;
+    }
+    var cnt = adState.counters || {};
+    var modeTxt = adState.effectiveMode === 'night' ? '🌙夜班' : '☀️白班';
+    elAdBanner.style.display = 'flex';
+    if (s === 'RUNNING') {
+      elAdBanner.style.background = '#133124';
+      elAdBanner.style.color = '#86efac';
+      elAdBannerText.textContent = '🟢 自治运行中（第 ' + (cnt.round || 0) + ' 轮 · ' + modeTxt + '）';
+      elBtnAdBannerStop.style.display = 'inline-flex';
+    } else if (s === 'GOAL_SATISFIED') {
+      elAdBanner.style.background = '#153229';
+      elAdBanner.style.color = '#9ef5cc';
+      elAdBannerText.textContent = '🎉 ' + (adState.humanNotice || 'PM 已达标满意，请前往总控台验收');
+      elBtnAdBannerStop.style.display = 'none';
+    } else if (s === 'PAUSED_WAITING_HUMAN') {
+      elAdBanner.style.background = '#382911';
+      elAdBanner.style.color = '#fde68a';
+      elAdBannerText.textContent = '🟡 ' + (adState.humanNotice || '有待拍板工单，自治已暂停');
+      elBtnAdBannerStop.style.display = 'none';
+    } else {
+      elAdBanner.style.background = '#3a1a21';
+      elAdBanner.style.color = '#fca5a5';
+      elAdBannerText.textContent = '🔴 ' + (adState.humanNotice || adState.stopReason || '有界自治已停止');
+      elBtnAdBannerStop.style.display = 'none';
+    }
+  }
+
+  if (elBtnAdBannerStop) {
+    elBtnAdBannerStop.addEventListener('click', function() {
+      if (!confirm('确认立即急停有界自治驱动？')) return;
+      api('POST', '/ag/api/auto-driver/stop', { reason: '人类在 /ag 触发一键急停' }).then(function(d) {
+        updateAutoDriverBanner(d && d.state);
+        showToast('已触发一键急停', 2500);
+      }).catch(function(e) { showToast('急停失败：' + e.message, 3000); });
+    });
   }
 
   function updateBusBadge(counts) {
@@ -2054,8 +2123,14 @@ details.sec-group summary::-webkit-details-marker{display:none}
     state.status = st;
     state.projects = st.projects || [];
     updateBusBadge(st.busCounts);
+    updateAutoDriverBanner(st.autoDriver);
     updateHeader();
     loadModels();
+    setInterval(function() {
+      api('GET', '/ag/api/auto-driver/status').then(function(d) {
+        if (d && d.state) updateAutoDriverBanner(d.state);
+      }).catch(function(){});
+    }, 15000);
     return refreshLists();
   }).then(function() {
     var params = new URLSearchParams(location.search);

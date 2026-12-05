@@ -8,6 +8,7 @@ const { spawn, execFile } = require('child_process');
 const { URL } = require('url');
 const bus = require('./bus');
 const fsExplorer = require('./fs-explorer');
+const autoDriverMod = require('./auto-driver');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const CONFIG_FILE = path.join(ROOT_DIR, 'config.json');
@@ -293,11 +294,45 @@ function parseTranscriptJsonl(jsonlText, fullJsonlLines, limit) {
   };
 }
 
-function matchProjectForText(title, preview, projects) {
+function parsePbtxtTags(raw) {
+  const tags = [];
+  const str = String(raw || '');
+  const re = /(?:^|\s)tags\s*:\s*"((?:[^"\\]|\\.)*)"/g;
+  let m;
+  while ((m = re.exec(str)) !== null) {
+    const val = String(m[1] || '').trim();
+    if (val) tags.push(val);
+  }
+  return tags;
+}
+
+function textMatchesKey(haystack, key) {
+  if (!haystack || !key) return false;
+  // 短纯英文 ID（如 PM / QA）要求非字母数字边界，防止误命中 npm / equal / squad
+  if (key.length <= 3 && /^[a-z0-9]+$/.test(key)) {
+    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp('(?:^|[^a-z0-9])' + escaped + '(?:$|[^a-z0-9])', 'i').test(haystack);
+  }
+  return haystack.includes(key);
+}
+
+function matchProjectForText(title, preview, projects, tags) {
   if (!Array.isArray(projects) || projects.length === 0) return null;
   const hayTitle = String(title || '').toLowerCase();
   const hayPreview = String(preview || '').toLowerCase();
-  // 按关键词长度降序匹配，避免短名抢先命中长名；支持 aliases（如 _项目经理_ / _FT引擎开发大师_）
+  const tagList = Array.isArray(tags) ? tags.map((t) => String(t || '').trim()) : [];
+
+  // 0. 最高优先级：显式标签 ft-role:<RoleId>（来自 spawn-studio-sessions.mjs / ConversationService）
+  const combinedForTag = tagList.join(' ') + ' ' + String(title || '') + ' ' + String(preview || '');
+  const roleTagRe = /ft-role:([A-Za-z0-9_-]+)/gi;
+  let tm;
+  while ((tm = roleTagRe.exec(combinedForTag)) !== null) {
+    const roleIdLow = tm[1].toLowerCase();
+    const hit = projects.find((p) => p && p.id && p.id.toLowerCase() === roleIdLow);
+    if (hit) return hit;
+  }
+
+  // 按关键词长度降序匹配，避免短名抢先命中长名；支持 aliases（如 _项目经理_ / _QA_ / _AssetsDev_）
   const candidates = [];
   for (const p of projects) {
     if (!p || !p.id || p.id.toLowerCase() === 'opengameprj') continue;
@@ -314,10 +349,10 @@ function matchProjectForText(title, preview, projects) {
   candidates.sort((a, b) => b.key.length - a.key.length);
 
   for (const c of candidates) {
-    if (hayTitle.includes(c.key)) return c.proj;
+    if (textMatchesKey(hayTitle, c.key)) return c.proj;
   }
   for (const c of candidates) {
-    if (hayPreview.includes(c.key)) return c.proj;
+    if (textMatchesKey(hayPreview, c.key)) return c.proj;
   }
   return projects.find((p) => p.id.toLowerCase() === 'opengameprj') || projects[0];
 }
@@ -799,9 +834,12 @@ function createAntigravityAdapter(options) {
       const hasTranscript = fs.existsSync(tp.compact);
       const annFile = path.join(desktopDataDir, 'annotations', convId + '.pbtxt');
       let title = '';
+      let tags = [];
       try {
         if (fs.existsSync(annFile)) {
-          title = parsePbtxtTitle(fs.readFileSync(annFile, 'utf8'));
+          const annRaw = fs.readFileSync(annFile, 'utf8');
+          title = parsePbtxtTitle(annRaw);
+          tags = parsePbtxtTags(annRaw);
         }
       } catch (e) {}
       const preview = hasTranscript ? readFirstPromptPreview(desktopDataDir, convId) : '';
@@ -813,7 +851,7 @@ function createAntigravityAdapter(options) {
       const cliMtimeMs = getDbMtimeMs(cliDataDir, convId);
       const importedToCli = cliMtimeMs > 0;
       const desktopNewer = importedToCli && appMtimeMs > cliMtimeMs + 2000;
-      const matchedProj = matchProjectForText(title, preview, projects);
+      const matchedProj = matchProjectForText(title, preview, projects, tags);
       const totalSize = getDbTotalSize(desktopDataDir, convId);
 
       out.push({
@@ -821,6 +859,7 @@ function createAntigravityAdapter(options) {
         source: 'app',
         title,
         preview,
+        tags,
         projectId: matchedProj ? matchedProj.id : '',
         projectName: matchedProj ? matchedProj.name : '',
         size: formatBytes(totalSize),
@@ -836,31 +875,187 @@ function createAntigravityAdapter(options) {
     return out;
   }
 
+  function readCliMetadataCache() {
+    const cachePath = path.join(cliDataDir, 'cache', 'conversation_metadata.json');
+    try {
+      if (!fs.existsSync(cachePath)) return {};
+      const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+      return (parsed && parsed.conversations && typeof parsed.conversations === 'object')
+        ? parsed.conversations
+        : {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  // 直接扫描 C:\Users\<user>\.gemini\antigravity-cli 下全部顶层会话（conversations + brain + annotations + metadata cache）
+  // 零子进程开销，确保 ConversationService / spawn-studio-sessions.mjs 新建的 _QA_ 等会话立即可被 /hub 与 /ag 发现
+  function listCliDiskConversations() {
+    const projects = getProjects();
+    const metaMap = readCliMetadataCache();
+    const idSet = new Set();
+
+    const scanDir = (dirPath, suffix) => {
+      try {
+        if (!fs.existsSync(dirPath)) return;
+        for (const name of fs.readdirSync(dirPath)) {
+          const cid = suffix ? (name.endsWith(suffix) ? name.slice(0, -suffix.length) : '') : name;
+          if (cid && UUID_RE.test(cid)) idSet.add(cid);
+        }
+      } catch (e) {}
+    };
+    scanDir(path.join(cliDataDir, 'conversations'), '.db');
+    scanDir(path.join(cliDataDir, 'annotations'), '.pbtxt');
+    scanDir(path.join(cliDataDir, 'brain'), '');
+    for (const cid of Object.keys(metaMap)) {
+      if (UUID_RE.test(cid)) idSet.add(cid);
+    }
+
+    const out = [];
+    for (const convId of idSet) {
+      const metaEntry = metaMap[convId] || null;
+      if (metaEntry && metaEntry.is_internal === true) continue;
+      const summary = (metaEntry && metaEntry.summary) || {};
+      if (summary.Internal === true) continue;
+
+      const cliDbMt = getDbMtimeMs(cliDataDir, convId);
+      const appDbMt = getDbMtimeMs(desktopDataDir, convId);
+      const tp = getTranscriptPaths(cliDataDir, convId);
+      const hasTranscript = fs.existsSync(tp.compact);
+
+      // 如果既没有 CLI db 也没有 CLI transcript 且 cache 标记来源是 desktop app，则它属于纯桌面会话，避免在 CLI 列表重复
+      if (!cliDbMt && !hasTranscript && summary.AppDataDir === 'antigravity') continue;
+
+      let title = '';
+      let tags = [];
+      for (const base of [cliDataDir, desktopDataDir]) {
+        const annFile = path.join(base, 'annotations', convId + '.pbtxt');
+        try {
+          if (fs.existsSync(annFile)) {
+            const annRaw = fs.readFileSync(annFile, 'utf8');
+            if (!title) title = parsePbtxtTitle(annRaw);
+            const parsedTags = parsePbtxtTags(annRaw);
+            for (const t of parsedTags) if (!tags.includes(t)) tags.push(t);
+          }
+        } catch (e) {}
+      }
+      if (!title && typeof summary.Title === 'string' && summary.Title.trim()) {
+        title = summary.Title.trim();
+      }
+      if (Array.isArray(summary.Tags)) {
+        for (const t of summary.Tags) if (t && !tags.includes(String(t))) tags.push(String(t));
+      }
+
+      let preview = '';
+      if (typeof summary.Preview === 'string' && summary.Preview.trim()) {
+        preview = summary.Preview.replace(/\s+/g, ' ').trim().slice(0, 140);
+      } else if (hasTranscript) {
+        preview = readFirstPromptPreview(cliDataDir, convId);
+      }
+
+      if (!title && !preview) continue;
+      if (!title) title = preview.slice(0, 48) || '(未命名)';
+
+      let modifiedMs = cliDbMt;
+      if (!modifiedMs && hasTranscript) {
+        try { modifiedMs = fs.statSync(tp.compact).mtimeMs; } catch (e) {}
+      }
+      if (!modifiedMs && metaEntry && metaEntry.last_modified_time) {
+        modifiedMs = Date.parse(metaEntry.last_modified_time) || 0;
+      }
+      if (!modifiedMs && summary.UpdatedAt) {
+        modifiedMs = Date.parse(summary.UpdatedAt) || 0;
+      }
+
+      const matchedProj = matchProjectForText(title, preview, projects, tags);
+      const totalSize = getDbTotalSize(cliDataDir, convId);
+
+      out.push({
+        id: convId,
+        source: 'cli',
+        status: 'idle',
+        title,
+        preview,
+        tags,
+        projectId: matchedProj ? matchedProj.id : '',
+        projectName: matchedProj ? matchedProj.name : '',
+        size: formatBytes(totalSize),
+        modified: formatLocalTime(modifiedMs || Date.now()),
+        modifiedMs: modifiedMs || 0,
+        hasTranscript,
+        hasDesktopOrigin: appDbMt > 0,
+        desktopNewer: appDbMt > 0 && appDbMt > cliDbMt + 2000,
+      });
+    }
+
+    out.sort((a, b) => b.modifiedMs - a.modifiedMs);
+    return out;
+  }
+
   async function listCliConversations() {
     const projects = getProjects();
+    const diskList = listCliDiskConversations();
+    const byId = new Map();
+    for (const item of diskList) byId.set(item.id, item);
+
     try {
       const r = await execAgy(['conversations', 'list', '--limit', '50'], 10000);
-      return parseConversationsOutput(r.stdout).map((c) => {
+      for (const c of parseConversationsOutput(r.stdout)) {
+        const existing = byId.get(c.id);
+        if (existing) {
+          if (c.status) existing.status = c.status;
+          if ((!existing.title || existing.title === '(未命名)') && c.title && c.title !== '(untitled)' && c.title !== '(未命名)') {
+            existing.title = c.title;
+          }
+          continue;
+        }
         const tp = getTranscriptPaths(cliDataDir, c.id);
         const hasTranscript = fs.existsSync(tp.compact);
         const preview = hasTranscript ? readFirstPromptPreview(cliDataDir, c.id) : '';
-        const matchedProj = matchProjectForText(c.title, preview, projects);
+        const cleanTitle = (c.title && c.title !== '(untitled)') ? c.title : (preview.slice(0, 48) || '(未命名)');
+        const matchedProj = matchProjectForText(cleanTitle, preview, projects, []);
         const appMtimeMs = getDbMtimeMs(desktopDataDir, c.id);
         const cliMtimeMs = getDbMtimeMs(cliDataDir, c.id);
-        return Object.assign({}, c, {
+        byId.set(c.id, Object.assign({}, c, {
           source: 'cli',
+          title: cleanTitle,
           preview,
+          tags: [],
           projectId: matchedProj ? matchedProj.id : '',
           projectName: matchedProj ? matchedProj.name : '',
+          modifiedMs: cliMtimeMs || Date.parse(c.modified) || 0,
           hasTranscript,
           hasDesktopOrigin: appMtimeMs > 0,
           desktopNewer: appMtimeMs > 0 && appMtimeMs > cliMtimeMs + 2000,
-        });
-      });
+        }));
+      }
     } catch (e) {
-      log('[ag] agy conversations list failed: ' + (e && e.message));
-      return [];
+      log('[ag] agy conversations list fallback to disk scan: ' + (e && e.message));
     }
+
+    return Array.from(byId.values()).sort((a, b) => (b.modifiedMs || 0) - (a.modifiedMs || 0));
+  }
+
+  function findBestConversationForProject(projectId, desktopConvs, cliConvs) {
+    if (!projectId) return null;
+    const candidates = [];
+    for (const c of (desktopConvs || [])) {
+      if (c && c.projectId === projectId) candidates.push(c);
+    }
+    for (const c of (cliConvs || [])) {
+      if (c && c.projectId === projectId) {
+        if (!candidates.some((x) => x.id === c.id)) candidates.push(c);
+      }
+    }
+    if (!candidates.length) return null;
+    // 优先带 ft-role 标签或显式命名，其次按修改时间最新
+    candidates.sort((a, b) => {
+      const aTagged = Array.isArray(a.tags) && a.tags.some((t) => String(t).toLowerCase() === ('ft-role:' + projectId.toLowerCase())) ? 1 : 0;
+      const bTagged = Array.isArray(b.tags) && b.tags.some((t) => String(t).toLowerCase() === ('ft-role:' + projectId.toLowerCase())) ? 1 : 0;
+      if (aTagged !== bTagged) return bTagged - aTagged;
+      return (b.modifiedMs || 0) - (a.modifiedMs || 0);
+    });
+    return candidates[0];
   }
 
   // 只读复制桌面端会话 .db 到 CLI 数据目录（与官方 /resume Import 一致，绝不修改桌面端原文件）
@@ -1404,16 +1599,30 @@ function createAntigravityAdapter(options) {
     const syncFromDesktop = Boolean(params.syncFromDesktop);
 
     let title = typeof params.title === 'string' ? params.title.trim() : '';
-    if (!title && conversationId && UUID_RE.test(conversationId)) {
-      const annFile = path.join(desktopDataDir, 'annotations', conversationId + '.pbtxt');
-      try {
-        if (fs.existsSync(annFile)) title = parsePbtxtTitle(fs.readFileSync(annFile, 'utf8'));
-      } catch (e) {}
+    let convTags = [];
+    if (conversationId && UUID_RE.test(conversationId)) {
+      for (const base of [cliDataDir, desktopDataDir]) {
+        const annFile = path.join(base, 'annotations', conversationId + '.pbtxt');
+        try {
+          if (fs.existsSync(annFile)) {
+            const rawAnn = fs.readFileSync(annFile, 'utf8');
+            if (!title) title = parsePbtxtTitle(rawAnn);
+            convTags = convTags.concat(parsePbtxtTags(rawAnn));
+          }
+        } catch (e) {}
+      }
+      if (!title) {
+        const metaEntry = readCliMetadataCache()[conversationId];
+        if (metaEntry && metaEntry.summary && metaEntry.summary.Title) {
+          title = String(metaEntry.summary.Title).trim();
+        }
+      }
     }
 
     if (!proj && conversationId && UUID_RE.test(conversationId)) {
-      const preview = readFirstPromptPreview(source === 'cli' ? cliDataDir : desktopDataDir, conversationId);
-      proj = matchProjectForText(title, preview, projects);
+      const preview = readFirstPromptPreview(source === 'cli' ? cliDataDir : desktopDataDir, conversationId)
+        || readFirstPromptPreview(cliDataDir, conversationId);
+      proj = matchProjectForText(title, preview, projects, convTags);
     }
     if (!proj && projects.length > 0 && !params.cwd) {
       proj = projects[0];
@@ -1567,32 +1776,96 @@ function createAntigravityAdapter(options) {
     return list;
   }
 
+  function resolveOrCreateRoleSession(roleId) {
+    const projects = getProjects();
+    const targetProj = projects.find((x) => x.id === roleId);
+    if (!targetProj) {
+      throw new Error('目标角色未在 config.json 配置：' + roleId);
+    }
+    let targetSession = null;
+    for (const s of sessions.values()) {
+      if (s.projectId === roleId) {
+        if (!targetSession || s.updatedAt > targetSession.updatedAt) targetSession = s;
+      }
+    }
+    if (!targetSession) {
+      const matchedConv = findBestConversationForProject(roleId, listDesktopConversations(), listCliDiskConversations());
+      targetSession = createSession({
+        projectId: roleId,
+        conversationId: matchedConv ? matchedConv.id : (targetProj.defaultConversationId || ''),
+        source: matchedConv ? matchedConv.source : 'cli',
+        title: matchedConv ? matchedConv.title : targetProj.name,
+      });
+    }
+    return { targetProj, targetSession };
+  }
+
+  const autoDriver = autoDriverMod.createAutoDriver({
+    getInboxDir,
+    getProjects,
+    dispatchRolePrompt: ({ roleId, prompt }) => {
+      const { targetProj, targetSession } = resolveOrCreateRoleSession(roleId);
+      if (targetSession.status === 'running') {
+        const err = new Error('目标角色 ' + targetProj.name + ' 正在执行中');
+        err.statusCode = 409;
+        throw err;
+      }
+      sendUserMessage(targetSession, prompt);
+      return { sessionId: targetSession.id, cwd: targetSession.cwd, session: targetSession };
+    },
+    getSessionById: (sid) => sessions.get(sid) || null,
+    cancelSession: (sid) => {
+      const s = sessions.get(sid);
+      if (!s) return;
+      releaseProcess(s, true);
+      s.status = 'idle';
+      if (s.currentAssistantMsg) {
+        s.currentAssistantMsg.status = 'CANCELED';
+        s.currentAssistantMsg = null;
+      }
+      broadcast(s, 'status', { status: 'idle', processActive: false, canceled: true, session: serializeSessionSummary(s) });
+      persistSessions();
+    },
+    nowFn: opts.nowFn,
+    log,
+    rootDir: opts.rootDir || ROOT_DIR,
+    logFile: opts.autoDriverLogFile,
+    disableTimer: Boolean(opts.disableAutoDriverTimer),
+    deferFirstTick: Boolean(opts.deferAutoDriverFirstTick),
+  });
+
   function renderHubHtml() {
     const projects = getProjects();
     const desktopConvs = listDesktopConversations();
+    const cliConvs = listCliDiskConversations();
     const busState = bus.listAllTickets(getInboxDir());
     const pendingCount = (busState.counts && busState.counts.PENDING) || 0;
     const dispatchedCount = (busState.counts && busState.counts.DISPATCHED) || 0;
+    const roleMeta = getBusRoleMeta();
     const busCard = getInboxDir()
       ? ('<a class="card" style="border-color:#6b4e1e;background:linear-gradient(135deg,#271f13,#181e2c)" href="/ag?bus=1">' +
-         '<div class="row"><strong>📬 跨 Agent 工单总线</strong>' +
+         '<div class="row"><strong>📬 跨 Agent 工单总线（' + roleMeta.length + ' 角色全员）</strong>' +
          '<span class="pill" style="background:' + (pendingCount > 0 ? '#6b3e14;color:#fcd34d' : '#1e3561;color:#8cb4ff') + '">' +
          '待审批 ' + pendingCount + ' · 执行中 ' + dispatchedCount + '</span></div>' +
          '<div class="sub">查看跨项目交付通知、一键批准派发给对应项目 Agent</div></a>')
       : '';
     const cards = projects
       .map((p) => {
-        const badge = p.exists ? '<span class="ok">目录就绪</span>' : '<span class="warn">目录缺失</span>';
-        const matched = desktopConvs.find((c) => c.projectId === p.id);
+        const matched = findBestConversationForProject(p.id, desktopConvs, cliConvs);
+        const srcBadge = matched
+          ? (matched.source === 'cli'
+            ? '<span class="pill" style="background:#173b3a;color:#62e6d5">CLI 会话</span>'
+            : '<span class="ok">桌面会话</span>')
+          : (p.exists ? '<span class="ok">目录就绪</span>' : '<span class="warn">目录缺失</span>');
         const href = matched
-          ? ('/ag?project=' + encodeURIComponent(p.id) + '&conv=' + encodeURIComponent(matched.id) + '&source=app')
+          ? ('/ag?project=' + encodeURIComponent(p.id) + '&conv=' + encodeURIComponent(matched.id) + '&source=' + encodeURIComponent(matched.source))
           : ('/ag?project=' + encodeURIComponent(p.id));
         const subLine = matched
-          ? ('继续桌面会话：' + matched.title + '（' + matched.modified + '）')
+          ? ('继续' + (matched.source === 'cli' ? ' CLI ' : '桌面') + '会话：' + matched.title + '（' + matched.modified + '）')
           : (p.id + ' · 新建对话');
         return (
           '<a class="card ag" href="' + href + '">' +
-          '<div class="row"><strong>' + escapeHtml(p.name) + '</strong>' + badge + '</div>' +
+          '<div class="row"><strong>' + escapeHtml(p.name) + '</strong>' + srcBadge + '</div>' +
           '<div class="sub">' + escapeHtml(subLine) + '</div>' +
           '<div class="path">' + escapeHtml(p.cwd) + '</div>' +
           '</a>'
@@ -1605,16 +1878,33 @@ function createAntigravityAdapter(options) {
 <title>远程 Agent 控制台</title>
 <style>
 *{box-sizing:border-box}
-body{margin:0;padding:20px 16px calc(24px + env(safe-area-inset-bottom));font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif;background:#0f1219;color:#e6ebf5}
-.wrap{max-width:640px;margin:0 auto}
+body{margin:0;padding:20px 16px calc(28px + env(safe-area-inset-bottom));font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif;background:#0f1219;color:#e6ebf5}
+.wrap{max-width:740px;margin:0 auto}
 h1{font-size:21px;margin:4px 0 6px;color:#fff}
-.desc{font-size:13px;color:#8e9ab0;margin:0 0 18px}
+.desc{font-size:13px;color:#8e9ab0;margin:0 0 16px}
 h2{font-size:13px;letter-spacing:.04em;color:#7aa2ff;margin:20px 0 10px;text-transform:uppercase}
-.card{display:block;text-decoration:none;color:inherit;background:#181e2c;border:1px solid #283247;border-radius:14px;padding:15px 16px;margin-bottom:10px}
+.card{display:block;text-decoration:none;color:inherit;background:#181e2c;border:1px solid #283247;border-radius:14px;padding:14px 16px;margin-bottom:10px}
 .card:active{background:#21293d}
 .card.dsh{border-color:#2c5282;background:linear-gradient(135deg,#182438,#181e2c)}
+.driver-box{background:linear-gradient(145deg,#172034,#141a27);border:1px solid #30446b;border-radius:16px;padding:15px 16px;margin-bottom:14px}
+.driver-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.driver-head strong{font-size:16px;color:#fff}
+.driver-notice{margin-top:10px;padding:10px 12px;border-radius:10px;font-size:13px;line-height:1.45;display:none}
+.driver-notice.ok{display:block;background:#143326;border:1px solid #2b7a57;color:#9cf2c7}
+.driver-notice.warn{display:block;background:#3a2b13;border:1px solid #8a6121;color:#fde68a}
+.driver-notice.err{display:block;background:#3d1b22;border:1px solid #8f2d3e;color:#fca5a5}
+.driver-form{margin-top:12px;display:flex;flex-direction:column;gap:8px}
+.driver-input,.driver-sel{width:100%;background:#0f1420;color:#eef3ff;border:1px solid #2f3c59;border-radius:10px;padding:9px 11px;font-size:16px}
+.driver-grid{display:flex;gap:8px;flex-wrap:wrap}
+.driver-grid label{flex:1;min-width:110px;font-size:12px;color:#9aa7bd;display:flex;flex-direction:column;gap:4px}
+.driver-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:4px}
+.btn{border:1px solid #344466;background:#1e2940;color:#eaf0ff;border-radius:10px;padding:9px 14px;font-size:14px;font-weight:600;cursor:pointer}
+.btn.primary{background:#2d5be3;border-color:#4472f7;color:#fff}
+.btn.danger{background:#a6202e;border-color:#d9384a;color:#fff}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.driver-logs{margin-top:10px;background:#0c1019;border:1px solid #232d42;border-radius:10px;padding:8px 10px;max-height:180px;overflow-y:auto;font-family:ui-monospace,Consolas,monospace;font-size:11.5px;color:#b8c5de;line-height:1.5}
 .row{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.row strong{font-size:16px;color:#f3f6fc}
+.row strong{font-size:15.5px;color:#f3f6fc}
 .sub{font-size:13px;color:#9aa7bd;margin-top:4px}
 .path{font-size:11px;color:#68768f;margin-top:6px;word-break:break-all}
 .ok{font-size:11px;padding:2px 8px;border-radius:99px;background:#163829;color:#5ce0a0}
@@ -1623,20 +1913,164 @@ h2{font-size:13px;letter-spacing:.04em;color:#7aa2ff;margin:20px 0 10px;text-tra
 </style></head>
 <body><div class="wrap">
 <h1>远程 Agent 控制台</h1>
-<p class="desc">复用同一套 ngrok 穿透与登录会话 · iOS 16.4 兼容 · 支持桌面历史会话续接与工单派发</p>
+<p class="desc">复用同一套 ngrok 穿透与登录会话 · 12 角色全员覆盖 · 自动发现桌面端 &amp; antigravity-cli 会话 · 有界自治驱动</p>
+
+<section class="driver-box" id="autoDriverBox">
+  <div class="driver-head">
+    <strong>🤖 有界自治驱动与夜班托管</strong>
+    <div style="display:flex;align-items:center;gap:8px">
+      <span class="pill" id="adStatusPill">加载中...</span>
+      <button class="btn danger" id="adStopBtn" type="button" style="display:none;padding:6px 12px;font-size:13px">🔴 一键急停</button>
+    </div>
+  </div>
+  <div class="sub" id="adMetaLine">遵循《有界自治驱动与夜班模式规范》：PM 达标满意自动停机 · 夜班(22:00-10:00)决策写夜班日志 · 5 条熔断阀</div>
+  <div class="driver-notice" id="adNotice"></div>
+  <div class="driver-form">
+    <input class="driver-input" id="adMission" type="text" placeholder="输入本轮目标（留空则自动推进现有 [DISPATCHED] 队列）">
+    <div class="driver-grid">
+      <label>决策模式
+        <select class="driver-sel" id="adMode">
+          <option value="auto">自动（22:00-10:00 夜班托管）</option>
+          <option value="day">☀️ 白班（遇 PENDING 暂停等人类）</option>
+          <option value="night">🌙 夜班托管（PM 自主拍板写日志）</option>
+        </select>
+      </label>
+      <label>总唤醒上限
+        <input class="driver-input" id="adMaxTotal" type="number" min="1" max="20" value="8">
+      </label>
+      <label>单单返工上限
+        <input class="driver-input" id="adMaxRetry" type="number" min="1" max="5" value="2">
+      </label>
+      <label>并发上限
+        <select class="driver-sel" id="adMaxConc">
+          <option value="1">1（推荐·防冲突）</option>
+          <option value="2">2（双路并行）</option>
+        </select>
+      </label>
+    </div>
+    <div class="driver-actions">
+      <button class="btn primary" id="adStartBtn" type="button">🚀 启动有界自治</button>
+      <button class="btn" id="adRefreshBtn" type="button">刷新状态</button>
+    </div>
+  </div>
+  <div class="driver-logs" id="adLogs">暂无自治驱动日志。</div>
+</section>
+
 ${busCard}
 <h2>DSH 项目</h2>
 <a class="card dsh" href="/">
   <div class="row"><strong>FeiTuCart（DSH Web）</strong><span class="pill">原入口 /</span></div>
   <div class="sub">进入原有 DSH Web 实时会话界面</div>
 </a>
-<h2>Antigravity 项目（/ag）</h2>
+<h2>Antigravity 全部角色与工作区（/ag）</h2>
 <a class="card" href="/ag">
   <div class="row"><strong>打开 Antigravity 控制台</strong><span class="pill">全部历史会话</span></div>
-  <div class="sub">查看桌面端 / 移动端全部历史记录、继续对话或新建会话</div>
+  <div class="sub">查看桌面端 / antigravity-cli 全部历史记录、文件树编辑器与工单总线</div>
 </a>
 ${cards}
-</div></body></html>`;
+</div>
+<script>
+(function(){
+  var elPill = document.getElementById('adStatusPill');
+  var elStop = document.getElementById('adStopBtn');
+  var elStart = document.getElementById('adStartBtn');
+  var elRefresh = document.getElementById('adRefreshBtn');
+  var elNotice = document.getElementById('adNotice');
+  var elMeta = document.getElementById('adMetaLine');
+  var elLogs = document.getElementById('adLogs');
+  var elMission = document.getElementById('adMission');
+  var elMode = document.getElementById('adMode');
+  var elMaxTotal = document.getElementById('adMaxTotal');
+  var elMaxRetry = document.getElementById('adMaxRetry');
+  var elMaxConc = document.getElementById('adMaxConc');
+
+  function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+  function api(m,u,b){
+    return fetch(u,{method:m,credentials:'same-origin',headers:b?{'Content-Type':'application/json'}:{},body:b?JSON.stringify(b):undefined})
+      .then(function(r){return r.json().then(function(d){if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d;});});
+  }
+  function render(data){
+    var st = data && data.state ? data.state : {};
+    var s = st.status || 'IDLE';
+    var modeTxt = st.effectiveMode === 'night' ? '🌙夜班' : '☀️白班';
+    var cnt = st.counters || {};
+    var lim = st.limits || {};
+    if (s === 'RUNNING') {
+      elPill.textContent = '🟢 自治运行中（第 ' + (cnt.round || 0) + ' 轮 · ' + modeTxt + '）';
+      elPill.style.background = '#16422c'; elPill.style.color = '#6ef2b1';
+      elStop.style.display = 'inline-block';
+      elStart.disabled = true;
+    } else if (s === 'GOAL_SATISFIED') {
+      elPill.textContent = '🎉 已达标停机 · 请验收';
+      elPill.style.background = '#174231'; elPill.style.color = '#7cf7c1';
+      elStop.style.display = 'none';
+      elStart.disabled = false;
+    } else if (s === 'PAUSED_WAITING_HUMAN') {
+      elPill.textContent = '🟡 暂停等待人类拍板';
+      elPill.style.background = '#573c12'; elPill.style.color = '#fde047';
+      elStop.style.display = 'none';
+      elStart.disabled = false;
+    } else if (s === 'FUSE_TRIPPED' || s === 'REDLINE_STOP' || s === 'STOPPED_BY_HUMAN') {
+      elPill.textContent = '🔴 ' + (s === 'REDLINE_STOP' ? '红线强停' : (s === 'FUSE_TRIPPED' ? '熔断停机' : '已手动急停'));
+      elPill.style.background = '#541e25'; elPill.style.color = '#fca5a5';
+      elStop.style.display = 'none';
+      elStart.disabled = false;
+    } else {
+      elPill.textContent = '⚪ 待命（当前时段：' + modeTxt + '）';
+      elPill.style.background = '#1e3561'; elPill.style.color = '#8cb4ff';
+      elStop.style.display = 'none';
+      elStart.disabled = false;
+    }
+
+    var activeNames = (st.activeDispatches || []).map(function(a){return a.roleId + (a.ticketId ? '('+a.ticketId+')' : '');}).join(', ');
+    elMeta.textContent = '唤醒 ' + (cnt.totalDispatches || 0) + '/' + (lim.maxTotalDispatches || 8) +
+      ' · 连续异常 ' + (cnt.consecutiveFailures || 0) + '/' + (lim.maxConsecutiveFailures || 2) +
+      (activeNames ? (' · 运行中: ' + activeNames) : '') +
+      (st.mission ? (' · 目标: ' + st.mission) : '');
+
+    elNotice.className = 'driver-notice';
+    if (st.humanNotice || st.pmSummary) {
+      var cls = s === 'GOAL_SATISFIED' ? 'ok' : (s === 'PAUSED_WAITING_HUMAN' ? 'warn' : 'err');
+      elNotice.className = 'driver-notice ' + cls;
+      elNotice.innerHTML = '<div>' + esc(st.humanNotice || st.stopReason) + '</div>' +
+        (st.pmSummary ? ('<div style="margin-top:6px;opacity:.92"><strong>PM 摘要：</strong>' + esc(st.pmSummary) + '</div>') : '');
+    }
+
+    var logs = data && data.recentLogs ? data.recentLogs : [];
+    if (!logs.length) {
+      elLogs.textContent = '暂无自治驱动日志（启动后实时写入 tmp/auto-driver-log.jsonl）。';
+    } else {
+      elLogs.innerHTML = logs.slice(0, 12).map(function(l){
+        return '<div>[' + esc((l.time||'').slice(11)) + '] <b>' + esc(l.event) + '</b> ' +
+          esc(l.role || '') + (l.ticketId ? (' ' + esc(l.ticketId)) : '') +
+          (l.status ? (' [' + esc(l.status) + ']') : '') +
+          (l.reason ? (' — ' + esc(l.reason)) : '') + '</div>';
+      }).join('');
+    }
+  }
+  function refresh(){
+    api('GET','/ag/api/auto-driver/status').then(render).catch(function(e){elPill.textContent='状态读取失败';});
+  }
+  elStart.addEventListener('click',function(){
+    elStart.disabled = true;
+    api('POST','/ag/api/auto-driver/start',{
+      mission: elMission.value.trim(),
+      mode: elMode.value,
+      maxTotalDispatches: Number(elMaxTotal.value)||8,
+      maxRetriesPerTicket: Number(elMaxRetry.value)||2,
+      maxConcurrency: Number(elMaxConc.value)||1
+    }).then(render).catch(function(e){alert('启动失败：'+e.message);elStart.disabled=false;});
+  });
+  elStop.addEventListener('click',function(){
+    if (!confirm('确认立即急停有界自治驱动并中断当前自动派发中的会话？')) return;
+    api('POST','/ag/api/auto-driver/stop',{reason:'人类在 /hub 触发一键急停'}).then(render).catch(function(e){alert('急停失败：'+e.message);});
+  });
+  elRefresh.addEventListener('click',refresh);
+  refresh();
+  setInterval(refresh, 8000);
+})();
+</script>
+</body></html>`;
   }
 
   function escapeHtml(s) {
@@ -1749,11 +2183,51 @@ ${cards}
           defaultMode: cfg.default_mode || 'bypass',
           inboxDir: getInboxDir(),
           busCounts: busSummary.counts,
+          autoDriver: autoDriver.getStatus().state,
           extraDirs: getExtraDirs(),
           projects: getProjects(),
           activeProcesses: Array.from(sessions.values()).filter((s) => s.processActive).length,
           sessionCount: sessions.size,
         });
+        return true;
+      }
+
+      // 有界自治驱动器 & 夜班托管 API
+      if (p === '/ag/api/auto-driver/status' && req.method === 'GET') {
+        res.__tag = 'ag-api';
+        sendJson(res, 200, autoDriver.getStatus());
+        return true;
+      }
+      if (p === '/ag/api/auto-driver/start' && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const body = await readJsonBody(req);
+        sendJson(res, 200, autoDriver.start(body || {}));
+        return true;
+      }
+      if (p === '/ag/api/auto-driver/stop' && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const body = await readJsonBody(req);
+        sendJson(res, 200, autoDriver.emergencyStop(body && body.reason));
+        return true;
+      }
+      if (p === '/ag/api/auto-driver/signal' && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const body = await readJsonBody(req);
+        sendJson(res, 200, autoDriver.applySignal(body || {}));
+        return true;
+      }
+      if (p === '/ag/api/auto-driver/tick' && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        autoDriver.tick();
+        sendJson(res, 200, autoDriver.getStatus());
+        return true;
+      }
+      if (p === '/ag/api/auto-driver/night-log' && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const body = await readJsonBody(req);
+        const nightFile = autoDriverMod.resolveNightLogFile(getInboxDir());
+        const written = autoDriverMod.appendNightDecisionRecord(nightFile, body || {});
+        sendJson(res, 200, { ok: true, nightLogFile: written });
         return true;
       }
 
@@ -1822,28 +2296,14 @@ ${cards}
           return true;
         }
 
-        const projects = getProjects();
-        const targetProj = projects.find((x) => x.id === targetRole);
-        if (!targetProj) {
-          sendJson(res, 400, { error: '目标角色未在 config.json 配置：' + targetRole });
+        let targetProj, targetSession;
+        try {
+          const resolved = resolveOrCreateRoleSession(targetRole);
+          targetProj = resolved.targetProj;
+          targetSession = resolved.targetSession;
+        } catch (e) {
+          sendJson(res, 400, { error: e.message });
           return true;
-        }
-
-        // 优先复用该角色已有远程会话；否则挂载其桌面端最近会话；否则新建会话
-        let targetSession = null;
-        for (const s of sessions.values()) {
-          if (s.projectId === targetRole) {
-            if (!targetSession || s.updatedAt > targetSession.updatedAt) targetSession = s;
-          }
-        }
-        if (!targetSession) {
-          const deskMatch = listDesktopConversations().find((c) => c.projectId === targetRole);
-          targetSession = createSession({
-            projectId: targetRole,
-            conversationId: deskMatch ? deskMatch.id : '',
-            source: deskMatch ? 'app' : 'cli',
-            title: deskMatch ? deskMatch.title : targetProj.name,
-          });
         }
         if (targetSession.status === 'running') {
           sendJson(res, 409, { error: '目标角色 ' + targetProj.name + ' 当前正在执行任务，请等待完成后再派发' });
@@ -2300,6 +2760,7 @@ ${cards}
   }
 
   function shutdown() {
+    autoDriver.shutdown();
     clearInterval(heartbeatTimer);
     for (const s of sessions.values()) {
       releaseProcess(s, false);
@@ -2312,10 +2773,13 @@ ${cards}
     shutdown,
     _internal: {
       sessions,
+      autoDriver,
       handleStreamEvent,
       createSession,
       sendUserMessage,
       listDesktopConversations,
+      listCliDiskConversations,
+      findBestConversationForProject,
       importDesktopConversationToCli,
       loadTranscriptMessages,
       buildAgyArgs,
@@ -2332,6 +2796,7 @@ module.exports = {
   parseModelsOutput,
   parseConversationsOutput,
   parsePbtxtTitle,
+  parsePbtxtTags,
   extractUserPromptText,
   parseTranscriptJsonl,
   matchProjectForText,

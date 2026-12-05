@@ -800,3 +800,193 @@ test('adapter session file tree, preview, edit conflict detection, create, renam
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('T-016: discovers antigravity-cli top-level conversations (e.g. _QA_) by title/ft-role tag and binds /hub & dispatch', async () => {
+  const { parsePbtxtTags } = require('./antigravity');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cli-disc-'));
+  const desktopDir = path.join(tmpDir, 'desktop');
+  const cliDir = path.join(tmpDir, 'cli');
+  const projDir = path.join(tmpDir, 'openGamePrj');
+  const qaConvId = 'bb1b7a13-0d35-46b8-8def-02820754634d';
+  const internalConvId = '2cfed3b5-795c-4aa7-b657-bb50df417a3d';
+
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.mkdirSync(path.join(cliDir, 'conversations'), { recursive: true });
+  fs.mkdirSync(path.join(cliDir, 'annotations'), { recursive: true });
+  fs.mkdirSync(path.join(cliDir, 'cache'), { recursive: true });
+
+  fs.writeFileSync(path.join(cliDir, 'conversations', qaConvId + '.db'), Buffer.from('QA_DB'));
+  fs.writeFileSync(path.join(cliDir, 'annotations', qaConvId + '.pbtxt'), 'title:"_QA_ 测试与发行高手"\ntags:"ft-studio"\ntags:"ft-role:QA"\n');
+  fs.writeFileSync(path.join(cliDir, 'cache', 'conversation_metadata.json'), JSON.stringify({
+    conversations: {
+      [internalConvId]: { is_internal: true, last_modified_time: '2026-12-05T21:00:00+08:00' },
+      [qaConvId]: {
+        is_internal: false,
+        summary: { ID: qaConvId, Title: '_QA_ 测试与发行高手', Preview: '测试基线摸底', AppDataDir: 'antigravity-cli' },
+        last_modified_time: '2026-12-05T21:16:00+08:00',
+      },
+    },
+  }));
+
+  assert.deepEqual(parsePbtxtTags('title:"x"\ntags:"ft-studio"\ntags:"ft-role:QA"'), ['ft-studio', 'ft-role:QA']);
+
+  const projects = [
+    { id: 'PM', name: '项目经理', aliases: ['_项目经理_'], cwd: projDir },
+    { id: 'QA', name: '测试与发行高手', aliases: ['_QA_'], cwd: projDir },
+    { id: 'openGamePrj', name: 'openGamePrj 根目录', cwd: projDir },
+  ];
+  // 防误匹配：equal 不应命中 QA，npm 不应命中 PM；ft-role:QA 最高优先级
+  assert.equal(matchProjectForText('equal check with npm', '', projects, []).id, 'openGamePrj');
+  assert.equal(matchProjectForText('随便标题', '', projects, ['ft-role:QA']).id, 'QA');
+
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({ antigravity: { projects } }));
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    desktopDataDir: desktopDir,
+    cliDataDir: cliDir,
+    disablePersistence: true,
+    disableAutoDriverTimer: true,
+  });
+
+  const cliConvs = adapter._internal.listCliDiskConversations();
+  assert.equal(cliConvs.length, 1);
+  assert.equal(cliConvs[0].id, qaConvId);
+  assert.equal(cliConvs[0].projectId, 'QA');
+  assert.equal(cliConvs[0].title, '_QA_ 测试与发行高手');
+
+  // /hub 页面应自动把 QA 卡片绑定到该 CLI 会话（source=cli）
+  let hubCode = 0, hubHtml = '';
+  await adapter.handleRequest({ url: '/hub', method: 'GET' }, { writeHead(c) { hubCode = c; }, end(s) { hubHtml += s || ''; } });
+  assert.equal(hubCode, 200);
+  assert.ok(hubHtml.includes(qaConvId));
+  assert.ok(hubHtml.includes('source=cli'));
+  assert.ok(hubHtml.includes('有界自治驱动与夜班托管'));
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('T-025: auto-driver converges via dispatch -> worker DONE -> PM GOAL_SATISFIED, enforces fuse & night log', async () => {
+  const bus = require('./bus');
+  const autoDriverMod = require('./auto-driver');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-driver-'));
+  const brainDir = path.join(tmpDir, 'SimpleFileBrain');
+  const inboxDir = path.join(brainDir, 'Agent_Inbox');
+  const logFile = path.join(tmpDir, 'tmp', 'auto-driver-log.jsonl');
+  const projDir = path.join(tmpDir, 'FeiTuTeamPrj');
+  fs.mkdirSync(inboxDir, { recursive: true });
+  fs.mkdirSync(projDir, { recursive: true });
+
+  // 1. 验证夜班时段规则（22:00 - 10:00）
+  assert.equal(autoDriverMod.resolveEffectiveMode('auto', new Date(2026, 11, 5, 22, 30).getTime()), 'night');
+  assert.equal(autoDriverMod.resolveEffectiveMode('auto', new Date(2026, 11, 6, 8, 15).getTime()), 'night');
+  assert.equal(autoDriverMod.resolveEffectiveMode('auto', new Date(2026, 11, 5, 14, 0).getTime()), 'day');
+  assert.equal(autoDriverMod.resolveEffectiveMode('night', new Date(2026, 11, 5, 14, 0).getTime()), 'night');
+
+  // 2. 验证夜班决策三段日志写入格式（问题描述 / 分析过程 / 决定）
+  const nightFile = autoDriverMod.resolveNightLogFile(inboxDir, new Date(2026, 11, 5, 23, 0).getTime());
+  autoDriverMod.appendNightDecisionRecord(nightFile, {
+    ticketId: 'T-20261205-099',
+    problem: '音频采样率选 44.1k 还是 48k',
+    analysis: '三端浏览器均原生支持 44.1k 且体积更小',
+    decision: '采用 44.1kHz OGG/MP3 双轨',
+  });
+  const nightDoc = fs.readFileSync(nightFile, 'utf8');
+  assert.ok(nightDoc.includes('问题描述'));
+  assert.ok(nightDoc.includes('分析过程'));
+  assert.ok(nightDoc.includes('决定'));
+
+  // 3. 跑通完整闭环：派发 -> 执行完工 -> 自动唤醒 PM -> PM 写 GOAL_SATISFIED 温和停机
+  const t1 = bus.createTicket(inboxDir, { from: 'PM', to: 'FeiTuTeamPrj', priority: 'P0', title: '修复测试任务', detail: '执行测试' });
+  bus.updateTicketStatus(inboxDir, t1.id, { status: 'DISPATCHED' });
+
+  const mockSessions = new Map();
+  const dispatched = [];
+  let sidSeq = 1;
+  const driver = autoDriverMod.createAutoDriver({
+    getInboxDir: () => inboxDir,
+    getProjects: () => [
+      { id: 'PM', name: '项目经理', cwd: tmpDir },
+      { id: 'FeiTuTeamPrj', name: '废土小队', cwd: projDir },
+    ],
+    dispatchRolePrompt: ({ roleId, prompt, ticketId }) => {
+      const sid = 's_' + (sidSeq++);
+      const sess = { id: sid, roleId, status: 'running' };
+      mockSessions.set(sid, sess);
+      dispatched.push({ sid, roleId, ticketId, prompt });
+      return { sessionId: sid, cwd: roleId === 'PM' ? tmpDir : projDir, session: sess };
+    },
+    getSessionById: (sid) => mockSessions.get(sid) || null,
+    cancelSession: (sid) => { const s = mockSessions.get(sid); if (s) s.status = 'idle'; },
+    rootDir: tmpDir,
+    logFile,
+    disableTimer: true,
+  });
+
+  // 启动（不填 mission，直接执行已有 [DISPATCHED] 队列）
+  const st0 = driver.start({ mode: 'day', maxTotalDispatches: 6, maxRetriesPerTicket: 2, maxConcurrency: 1 });
+  assert.equal(st0.state.status, 'RUNNING');
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0].roleId, 'FeiTuTeamPrj');
+  assert.equal(dispatched[0].ticketId, t1.id);
+
+  // 模拟执行角色完工：改 [DONE] 并投验收单给 PM
+  bus.updateTicketStatus(inboxDir, t1.id, { status: 'DONE', reply: '单测全绿' });
+  const tReview = bus.createTicket(inboxDir, { from: 'FeiTuTeamPrj', to: 'PM', priority: 'P0', title: '提请验收 ' + t1.id, detail: '请复核' });
+  mockSessions.get(dispatched[0].sid).status = 'idle';
+
+  // 下一拍：自动结算 worker 并唤醒 PM 验收
+  driver.tick();
+  assert.equal(dispatched.length, 2);
+  assert.equal(dispatched[1].roleId, 'PM');
+
+  // 模拟 PM 判定达标满意，写入 auto-driver-state.json（status = GOAL_SATISFIED）
+  bus.updateTicketStatus(inboxDir, tReview.id, { status: 'DONE', reply: '验收 PASS' });
+  const statePath = path.join(inboxDir, 'auto-driver-state.json');
+  const curDisk = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  curDisk.status = 'GOAL_SATISFIED';
+  curDisk.pmSummary = '全部工单验收通过，单测全绿。';
+  fs.writeFileSync(statePath, JSON.stringify(curDisk, null, 2), 'utf8');
+  mockSessions.get(dispatched[1].sid).status = 'idle';
+
+  driver.tick();
+  const finalSt = driver.getStatus();
+  assert.equal(finalSt.state.status, 'GOAL_SATISFIED');
+  assert.ok(finalSt.state.pmSummary.includes('验收通过'));
+  assert.ok(finalSt.recentLogs.length >= 3);
+  assert.equal(fs.existsSync(logFile), true);
+
+  // 4. 验证白班遇 [PENDING] 自动暂停，夜班自动唤醒 PM 决策；以及超上限熔断与一键急停
+  const tPend = bus.createTicket(inboxDir, { from: 'AssetDev', to: 'FeiTuTeamPrj', priority: 'P1', title: '待拍板方案', detail: '二选一' });
+  const stDay = driver.start({ mode: 'day', maxTotalDispatches: 5, maxRetriesPerTicket: 2 });
+  assert.equal(stDay.state.status, 'PAUSED_WAITING_HUMAN');
+  assert.ok(stDay.state.humanNotice.includes(tPend.id));
+
+  // 切夜班模式：遇 [PENDING] 不停，唤醒 PM 并带上夜班日志要求
+  dispatched.length = 0;
+  const stNight = driver.start({ mode: 'night', maxTotalDispatches: 5, maxRetriesPerTicket: 2 });
+  assert.equal(stNight.state.status, 'RUNNING');
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0].roleId, 'PM');
+  assert.ok(dispatched[0].prompt.includes('夜班'));
+
+  // 一键急停：立即取消活跃会话并停机
+  const stStopped = driver.emergencyStop('测试急停');
+  assert.equal(stStopped.state.status, 'STOPPED_BY_HUMAN');
+  assert.equal(mockSessions.get(dispatched[0].sid).status, 'idle');
+
+  // 超上限熔断测试（连续未完工触达单单重试上限）
+  bus.updateTicketStatus(inboxDir, tPend.id, { status: 'DISPATCHED' });
+  dispatched.length = 0;
+  driver.start({ mode: 'day', maxTotalDispatches: 5, maxRetriesPerTicket: 1, maxConsecutiveFailures: 3 });
+  assert.equal(dispatched.length, 1);
+  // 会话结束但工单仍未改 DONE，已达 maxRetriesPerTicket=1 -> 熔断
+  mockSessions.get(dispatched[0].sid).status = 'idle';
+  driver.tick();
+  assert.equal(driver.getStatus().state.status, 'FUSE_TRIPPED');
+
+  driver.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
