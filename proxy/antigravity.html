@@ -1,0 +1,1316 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Antigravity 远程控制台</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0;height:100%;height:-webkit-fill-available;background:#0f1219;color:#e6ebf5;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;overflow:hidden}
+.app{display:flex;flex-direction:column;height:100vh;height:-webkit-fill-available;height:100dvh;width:100%;position:relative}
+
+/* 顶栏 */
+.topbar{flex:0 0 auto;display:flex;align-items:center;gap:8px;padding:calc(8px + env(safe-area-inset-top)) 10px 8px;background:#151a26;border-bottom:1px solid #242d40;z-index:10}
+.btn{appearance:none;border:1px solid #2b354b;background:#1d2436;color:#dce4f5;border-radius:9px;padding:7px 10px;font-size:13px;line-height:1.2;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:4px;white-space:nowrap}
+.btn:active{background:#29334d}
+.btn.primary{background:#3563eb;border-color:#4472f7;color:#fff;font-weight:600}
+.btn.warn{background:#4b3214;border-color:#8a5a1f;color:#fcd34d}
+.btn.danger{background:#5b1f27;border-color:#8a2c38;color:#ffb4bd}
+.btn.sm{padding:5px 8px;font-size:12px;border-radius:7px}
+.title-box{flex:1;min-width:0;display:flex;flex-direction:column}
+.title-main{font-size:14px;font-weight:600;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.title-sub{font-size:11px;color:#8c99b2;display:flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#6b768f;flex:0 0 auto}
+.dot.ok{background:#34d399}
+.dot.run{background:#60a5fa;box-shadow:0 0 8px #60a5fa}
+.dot.err{background:#f87171}
+
+/* 桌面端同步提示条 */
+.sync-banner{flex:0 0 auto;display:none;align-items:center;justify-content:space-between;gap:8px;padding:7px 12px;background:#2a2012;border-bottom:1px solid #5c431b;font-size:12px;color:#fcd34d}
+.sync-banner.show{display:flex}
+
+/* 配置条 */
+.settings-bar{flex:0 0 auto;background:#131823;border-bottom:1px solid #242d40;padding:8px 10px;display:none;flex-wrap:wrap;gap:8px;align-items:center}
+.settings-bar.open{display:flex}
+.field{display:flex;align-items:center;gap:5px;font-size:12px;color:#9aa7bd}
+.field select{background:#1b2233;color:#e6ebf5;border:1px solid #2f3b54;border-radius:7px;padding:5px 8px;font-size:16px;max-width:190px}
+
+/* 消息区 */
+.chat{flex:1 1 auto;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px 12px 16px;display:flex;flex-direction:column;gap:12px}
+.empty{margin:auto;text-align:center;max-width:340px;color:#8c99b2;padding:20px 10px}
+.empty h2{font-size:18px;color:#fff;margin:0 0 8px}
+.empty p{font-size:13px;line-height:1.5;margin:0 0 14px}
+.chips{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+.chip{background:#1a2234;border:1px solid #2c3852;color:#b8c8e8;border-radius:99px;padding:7px 12px;font-size:12px;cursor:pointer}
+.chip:active{background:#25314b}
+
+.msg{display:flex;flex-direction:column;max-width:96%}
+.msg.user{align-self:flex-end;align-items:flex-end}
+.msg.assistant{align-self:flex-start;width:100%}
+.msg.system{align-self:center;max-width:94%}
+
+.bubble{padding:10px 13px;border-radius:14px;font-size:15px;line-height:1.55;word-break:break-word}
+.msg.user .bubble{background:#2952cc;color:#fff;border-bottom-right-radius:4px;white-space:pre-wrap}
+.msg.assistant .bubble{background:#181e2c;border:1px solid #253047;color:#e8edf7;border-bottom-left-radius:4px}
+.msg.system .bubble{background:#161c28;border:1px dashed #2c3750;color:#9aa7bd;font-size:12px;padding:6px 11px;border-radius:10px;text-align:center}
+
+.md p{margin:0 0 8px}
+.md p:last-child{margin-bottom:0}
+.md h1,.md h2,.md h3{margin:10px 0 6px;color:#fff;line-height:1.3}
+.md h1{font-size:17px}.md h2{font-size:16px}.md h3{font-size:15px}
+.md ul,.md ol{margin:4px 0 8px;padding-left:20px}
+.md li{margin:2px 0}
+.md code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;background:#0f1420;border:1px solid #263149;padding:1px 5px;border-radius:5px;color:#9cc2ff}
+.md pre{position:relative;margin:8px 0;padding:10px;background:#0b0f18;border:1px solid #253047;border-radius:9px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+.md pre code{background:transparent;border:0;padding:0;color:#dbe7ff;font-size:12px;line-height:1.45;white-space:pre}
+.md a{color:#7aa2ff;text-decoration:underline}
+
+/* 工具卡片 */
+.tools{display:flex;flex-direction:column;gap:6px;margin-bottom:8px}
+details.tool{background:#121723;border:1px solid #263149;border-radius:9px;overflow:hidden}
+details.tool summary{list-style:none;cursor:pointer;padding:7px 10px;font-size:12px;color:#a8b8d6;display:flex;align-items:center;justify-content:space-between;gap:8px}
+details.tool summary::-webkit-details-marker{display:none}
+.tool-name{font-family:ui-monospace,Menlo,monospace;color:#7fb0ff;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tool-state{font-size:11px;padding:1px 6px;border-radius:99px;background:#1c2942;color:#8cb4ff;flex:0 0 auto}
+.tool-state.done{background:#143326;color:#5ce0a0}
+.tool-state.err{background:#3f1d22;color:#ff8a95}
+.tool-body{padding:8px 10px;border-top:1px solid #20293d;font-family:ui-monospace,Menlo,monospace;font-size:11px;color:#b8c4dc;white-space:pre-wrap;word-break:break-all;max-height:260px;overflow:auto}
+
+.meta{margin-top:6px;font-size:11px;color:#7886a3;display:flex;flex-wrap:wrap;gap:8px}
+.err-box{margin-top:8px;padding:8px 10px;border-radius:8px;background:#361920;border:1px solid #6b2735;color:#ff9ba6;font-size:12px;white-space:pre-wrap}
+
+/* 底部输入区 */
+.composer{flex:0 0 auto;background:#151a26;border-top:1px solid #242d40;padding:8px 10px calc(8px + env(safe-area-inset-bottom));display:flex;gap:8px;align-items:flex-end}
+.composer textarea{flex:1;min-height:40px;max-height:140px;resize:none;background:#0e121b;color:#f0f4fc;border:1px solid #2d3850;border-radius:11px;padding:9px 11px;font-size:16px;line-height:1.4;font-family:inherit;outline:none}
+.composer textarea:focus{border-color:#4b77f5}
+.send-btn{flex:0 0 auto;height:40px;min-width:64px;border-radius:11px;font-size:14px}
+
+/* 抽屉 */
+.mask{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:30;display:none}
+.mask.open{display:block}
+.drawer{position:fixed;top:0;bottom:0;left:0;width:88%;max-width:360px;background:#131823;border-right:1px solid #263149;z-index:40;transform:translateX(-102%);transition:transform .2s ease;display:flex;flex-direction:column;padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}
+.drawer.open{transform:translateX(0)}
+.drawer-head{display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid #232c40}
+.drawer-head strong{font-size:15px;color:#fff}
+.drawer-body{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:10px 12px 24px}
+.sec-title{font-size:11px;letter-spacing:.05em;color:#7aa2ff;text-transform:uppercase;margin:14px 0 8px;display:flex;align-items:center;justify-content:space-between}
+.sec-title:first-child{margin-top:4px}
+.item{background:#1a2132;border:1px solid #28334b;border-radius:10px;padding:10px 11px;margin-bottom:8px;cursor:pointer}
+.item.active{border-color:#4b77f5;background:#1e2944}
+.item-row{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.item-name{font-size:14px;font-weight:600;color:#eff3fc;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.item-sub{font-size:11px;color:#8c99b2;margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.item-preview{font-size:11px;color:#75839e;margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.item-actions{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+.tag{font-size:10px;padding:2px 6px;border-radius:99px;background:#23304d;color:#9bbdff;flex:0 0 auto}
+.tag.live{background:#143628;color:#5ce0a0}
+.tag.busy{background:#472c15;color:#fbbf24}
+.tag.app{background:#2d2252;color:#c4b5fd}
+.perm-fix{margin-top:6px;padding:7px 9px;border-radius:8px;background:#2b2112;border:1px solid #6b4e1e;color:#fcd34d;font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+
+/* 文件记忆交接弹窗 */
+.modal-mask{position:fixed;inset:0;background:rgba(0,0,0,.62);z-index:45;display:none;align-items:flex-end;justify-content:center}
+.modal-mask.open{display:flex}
+.modal{width:100%;max-width:540px;max-height:86vh;background:#151b29;border:1px solid #2b3752;border-radius:16px 16px 0 0;display:flex;flex-direction:column;padding-bottom:calc(12px + env(safe-area-inset-bottom))}
+.modal-head{display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid #242e44}
+.modal-head strong{font-size:15px;color:#fff}
+.modal-body{padding:12px 14px;overflow-y:auto;-webkit-overflow-scrolling:touch;display:flex;flex-direction:column;gap:10px}
+.modal-file{background:#101521;border:1px solid #253048;border-radius:10px;padding:9px 11px;font-size:12px;color:#9eb0cc}
+.modal-file b{color:#e8eefc;display:block;margin-bottom:3px;font-size:13px}
+.modal-input{width:100%;background:#0e121b;color:#f0f4fc;border:1px solid #2d3850;border-radius:9px;padding:9px 11px;font-size:16px;font-family:inherit;outline:none}
+.modal-actions{display:flex;flex-wrap:wrap;gap:8px}
+.modal-actions .btn{flex:1 1 46%;padding:10px 10px}
+.copy-box{display:flex;gap:6px;align-items:center}
+.copy-box input{flex:1;background:#0e121b;color:#a8c4ff;border:1px solid #26324b;border-radius:8px;padding:7px 9px;font-size:13px}
+.doc-preview{display:none;background:#0c1019;border:1px solid #242f46;border-radius:10px;padding:10px;max-height:240px;overflow:auto;font-family:ui-monospace,Menlo,monospace;font-size:11px;line-height:1.5;color:#cbd6ea;white-space:pre-wrap;word-break:break-word}
+.doc-preview.open{display:block}
+.badge{display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 4px;border-radius:99px;background:#d97706;color:#fff;font-size:10px;font-weight:700}
+.bus-tabs{display:flex;gap:6px;flex-wrap:wrap}
+.bus-tab{padding:5px 10px;font-size:12px;border-radius:99px;border:1px solid #2b354b;background:#1a2234;color:#9eb0cc;cursor:pointer}
+.bus-tab.active{background:#2d4ea6;border-color:#4472f7;color:#fff}
+.ticket-card{background:#111725;border:1px solid #27334d;border-radius:11px;padding:10px 11px;display:flex;flex-direction:column;gap:5px}
+.ticket-card.pending{border-color:#78531b}
+.ticket-card.dispatched{border-color:#2b5797}
+.ticket-head{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.ticket-title{font-size:14px;font-weight:600;color:#f0f4fc}
+.ticket-meta{font-size:11px;color:#8c99b2}
+.ticket-detail{font-size:12px;color:#cfd9ec;line-height:1.45;white-space:pre-wrap}
+.ticket-reply{font-size:11px;color:#8ec5a8;background:#10221b;border:1px solid #1f4435;border-radius:7px;padding:6px 8px;white-space:pre-wrap}
+.bus-form{display:none;background:#101521;border:1px solid #2a3754;border-radius:11px;padding:10px;flex-direction:column;gap:8px}
+.bus-form.open{display:flex}
+.bus-form select,.bus-form input,.bus-form textarea{width:100%;background:#0c1018;color:#f0f4fc;border:1px solid #2d3850;border-radius:8px;padding:8px 9px;font-size:16px;font-family:inherit}
+.toast{position:fixed;left:50%;bottom:calc(74px + env(safe-area-inset-bottom));transform:translateX(-50%);background:#232d45;border:1px solid #3c4d73;color:#eef3ff;padding:8px 14px;border-radius:10px;font-size:12px;z-index:50;max-width:90%;display:none;box-shadow:0 6px 20px rgba(0,0,0,.45)}
+.toast.show{display:block}
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="topbar">
+    <button class="btn" id="btnMenu" type="button">☰ 会话</button>
+    <div class="title-box">
+      <div class="title-main" id="hdrTitle">Antigravity</div>
+      <div class="title-sub"><span class="dot" id="hdrDot"></span><span id="hdrSub">加载中...</span></div>
+    </div>
+    <button class="btn sm" id="btnBus" type="button">工单 <span class="badge" id="busBadge" style="display:none">0</span></button>
+    <button class="btn sm" id="btnHandoff" type="button" style="display:none">交接</button>
+    <button class="btn sm" id="btnSettings" type="button">⚙</button>
+    <a class="btn sm" href="/">DSH</a>
+  </div>
+
+  <div class="sync-banner" id="syncBanner">
+    <span>检测到桌面端有更新的对话进度</span>
+    <button class="btn sm warn" id="btnSyncBanner" type="button">同步桌面进度</button>
+  </div>
+
+  <div class="settings-bar" id="settingsBar">
+    <label class="field">模型
+      <select id="selModel"><option value="">CLI 默认</option></select>
+    </label>
+    <label class="field">权限
+      <select id="selMode">
+        <option value="bypass">bypass（推荐 · 远程全放行）</option>
+        <option value="auto">auto（受限沙箱）</option>
+        <option value="accept-edits">accept-edits</option>
+        <option value="plan">plan（只规划）</option>
+      </select>
+    </label>
+    <button class="btn sm warn" id="btnSyncDesktop" type="button" style="display:none">同步桌面进度</button>
+    <button class="btn sm" id="btnRelease" type="button" title="释放 agy 常驻进程">释放进程</button>
+    <a class="btn sm" href="/hub">总控台</a>
+  </div>
+
+  <div class="chat" id="chat"></div>
+
+  <div class="composer">
+    <textarea id="input" rows="1" placeholder="输入指令继续对话..."></textarea>
+    <button class="btn primary send-btn" id="btnSend" type="button">发送</button>
+  </div>
+</div>
+
+<div class="mask" id="mask"></div>
+<aside class="drawer" id="drawer">
+  <div class="drawer-head">
+    <strong>项目与历史会话</strong>
+    <div style="display:flex;gap:6px">
+      <button class="btn sm" id="btnRefresh" type="button">刷新</button>
+      <button class="btn sm" id="btnCloseDrawer" type="button">关闭</button>
+    </div>
+  </div>
+  <div class="drawer-body">
+    <div class="sec-title"><span>快速切换入口</span></div>
+    <div style="display:flex;gap:8px;margin-bottom:10px">
+      <a class="btn sm" style="flex:1" href="/">← FeiTuCart (DSH)</a>
+      <a class="btn sm" style="flex:1" href="/hub">总控台 /hub</a>
+    </div>
+
+    <div class="sec-title"><span>Antigravity 项目（点此续接或新建）</span></div>
+    <div id="projList"></div>
+
+    <div class="sec-title"><span>桌面端 Antigravity 历史会话</span></div>
+    <div id="desktopConvList"></div>
+
+    <div class="sec-title"><span>移动端 / 远程会话</span></div>
+    <div id="sessList"></div>
+
+    <div class="sec-title"><span>CLI 本地历史会话</span></div>
+    <div id="cliConvList"></div>
+  </div>
+</aside>
+
+<div class="modal-mask" id="busMask">
+  <div class="modal">
+    <div class="modal-head">
+      <strong>📬 跨 Agent 工单总线</strong>
+      <div style="display:flex;gap:6px">
+        <button class="btn sm primary" id="btnToggleNewTicket" type="button">+ 新建</button>
+        <button class="btn sm" id="btnRefreshBus" type="button">刷新</button>
+        <button class="btn sm" id="btnCloseBus" type="button">关闭</button>
+      </div>
+    </div>
+    <div class="modal-body">
+      <div class="bus-form" id="busForm">
+        <div style="display:flex;gap:6px">
+          <select id="busTo" style="flex:1"></select>
+          <select id="busPriority" style="width:92px">
+            <option value="P1">P1 高</option>
+            <option value="P0">P0 紧急</option>
+            <option value="P2">P2 普通</option>
+          </select>
+        </div>
+        <input id="busTitle" type="text" placeholder="工单标题（例如：请接入 anim-texture v2）">
+        <textarea id="busDetail" rows="3" placeholder="具体说明 / 依赖路径 / 验收要求"></textarea>
+        <div style="display:flex;gap:8px">
+          <button class="btn primary" id="btnCreateTicket" type="button" style="flex:1">投递工单</button>
+          <button class="btn" id="btnCancelNewTicket" type="button">取消</button>
+        </div>
+      </div>
+
+      <div class="bus-tabs" id="busTabs">
+        <button class="bus-tab active" type="button" data-bus-filter="OPEN">待审批/执行中</button>
+        <button class="bus-tab" type="button" data-bus-filter="PENDING">待审批</button>
+        <button class="bus-tab" type="button" data-bus-filter="DONE">已完成</button>
+        <button class="bus-tab" type="button" data-bus-filter="ALL">全部</button>
+      </div>
+
+      <div id="busTicketList" style="display:flex;flex-direction:column;gap:8px"></div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask" id="handoffMask">
+  <div class="modal">
+    <div class="modal-head">
+      <strong>文件记忆交接（SimpleFileBrain）</strong>
+      <button class="btn sm" id="btnCloseHandoff" type="button">关闭</button>
+    </div>
+    <div class="modal-body">
+      <div class="modal-file" id="handoffFileInfo">正在读取项目同步文档信息...</div>
+      <input class="modal-input" id="handoffNote" type="text" placeholder="可选：补充本次交接重点备注">
+      <div class="modal-actions">
+        <button class="btn primary" id="btnHandoffAgent" type="button">让 Agent 整理写入（推荐）</button>
+        <button class="btn" id="btnHandoffQuick" type="button">秒级直写近期对话</button>
+      </div>
+      <div class="copy-box">
+        <input id="handoffPromptInput" type="text" readonly value="">
+        <button class="btn sm" id="btnCopyPrompt" type="button">复制口令</button>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <span style="font-size:12px;color:#8c99b2">桌面端原会话粘贴上方口令即可秒对齐</span>
+        <button class="btn sm" id="btnToggleDoc" type="button">查看文档</button>
+      </div>
+      <pre class="doc-preview" id="handoffDocPreview"></pre>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(function(){
+  var state = {
+    status: null,
+    projects: [],
+    models: [],
+    sessions: [],
+    desktopConversations: [],
+    cliConversations: [],
+    busTickets: [],
+    busRoles: [],
+    busFilter: 'OPEN',
+    activeId: null,
+    activeSession: null,
+    es: null,
+    sseConnected: false
+  };
+
+  var elChat = document.getElementById('chat');
+  var elInput = document.getElementById('input');
+  var elBtnSend = document.getElementById('btnSend');
+  var elHdrTitle = document.getElementById('hdrTitle');
+  var elHdrSub = document.getElementById('hdrSub');
+  var elHdrDot = document.getElementById('hdrDot');
+  var elDrawer = document.getElementById('drawer');
+  var elMask = document.getElementById('mask');
+  var elSettings = document.getElementById('settingsBar');
+  var elSyncBanner = document.getElementById('syncBanner');
+  var elBtnSyncDesktop = document.getElementById('btnSyncDesktop');
+  var elBtnHandoff = document.getElementById('btnHandoff');
+  var elBtnBus = document.getElementById('btnBus');
+  var elBusBadge = document.getElementById('busBadge');
+  var elBusMask = document.getElementById('busMask');
+  var elBusForm = document.getElementById('busForm');
+  var elBusTo = document.getElementById('busTo');
+  var elBusPriority = document.getElementById('busPriority');
+  var elBusTitle = document.getElementById('busTitle');
+  var elBusDetail = document.getElementById('busDetail');
+  var elBusTabs = document.getElementById('busTabs');
+  var elBusTicketList = document.getElementById('busTicketList');
+  var elHandoffMask = document.getElementById('handoffMask');
+  var elHandoffFileInfo = document.getElementById('handoffFileInfo');
+  var elHandoffNote = document.getElementById('handoffNote');
+  var elHandoffPromptInput = document.getElementById('handoffPromptInput');
+  var elHandoffDocPreview = document.getElementById('handoffDocPreview');
+  var elSelModel = document.getElementById('selModel');
+  var elSelMode = document.getElementById('selMode');
+  var elProjList = document.getElementById('projList');
+  var elDesktopConvList = document.getElementById('desktopConvList');
+  var elSessList = document.getElementById('sessList');
+  var elCliConvList = document.getElementById('cliConvList');
+  var elToast = document.getElementById('toast');
+  var toastTimer = null;
+
+  function showToast(msg, ms) {
+    elToast.textContent = String(msg || '');
+    elToast.className = 'toast show';
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function(){ elToast.className = 'toast'; }, ms || 2800);
+  }
+
+  function escHtml(s) {
+    return String(s || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  // 轻量级安全 Markdown 渲染器（兼容 iOS 16.4，无 lookbehind）
+  function renderMd(src) {
+    var text = String(src || '').replace(/\r\n/g, '\n');
+    if (!text) return '';
+    var parts = text.split('```');
+    var out = '';
+    for (var i = 0; i < parts.length; i++) {
+      if (i % 2 === 1) {
+        var block = parts[i];
+        var nl = block.indexOf('\n');
+        var code = nl >= 0 ? block.slice(nl + 1) : block;
+        out += '<pre><code>' + escHtml(code) + '</code></pre>';
+      } else {
+        out += renderInlineBlock(parts[i]);
+      }
+    }
+    return out;
+  }
+
+  function formatInline(line) {
+    var s = escHtml(line);
+    s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+    s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    return s;
+  }
+
+  function renderInlineBlock(chunk) {
+    var lines = chunk.split('\n');
+    var html = '';
+    var inList = false;
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      var trimmed = line.trim();
+      if (!trimmed) {
+        if (inList) { html += '</ul>'; inList = false; }
+        continue;
+      }
+      var hm = /^(#{1,3})\s+(.+)$/.exec(trimmed);
+      if (hm) {
+        if (inList) { html += '</ul>'; inList = false; }
+        var lvl = hm[1].length;
+        html += '<h' + lvl + '>' + formatInline(hm[2]) + '</h' + lvl + '>';
+        continue;
+      }
+      var lm = /^[-*+]\s+(.+)$/.exec(trimmed);
+      if (lm) {
+        if (!inList) { html += '<ul>'; inList = true; }
+        html += '<li>' + formatInline(lm[1]) + '</li>';
+        continue;
+      }
+      if (inList) { html += '</ul>'; inList = false; }
+      html += '<p>' + formatInline(line) + '</p>';
+    }
+    if (inList) html += '</ul>';
+    return html;
+  }
+
+  function api(method, url, body) {
+    var opts = { method: method, credentials: 'same-origin', headers: {} };
+    if (body !== undefined) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    return fetch(url, opts).then(function(r) {
+      if (r.status === 401) {
+        location.reload();
+        throw new Error('需要重新登录');
+      }
+      return r.json().then(function(data) {
+        if (!r.ok) throw new Error((data && data.error) || ('HTTP ' + r.status));
+        return data;
+      });
+    });
+  }
+
+  function openDrawer(open) {
+    elDrawer.className = open ? 'drawer open' : 'drawer';
+    elMask.className = open ? 'mask open' : 'mask';
+    if (open) refreshLists();
+  }
+
+  function updateHeader() {
+    var s = state.activeSession;
+    if (!s) {
+      elHdrTitle.textContent = 'Antigravity';
+      var v = state.status && state.status.agyVersion ? ('agy ' + state.status.agyVersion) : '未选择会话';
+      elHdrSub.textContent = v;
+      elHdrDot.className = state.status && state.status.ok ? 'dot ok' : 'dot err';
+      elBtnSend.textContent = '发送';
+      elBtnSend.className = 'btn primary send-btn';
+      elSyncBanner.className = 'sync-banner';
+      elBtnSyncDesktop.style.display = 'none';
+      elBtnHandoff.style.display = 'none';
+      return;
+    }
+    elHdrTitle.textContent = s.title || s.projectName || 'Antigravity';
+    var parts = [];
+    if (s.projectName) parts.push(s.projectName);
+    if (s.status === 'running') parts.push('执行中...');
+    else if (s.processActive) parts.push('常驻就绪');
+    else parts.push('待机');
+    if (s.conversationId) parts.push(s.conversationId.slice(0, 8));
+    if (s.mode) parts.push(s.mode);
+    if (!state.sseConnected) parts.push('重连中');
+    elHdrSub.textContent = parts.join(' · ');
+
+    if (s.status === 'running') elHdrDot.className = 'dot run';
+    else if (s.status === 'error') elHdrDot.className = 'dot err';
+    else if (s.processActive) elHdrDot.className = 'dot ok';
+    else elHdrDot.className = 'dot';
+
+    if (s.status === 'running') {
+      elBtnSend.textContent = '停止';
+      elBtnSend.className = 'btn danger send-btn';
+    } else {
+      elBtnSend.textContent = '发送';
+      elBtnSend.className = 'btn primary send-btn';
+    }
+
+    elSelModel.value = s.model || '';
+    elSelMode.value = s.mode || 'bypass';
+    elBtnSyncDesktop.style.display = s.hasDesktopOrigin ? 'inline-flex' : 'none';
+    elBtnHandoff.style.display = s.syncFile ? 'inline-flex' : 'none';
+    elSyncBanner.className = (s.hasDesktopOrigin && s.desktopNewer) ? 'sync-banner show' : 'sync-banner';
+  }
+
+  function isNearBottom() {
+    return elChat.scrollHeight - elChat.scrollTop - elChat.clientHeight < 120;
+  }
+
+  function scrollToBottom(force) {
+    if (force || isNearBottom()) {
+      elChat.scrollTop = elChat.scrollHeight;
+    }
+  }
+
+  function renderToolHtml(t) {
+    var st = String(t.state || '').toUpperCase();
+    var cls = t.error ? 'err' : (st === 'DONE' ? 'done' : '');
+    var label = t.error ? '失败' : (st === 'DONE' ? '完成' : '执行中');
+    var dur = typeof t.durationSeconds === 'number' ? (' · ' + t.durationSeconds.toFixed(1) + 's') : '';
+    var bodyParts = [];
+    if (t.parameters) bodyParts.push('参数:\n' + JSON.stringify(t.parameters, null, 2));
+    if (t.output) bodyParts.push('输出:\n' + t.output);
+    var errStr = t.error ? JSON.stringify(t.error, null, 2) : '';
+    if (errStr) bodyParts.push('错误:\n' + errStr);
+    var permHint = '';
+    if (errStr && errStr.indexOf('permission check failed') >= 0 && state.activeSession && state.activeSession.mode !== 'bypass') {
+      permHint = '<div class="perm-fix"><span>非沙箱命令在当前权限模式被拦截</span><button class="btn sm warn" type="button" data-switch-bypass="1">切到 bypass 全放行</button></div>';
+    }
+    return '<details class="tool"><summary><span class="tool-name">⚙ ' + escHtml(t.name) + '</span><span class="tool-state ' + cls + '">' + escHtml(label + dur) + '</span></summary><div class="tool-body">' + escHtml(bodyParts.join('\n\n') || '(历史工具调用记录)') + '</div></details>' + permHint;
+  }
+
+  function renderChat(forceScroll) {
+    var s = state.activeSession;
+    if (!s) {
+      elChat.innerHTML = '<div class="empty"><h2>Antigravity 远程控制台</h2><p>点击左上角 <b>☰ 会话</b> 选择项目对应的桌面历史会话继续对话，或新建会话。</p></div>';
+      return;
+    }
+    if (!s.messages || s.messages.length === 0) {
+      elChat.innerHTML =
+        '<div class="empty"><h2>' + escHtml(s.projectName) + '</h2>' +
+        '<p>' + escHtml(s.cwd) + '</p>' +
+        '<div class="chips">' +
+        '<button class="chip" type="button" data-q="请简要汇报当前项目的目录结构、git 状态和最近改动。">项目状态 & git</button>' +
+        '<button class="chip" type="button" data-q="检查当前工作区是否有未提交改动或编译问题，只读分析不要修改文件。">只读体检</button>' +
+        '</div></div>';
+      var chips = elChat.querySelectorAll('.chip');
+      for (var ci = 0; ci < chips.length; ci++) {
+        chips[ci].addEventListener('click', function(){
+          elInput.value = this.getAttribute('data-q');
+          sendCurrent();
+        });
+      }
+      return;
+    }
+
+    var near = isNearBottom();
+    var html = '';
+    for (var i = 0; i < s.messages.length; i++) {
+      var m = s.messages[i];
+      if (m.role === 'user') {
+        html += '<div class="msg user"><div class="bubble">' + escHtml(m.text) + '</div></div>';
+      } else if (m.role === 'system') {
+        html += '<div class="msg system"><div class="bubble">' + escHtml(m.text) + '</div></div>';
+      } else {
+        var toolsHtml = '';
+        if (m.tools && m.tools.length) {
+          toolsHtml = '<div class="tools">';
+          for (var j = 0; j < m.tools.length; j++) toolsHtml += renderToolHtml(m.tools[j]);
+          toolsHtml += '</div>';
+        }
+        var bodyHtml = m.text ? ('<div class="md">' + renderMd(m.text) + '</div>') : (m.status === 'RUNNING' ? '<div style="color:#8c99b2;font-size:13px">正在思考与调用工具...</div>' : '');
+        var errHtml = m.error ? ('<div class="err-box">' + escHtml(m.error) + '</div>') : '';
+        var metaItems = [];
+        if (m.fromHistory) metaItems.push('历史');
+        if (m.status && m.status !== 'SUCCESS' && m.status !== 'RUNNING' && m.status !== 'DONE') metaItems.push(m.status);
+        if (typeof m.durationSeconds === 'number' && m.durationSeconds > 0) metaItems.push(m.durationSeconds.toFixed(1) + 's');
+        if (m.usage && m.usage.total_tokens) {
+          metaItems.push('tokens ' + m.usage.total_tokens + (m.usage.cache_read_tokens ? (' (cache ' + m.usage.cache_read_tokens + ')') : ''));
+        }
+        var metaHtml = metaItems.length ? ('<div class="meta">' + escHtml(metaItems.join(' · ')) + '</div>') : '';
+        html += '<div class="msg assistant" data-mid="' + escHtml(m.id) + '"><div class="bubble">' + toolsHtml + bodyHtml + errHtml + metaHtml + '</div></div>';
+      }
+    }
+    elChat.innerHTML = html;
+    scrollToBottom(forceScroll || near);
+  }
+
+  function findLatestDesktopForProject(projId) {
+    for (var i = 0; i < state.desktopConversations.length; i++) {
+      if (state.desktopConversations[i].projectId === projId) return state.desktopConversations[i];
+    }
+    return null;
+  }
+
+  function renderDrawerLists() {
+    // 1. 项目列表（带对应桌面端历史会话快捷续接）
+    var pHtml = '';
+    for (var i = 0; i < state.projects.length; i++) {
+      var p = state.projects[i];
+      var latestDesktop = findLatestDesktopForProject(p.id);
+      pHtml +=
+        '<div class="item">' +
+          '<div class="item-row"><span class="item-name">' + escHtml(p.name) + '</span>' +
+          '<span class="tag ' + (p.exists ? 'live' : '') + '">' + (p.exists ? p.id : '缺失') + '</span></div>' +
+          '<div class="item-sub">' + escHtml(latestDesktop ? ('最近桌面会话：' + latestDesktop.title + ' · ' + latestDesktop.modified) : p.cwd) + '</div>' +
+          '<div class="item-actions">' +
+            (latestDesktop
+              ? '<button class="btn sm primary" type="button" data-open-desktop="' + escHtml(latestDesktop.id) + '" data-proj="' + escHtml(p.id) + '" data-title="' + escHtml(latestDesktop.title) + '">继续桌面会话</button>'
+              : '') +
+            '<button class="btn sm ' + (latestDesktop ? '' : 'primary') + '" type="button" data-new-proj="' + escHtml(p.id) + '">新建对话</button>' +
+          '</div>' +
+        '</div>';
+    }
+    elProjList.innerHTML = pHtml || '<div class="item-sub">未配置项目（检查 config.json）</div>';
+
+    // 2. 桌面端 Antigravity 全部历史会话
+    var dHtml = '';
+    for (var d = 0; d < state.desktopConversations.length; d++) {
+      var dc = state.desktopConversations[d];
+      var isCurrent = state.activeSession && state.activeSession.conversationId === dc.id;
+      var statusTag = dc.desktopNewer
+        ? '<span class="tag busy">桌面有更新</span>'
+        : (dc.importedToCli ? '<span class="tag live">已接入</span>' : '<span class="tag app">桌面端</span>');
+      dHtml +=
+        '<div class="item ' + (isCurrent ? 'active' : '') + '" data-open-desktop="' + escHtml(dc.id) + '" data-proj="' + escHtml(dc.projectId || '') + '" data-title="' + escHtml(dc.title) + '">' +
+          '<div class="item-row"><span class="item-name">' + escHtml(dc.title) + '</span>' + statusTag + '</div>' +
+          '<div class="item-sub">' + escHtml((dc.projectName ? dc.projectName + ' · ' : '') + dc.modified + ' · ' + dc.size) + '</div>' +
+          (dc.preview ? '<div class="item-preview">' + escHtml(dc.preview) + '</div>' : '') +
+          '<div class="item-actions">' +
+            '<button class="btn sm primary" type="button" data-open-desktop="' + escHtml(dc.id) + '" data-proj="' + escHtml(dc.projectId || '') + '" data-title="' + escHtml(dc.title) + '">查看历史并继续</button>' +
+            (dc.desktopNewer ? '<button class="btn sm warn" type="button" data-sync-desktop="' + escHtml(dc.id) + '" data-proj="' + escHtml(dc.projectId || '') + '" data-title="' + escHtml(dc.title) + '">同步最新</button>' : '') +
+          '</div>' +
+        '</div>';
+    }
+    elDesktopConvList.innerHTML = dHtml || '<div class="item-sub">未扫描到桌面端历史会话</div>';
+
+    // 3. 移动端/远程会话列表
+    var sHtml = '';
+    for (var j = 0; j < state.sessions.length; j++) {
+      var s = state.sessions[j];
+      var isAct = s.id === state.activeId;
+      var stTag = s.status === 'running' ? '<span class="tag busy">运行中</span>' : (s.processActive ? '<span class="tag live">常驻</span>' : '<span class="tag">待机</span>');
+      sHtml +=
+        '<div class="item ' + (isAct ? 'active' : '') + '" data-open-sess="' + escHtml(s.id) + '">' +
+          '<div class="item-row"><span class="item-name">' + escHtml(s.title || s.projectName) + '</span>' + stTag + '</div>' +
+          '<div class="item-sub">' + escHtml((s.projectName ? s.projectName + ' · ' : '') + (s.conversationId ? s.conversationId.slice(0, 8) + ' · ' : '') + s.messageCount + ' 条消息') + '</div>' +
+          '<div class="item-actions">' +
+            '<button class="btn sm danger" type="button" data-del-sess="' + escHtml(s.id) + '">移除</button>' +
+          '</div>' +
+        '</div>';
+    }
+    elSessList.innerHTML = sHtml || '<div class="item-sub">暂无远程会话</div>';
+
+    // 4. CLI 本地历史会话
+    var cHtml = '';
+    for (var k = 0; k < state.cliConversations.length; k++) {
+      var c = state.cliConversations[k];
+      var busy = c.status === 'active';
+      cHtml +=
+        '<div class="item" data-open-cli="' + escHtml(c.id) + '" data-proj="' + escHtml(c.projectId || '') + '" data-title="' + escHtml(c.title) + '">' +
+          '<div class="item-row"><span class="item-name">' + escHtml(c.title) + '</span>' +
+          '<span class="tag ' + (busy ? 'busy' : 'live') + '">' + (busy ? '活跃' : 'idle') + '</span></div>' +
+          '<div class="item-sub">' + escHtml(c.id.slice(0, 8) + ' · ' + c.modified + ' · ' + c.size) + '</div>' +
+        '</div>';
+    }
+    elCliConvList.innerHTML = cHtml || '<div class="item-sub">暂无 CLI 历史会话</div>';
+  }
+
+  function closeSse() {
+    if (state.es) {
+      try { state.es.close(); } catch (e) {}
+      state.es = null;
+    }
+    state.sseConnected = false;
+  }
+
+  function findMsg(id) {
+    if (!state.activeSession || !state.activeSession.messages) return null;
+    var arr = state.activeSession.messages;
+    for (var i = arr.length - 1; i >= 0; i--) {
+      if (arr[i].id === id) return arr[i];
+    }
+    return null;
+  }
+
+  function connectSession(sid) {
+    closeSse();
+    state.activeId = sid;
+    try { localStorage.setItem('ag_last_session', sid); } catch (e) {}
+    var es = new EventSource('/ag/api/sessions/' + encodeURIComponent(sid) + '/events');
+    state.es = es;
+
+    es.onopen = function() {
+      state.sseConnected = true;
+      updateHeader();
+    };
+    es.onerror = function() {
+      state.sseConnected = false;
+      updateHeader();
+    };
+
+    es.addEventListener('snapshot', function(e) {
+      try {
+        state.activeSession = JSON.parse(e.data);
+        state.sseConnected = true;
+        updateHeader();
+        renderChat(true);
+      } catch (err) {}
+    });
+
+    es.addEventListener('init', function(e) {
+      try {
+        var d = JSON.parse(e.data);
+        if (state.activeSession) {
+          if (d.conversationId) state.activeSession.conversationId = d.conversationId;
+          if (d.model) state.activeSession.model = d.model;
+          updateHeader();
+        }
+      } catch (err) {}
+    });
+
+    es.addEventListener('user', function(e) {
+      try {
+        var d = JSON.parse(e.data);
+        if (!state.activeSession) return;
+        if (!findMsg(d.message.id)) state.activeSession.messages.push(d.message);
+        if (d.session) {
+          state.activeSession.status = d.session.status;
+          state.activeSession.title = d.session.title;
+        }
+        updateHeader();
+        renderChat(true);
+      } catch (err) {}
+    });
+
+    es.addEventListener('delta', function(e) {
+      try {
+        var d = JSON.parse(e.data);
+        if (!state.activeSession) return;
+        var m = findMsg(d.messageId);
+        if (!m) {
+          m = { id: d.messageId, role: 'assistant', text: '', tools: [], subagents: [], status: 'RUNNING', error: '', durationSeconds: 0, usage: null };
+          state.activeSession.messages.push(m);
+        }
+        if (d.textDelta) m.text += d.textDelta;
+        if (d.usage) m.usage = d.usage;
+        if (typeof d.durationSeconds === 'number') m.durationSeconds = d.durationSeconds;
+        renderChat(false);
+      } catch (err) {}
+    });
+
+    es.addEventListener('tool', function(e) {
+      try {
+        var d = JSON.parse(e.data);
+        if (!state.activeSession) return;
+        var m = findMsg(d.messageId);
+        if (!m) {
+          m = { id: d.messageId, role: 'assistant', text: '', tools: [], subagents: [], status: 'RUNNING', error: '', durationSeconds: 0, usage: null };
+          state.activeSession.messages.push(m);
+        }
+        var found = false;
+        for (var i = 0; i < m.tools.length; i++) {
+          if (m.tools[i].stepIndex === d.tool.stepIndex) { m.tools[i] = d.tool; found = true; break; }
+        }
+        if (!found) m.tools.push(d.tool);
+        renderChat(false);
+      } catch (err) {}
+    });
+
+    es.addEventListener('result', function(e) {
+      try {
+        var d = JSON.parse(e.data);
+        if (!state.activeSession) return;
+        var m = findMsg(d.message.id);
+        if (m) {
+          m.text = d.message.text;
+          m.tools = d.message.tools || m.tools;
+          m.status = d.message.status;
+          m.error = d.message.error;
+          m.durationSeconds = d.message.durationSeconds;
+          m.usage = d.message.usage;
+        } else {
+          state.activeSession.messages.push(d.message);
+        }
+        if (d.session) {
+          state.activeSession.status = d.session.status;
+          state.activeSession.conversationId = d.session.conversationId;
+          state.activeSession.processActive = d.session.processActive;
+          state.activeSession.usage = d.session.usage;
+          state.activeSession.hasDesktopOrigin = d.session.hasDesktopOrigin;
+          state.activeSession.desktopNewer = d.session.desktopNewer;
+        }
+        updateHeader();
+        renderChat(false);
+      } catch (err) {}
+    });
+
+    es.addEventListener('status', function(e) {
+      try {
+        var d = JSON.parse(e.data);
+        if (!state.activeSession) return;
+        if (d.session) {
+          state.activeSession.status = d.session.status;
+          state.activeSession.processActive = d.session.processActive;
+          state.activeSession.model = d.session.model;
+          state.activeSession.mode = d.session.mode;
+          state.activeSession.hasDesktopOrigin = d.session.hasDesktopOrigin;
+          state.activeSession.desktopNewer = d.session.desktopNewer;
+        } else {
+          if (d.status) state.activeSession.status = d.status;
+          if (typeof d.processActive === 'boolean') state.activeSession.processActive = d.processActive;
+        }
+        if (d.message && !findMsg(d.message.id)) state.activeSession.messages.push(d.message);
+        updateHeader();
+        renderChat(false);
+      } catch (err) {}
+    });
+
+    es.addEventListener('stderr', function(e) {
+      try {
+        var d = JSON.parse(e.data);
+        if (d && d.text) showToast(d.text.slice(0, 120), 4000);
+      } catch (err) {}
+    });
+  }
+
+  function createAndOpenSession(payload) {
+    showToast('正在加载会话历史...', 1800);
+    return api('POST', '/ag/api/sessions', payload).then(function(data) {
+      openDrawer(false);
+      connectSession(data.session.id);
+      refreshLists();
+      return data.session;
+    }).catch(function(err) {
+      showToast('打开失败：' + err.message, 3500);
+    });
+  }
+
+  function syncActiveDesktop() {
+    if (!state.activeId) return;
+    showToast('正在从桌面端同步最新历史...', 2200);
+    api('POST', '/ag/api/sessions/' + encodeURIComponent(state.activeId) + '/sync-desktop', {}).then(function() {
+      showToast('已同步桌面端最新进度');
+      refreshLists();
+    }).catch(function(err) {
+      showToast('同步失败：' + err.message, 3500);
+    });
+  }
+
+  function sendCurrent() {
+    var s = state.activeSession;
+    if (s && s.status === 'running') {
+      api('POST', '/ag/api/sessions/' + encodeURIComponent(s.id) + '/cancel', {}).then(function() {
+        showToast('已发送停止请求');
+      }).catch(function(err) { showToast(err.message); });
+      return;
+    }
+    var text = elInput.value.trim();
+    if (!text) return;
+    if (!state.activeId) {
+      var defProj = state.projects[0] ? state.projects[0].id : '';
+      if (!defProj) { showToast('请先在菜单中选择项目'); openDrawer(true); return; }
+      elInput.value = '';
+      autoResize();
+      createAndOpenSession({ projectId: defProj, initialPrompt: text });
+      return;
+    }
+    elInput.value = '';
+    autoResize();
+    api('POST', '/ag/api/sessions/' + encodeURIComponent(state.activeId) + '/message', { content: text })
+      .catch(function(err) {
+        elInput.value = text;
+        autoResize();
+        showToast('发送失败：' + err.message, 3500);
+      });
+  }
+
+  function refreshLists() {
+    return api('GET', '/ag/api/conversations').then(function(data) {
+      state.sessions = data.sessions || [];
+      state.desktopConversations = data.desktopConversations || [];
+      state.cliConversations = data.cliConversations || data.savedConversations || [];
+      renderDrawerLists();
+    }).catch(function(){});
+  }
+
+  function loadModels() {
+    api('GET', '/ag/api/models').then(function(data) {
+      state.models = data.models || [];
+      var cur = state.activeSession ? (state.activeSession.model || '') : '';
+      var html = '<option value="">CLI 默认</option>';
+      for (var i = 0; i < state.models.length; i++) {
+        var m = state.models[i];
+        html += '<option value="' + escHtml(m.id) + '">' + escHtml(m.label + ' (' + m.id + ')') + '</option>';
+      }
+      elSelModel.innerHTML = html;
+      elSelModel.value = cur;
+    }).catch(function(){});
+  }
+
+  function autoResize() {
+    elInput.style.height = '40px';
+    elInput.style.height = Math.min(elInput.scrollHeight, 140) + 'px';
+  }
+
+  function updateBusBadge(counts) {
+    var n = (counts && counts.PENDING) ? Number(counts.PENDING) : 0;
+    if (n > 0) {
+      elBusBadge.textContent = String(n);
+      elBusBadge.style.display = 'inline-flex';
+    } else {
+      elBusBadge.style.display = 'none';
+    }
+  }
+
+  function renderBusTickets() {
+    var list = state.busTickets || [];
+    var f = state.busFilter || 'OPEN';
+    var filtered = [];
+    for (var i = 0; i < list.length; i++) {
+      var t = list[i];
+      if (f === 'OPEN' && (t.status === 'PENDING' || t.status === 'DISPATCHED')) filtered.push(t);
+      else if (f === 'ALL' || t.status === f) filtered.push(t);
+    }
+    if (!filtered.length) {
+      elBusTicketList.innerHTML = '<div class="item-sub" style="text-align:center;padding:18px 0">当前筛选下暂无工单</div>';
+      return;
+    }
+    var html = '';
+    for (var j = 0; j < filtered.length; j++) {
+      var tk = filtered[j];
+      var cls = tk.status === 'PENDING' ? 'pending' : (tk.status === 'DISPATCHED' ? 'dispatched' : '');
+      var tagCls = tk.status === 'PENDING' ? 'busy' : (tk.status === 'DONE' ? 'live' : (tk.status === 'DISPATCHED' ? 'app' : ''));
+      var actions = '';
+      if (tk.status === 'PENDING') {
+        actions += '<button class="btn sm primary" type="button" data-bus-dispatch="' + escHtml(tk.id) + '">批准并派发执行</button>';
+        actions += '<button class="btn sm danger" type="button" data-bus-reject="' + escHtml(tk.id) + '">暂缓</button>';
+      } else if (tk.status === 'DISPATCHED') {
+        actions += '<button class="btn sm primary" type="button" data-bus-done="' + escHtml(tk.id) + '">标记完成</button>';
+        actions += '<button class="btn sm" type="button" data-bus-dispatch="' + escHtml(tk.id) + '">重新派发</button>';
+      }
+      var replyHtml = (tk.reply && tk.reply.indexOf('待接收方完成后填写回执') < 0)
+        ? ('<div class="ticket-reply">回执：' + escHtml(tk.reply) + '</div>')
+        : '';
+      html +=
+        '<div class="ticket-card ' + cls + '">' +
+          '<div class="ticket-head">' +
+            '<span class="ticket-title">' + escHtml(tk.title) + '</span>' +
+            '<span class="tag ' + tagCls + '">' + escHtml(tk.status + ' · ' + (tk.priority || 'P1')) + '</span>' +
+          '</div>' +
+          '<div class="ticket-meta">' + escHtml((tk.from || '?') + ' → ' + (tk.to || '?') + ' · ' + tk.id + (tk.created ? ' · ' + tk.created : '')) + '</div>' +
+          '<div class="ticket-detail">' + escHtml(tk.detail) + (tk.ref && tk.ref !== '（无）' ? ('\n关联：' + tk.ref) : '') + '</div>' +
+          replyHtml +
+          (actions ? ('<div class="item-actions">' + actions + '</div>') : '') +
+        '</div>';
+    }
+    elBusTicketList.innerHTML = html;
+  }
+
+  function loadBusTickets() {
+    return api('GET', '/ag/api/bus/tickets').then(function(data) {
+      state.busTickets = data.tickets || [];
+      state.busRoles = data.roleMeta || [];
+      updateBusBadge(data.counts);
+      var optsHtml = '';
+      for (var i = 0; i < state.busRoles.length; i++) {
+        var r = state.busRoles[i];
+        optsHtml += '<option value="' + escHtml(r.id) + '">发给：' + escHtml(r.name + ' (' + r.id + ')') + '</option>';
+      }
+      if (optsHtml && !elBusTo.innerHTML) elBusTo.innerHTML = optsHtml;
+      renderBusTickets();
+    }).catch(function(err) {
+      showToast('读取工单失败：' + err.message, 3000);
+    });
+  }
+
+  function openBusModal(open) {
+    elBusMask.className = open ? 'modal-mask open' : 'modal-mask';
+    if (open) loadBusTickets();
+  }
+
+  function openHandoffModal(open) {
+    elHandoffMask.className = open ? 'modal-mask open' : 'modal-mask';
+    if (!open || !state.activeId) return;
+    elHandoffDocPreview.className = 'doc-preview';
+    elHandoffFileInfo.innerHTML = '正在读取项目同步文档信息...';
+    api('GET', '/ag/api/sessions/' + encodeURIComponent(state.activeId) + '/sync-doc').then(function(d) {
+      if (!d.path) {
+        elHandoffFileInfo.innerHTML = '<b>未配置同步文档</b>请先在 config.json 为该项目配置 sync_file';
+        elHandoffPromptInput.value = '';
+        elHandoffDocPreview.textContent = '';
+        return;
+      }
+      elHandoffFileInfo.innerHTML =
+        '<b>' + escHtml(d.name) + '</b>' +
+        escHtml(d.displayPath || d.path) +
+        (d.exists ? (' · 更新于 ' + escHtml(d.updatedAt)) : ' · （尚未创建，写入时将自动生成）');
+      elHandoffPromptInput.value = d.desktopPrompt || '';
+      elHandoffDocPreview.textContent = d.content || '(文档为空)';
+    }).catch(function(err) {
+      elHandoffFileInfo.textContent = '读取失败：' + err.message;
+    });
+  }
+
+  function runHandoff(mode) {
+    if (!state.activeId) return;
+    var note = elHandoffNote.value.trim();
+    api('POST', '/ag/api/sessions/' + encodeURIComponent(state.activeId) + '/handoff', {
+      mode: mode,
+      note: note
+    }).then(function(d) {
+      elHandoffNote.value = '';
+      if (d.desktopPrompt) elHandoffPromptInput.value = d.desktopPrompt;
+      if (mode === 'agent') {
+        openHandoffModal(false);
+        showToast('已让 Agent 整理并写入 ' + d.name, 3200);
+      } else {
+        showToast('已直写到 ' + d.name + '（可复制口令给桌面端）', 3200);
+        openHandoffModal(true);
+      }
+    }).catch(function(err) {
+      showToast('交接失败：' + err.message, 3500);
+    });
+  }
+
+  function copyDesktopPrompt() {
+    var val = elHandoffPromptInput.value;
+    if (!val) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(val).then(function() {
+        showToast('已复制桌面端接力口令');
+      }).catch(function() {
+        elHandoffPromptInput.focus();
+        elHandoffPromptInput.select();
+        try { document.execCommand('copy'); showToast('已复制桌面端接力口令'); } catch (e) { showToast('请长按输入框手动复制'); }
+      });
+    } else {
+      elHandoffPromptInput.focus();
+      elHandoffPromptInput.select();
+      try { document.execCommand('copy'); showToast('已复制桌面端接力口令'); } catch (e) { showToast('请长按输入框手动复制'); }
+    }
+  }
+
+  // 事件绑定
+  document.getElementById('btnMenu').addEventListener('click', function(){ openDrawer(true); });
+  document.getElementById('btnCloseDrawer').addEventListener('click', function(){ openDrawer(false); });
+  elMask.addEventListener('click', function(){ openDrawer(false); });
+  elBtnBus.addEventListener('click', function(){ openBusModal(true); });
+  document.getElementById('btnCloseBus').addEventListener('click', function(){ openBusModal(false); });
+  elBusMask.addEventListener('click', function(e){ if (e.target === elBusMask) openBusModal(false); });
+  document.getElementById('btnRefreshBus').addEventListener('click', function(){ loadBusTickets(); showToast('已刷新工单'); });
+  document.getElementById('btnToggleNewTicket').addEventListener('click', function(){
+    var open = elBusForm.className.indexOf('open') < 0;
+    elBusForm.className = open ? 'bus-form open' : 'bus-form';
+  });
+  document.getElementById('btnCancelNewTicket').addEventListener('click', function(){ elBusForm.className = 'bus-form'; });
+  document.getElementById('btnCreateTicket').addEventListener('click', function(){
+    var title = elBusTitle.value.trim();
+    if (!title) { showToast('请填写工单标题'); return; }
+    var fromRole = state.activeSession && state.activeSession.projectId ? state.activeSession.projectId : 'Human';
+    api('POST', '/ag/api/bus/tickets', {
+      from: fromRole,
+      to: elBusTo.value,
+      priority: elBusPriority.value,
+      title: title,
+      detail: elBusDetail.value.trim() || title
+    }).then(function(d){
+      elBusTitle.value = '';
+      elBusDetail.value = '';
+      elBusForm.className = 'bus-form';
+      showToast('已投递工单 ' + d.ticket.id);
+      loadBusTickets();
+    }).catch(function(err){ showToast('投递失败：' + err.message, 3500); });
+  });
+  elBusTabs.addEventListener('click', function(e){
+    var f = e.target && e.target.getAttribute && e.target.getAttribute('data-bus-filter');
+    if (!f) return;
+    state.busFilter = f;
+    var btns = elBusTabs.querySelectorAll('.bus-tab');
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].className = btns[i].getAttribute('data-bus-filter') === f ? 'bus-tab active' : 'bus-tab';
+    }
+    renderBusTickets();
+  });
+  elBusTicketList.addEventListener('click', function(e){
+    var t = e.target;
+    while (t && t !== elBusTicketList) {
+      if (t.getAttribute) {
+        var dispId = t.getAttribute('data-bus-dispatch');
+        if (dispId) {
+          showToast('正在派发工单 ' + dispId + '...', 2500);
+          api('POST', '/ag/api/bus/tickets/' + encodeURIComponent(dispId) + '/dispatch', {}).then(function(d){
+            loadBusTickets();
+            if (d.platform === 'dsh') {
+              if (navigator.clipboard && navigator.clipboard.writeText && d.dispatchPrompt) {
+                navigator.clipboard.writeText(d.dispatchPrompt).catch(function(){});
+              }
+              showToast('DSH 工单已标记派发并复制指令，请切到 DSH (/) 粘贴执行', 4500);
+              return;
+            }
+            if (d.targetSessionId) {
+              openBusModal(false);
+              connectSession(d.targetSessionId);
+              refreshLists();
+              showToast('已派发并切换到 ' + (d.targetSession ? d.targetSession.projectName : '目标会话') + ' 实时监控', 3200);
+            }
+          }).catch(function(err){ showToast('派发失败：' + err.message, 4000); });
+          return;
+        }
+        var rejId = t.getAttribute('data-bus-reject');
+        if (rejId) {
+          api('POST', '/ag/api/bus/tickets/' + encodeURIComponent(rejId) + '/status', { status: 'REJECTED', reply: '人类暂缓处理' }).then(function(){
+            showToast('已暂缓工单 ' + rejId);
+            loadBusTickets();
+          }).catch(function(err){ showToast(err.message); });
+          return;
+        }
+        var doneId = t.getAttribute('data-bus-done');
+        if (doneId) {
+          api('POST', '/ag/api/bus/tickets/' + encodeURIComponent(doneId) + '/status', { status: 'DONE', reply: '人类确认完成' }).then(function(){
+            showToast('已标记完成 ' + doneId);
+            loadBusTickets();
+          }).catch(function(err){ showToast(err.message); });
+          return;
+        }
+      }
+      t = t.parentNode;
+    }
+  });
+
+  elBtnHandoff.addEventListener('click', function(){ openHandoffModal(true); });
+  document.getElementById('btnCloseHandoff').addEventListener('click', function(){ openHandoffModal(false); });
+  elHandoffMask.addEventListener('click', function(e){ if (e.target === elHandoffMask) openHandoffModal(false); });
+  document.getElementById('btnHandoffAgent').addEventListener('click', function(){ runHandoff('agent'); });
+  document.getElementById('btnHandoffQuick').addEventListener('click', function(){ runHandoff('quick'); });
+  document.getElementById('btnCopyPrompt').addEventListener('click', copyDesktopPrompt);
+  document.getElementById('btnToggleDoc').addEventListener('click', function(){
+    var open = elHandoffDocPreview.className.indexOf('open') < 0;
+    elHandoffDocPreview.className = open ? 'doc-preview open' : 'doc-preview';
+  });
+  elChat.addEventListener('click', function(e) {
+    var t = e.target;
+    while (t && t !== elChat) {
+      if (t.getAttribute && t.getAttribute('data-switch-bypass')) {
+        elSelMode.value = 'bypass';
+        applySettings();
+        return;
+      }
+      t = t.parentNode;
+    }
+  });
+  document.getElementById('btnRefresh').addEventListener('click', function(){ refreshLists(); showToast('已刷新'); });
+  document.getElementById('btnSettings').addEventListener('click', function(){
+    var open = elSettings.className.indexOf('open') < 0;
+    elSettings.className = open ? 'settings-bar open' : 'settings-bar';
+  });
+  document.getElementById('btnSyncBanner').addEventListener('click', syncActiveDesktop);
+  elBtnSyncDesktop.addEventListener('click', syncActiveDesktop);
+  document.getElementById('btnRelease').addEventListener('click', function(){
+    if (!state.activeId) return;
+    api('POST', '/ag/api/sessions/' + encodeURIComponent(state.activeId) + '/release', {}).then(function(){
+      showToast('已释放常驻进程（下次发消息会自动恢复）');
+    }).catch(function(err){ showToast(err.message); });
+  });
+
+  function applySettings() {
+    if (!state.activeId) return;
+    api('POST', '/ag/api/sessions/' + encodeURIComponent(state.activeId) + '/settings', {
+      model: elSelModel.value,
+      mode: elSelMode.value
+    }).then(function(){
+      showToast('已更新配置（下次发消息生效）');
+    }).catch(function(err){ showToast(err.message); });
+  }
+  elSelModel.addEventListener('change', applySettings);
+  elSelMode.addEventListener('change', applySettings);
+
+  elBtnSend.addEventListener('click', sendCurrent);
+  elInput.addEventListener('input', autoResize);
+  elInput.addEventListener('keydown', function(e) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && window.innerWidth >= 768) {
+      e.preventDefault();
+      sendCurrent();
+    }
+  });
+
+  elDrawer.addEventListener('click', function(e) {
+    var t = e.target;
+    while (t && t !== elDrawer) {
+      if (t.getAttribute) {
+        var newProj = t.getAttribute('data-new-proj');
+        if (newProj) {
+          e.stopPropagation();
+          createAndOpenSession({ projectId: newProj, model: elSelModel.value, mode: elSelMode.value });
+          return;
+        }
+        var syncDesk = t.getAttribute('data-sync-desktop');
+        if (syncDesk) {
+          e.stopPropagation();
+          createAndOpenSession({
+            projectId: t.getAttribute('data-proj') || '',
+            conversationId: syncDesk,
+            source: 'app',
+            syncFromDesktop: true,
+            title: t.getAttribute('data-title') || '',
+            model: elSelModel.value,
+            mode: elSelMode.value
+          });
+          return;
+        }
+        var openDesk = t.getAttribute('data-open-desktop');
+        if (openDesk) {
+          e.stopPropagation();
+          createAndOpenSession({
+            projectId: t.getAttribute('data-proj') || '',
+            conversationId: openDesk,
+            source: 'app',
+            title: t.getAttribute('data-title') || '',
+            model: elSelModel.value,
+            mode: elSelMode.value
+          });
+          return;
+        }
+        var openCli = t.getAttribute('data-open-cli');
+        if (openCli) {
+          e.stopPropagation();
+          createAndOpenSession({
+            projectId: t.getAttribute('data-proj') || '',
+            conversationId: openCli,
+            source: 'cli',
+            title: t.getAttribute('data-title') || '',
+            model: elSelModel.value,
+            mode: elSelMode.value
+          });
+          return;
+        }
+        var delSess = t.getAttribute('data-del-sess');
+        if (delSess) {
+          e.stopPropagation();
+          api('DELETE', '/ag/api/sessions/' + encodeURIComponent(delSess)).then(function(){
+            if (state.activeId === delSess) {
+              closeSse();
+              state.activeId = null;
+              state.activeSession = null;
+              updateHeader();
+              renderChat(true);
+            }
+            refreshLists();
+            showToast('已移除会话');
+          }).catch(function(err){ showToast(err.message); });
+          return;
+        }
+        var openSess = t.getAttribute('data-open-sess');
+        if (openSess) {
+          openDrawer(false);
+          connectSession(openSess);
+          return;
+        }
+      }
+      t = t.parentNode;
+    }
+  });
+
+  // iOS Safari 后台切回前台时重连 SSE
+  document.addEventListener('visibilitychange', function() {
+    if (!document.hidden && state.activeId) {
+      connectSession(state.activeId);
+    }
+  });
+
+  // 初始化
+  api('GET', '/ag/api/status').then(function(st) {
+    state.status = st;
+    state.projects = st.projects || [];
+    updateBusBadge(st.busCounts);
+    updateHeader();
+    loadModels();
+    return refreshLists();
+  }).then(function() {
+    var params = new URLSearchParams(location.search);
+    if (params.get('bus') === '1') {
+      openBusModal(true);
+    }
+    var reqConv = params.get('conv');
+    var reqProj = params.get('project');
+    var reqSource = params.get('source') || '';
+    if (reqConv) {
+      createAndOpenSession({
+        projectId: reqProj || '',
+        conversationId: reqConv,
+        source: reqSource === 'app' || reqSource === 'cli' ? reqSource : undefined
+      });
+      return;
+    }
+    if (reqProj) {
+      for (var i = 0; i < state.sessions.length; i++) {
+        if (state.sessions[i].projectId === reqProj) {
+          connectSession(state.sessions[i].id);
+          return;
+        }
+      }
+      var deskMatch = findLatestDesktopForProject(reqProj);
+      if (deskMatch) {
+        createAndOpenSession({
+          projectId: reqProj,
+          conversationId: deskMatch.id,
+          source: 'app',
+          title: deskMatch.title
+        });
+        return;
+      }
+      createAndOpenSession({ projectId: reqProj });
+      return;
+    }
+    var lastId = '';
+    try { lastId = localStorage.getItem('ag_last_session') || ''; } catch (e) {}
+    if (lastId) {
+      for (var j = 0; j < state.sessions.length; j++) {
+        if (state.sessions[j].id === lastId) { connectSession(lastId); return; }
+      }
+    }
+    if (state.sessions.length > 0) {
+      connectSession(state.sessions[0].id);
+    } else {
+      renderChat(true);
+      openDrawer(true);
+    }
+  }).catch(function(err) {
+    elHdrSub.textContent = '初始化失败：' + err.message;
+    elHdrDot.className = 'dot err';
+  });
+})();
+</script>
+</body>
+</html>

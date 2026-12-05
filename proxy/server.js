@@ -41,6 +41,7 @@ const path = require('path');
 const { URL } = require('url');
 const zlib = require('zlib');
 const httpProxy = require('http-proxy');
+const { createAntigravityAdapter } = require('./antigravity');
 
 const PORT = Number(process.env.DSH_PROXY_PORT || 3200);
 const TARGET = process.env.DSH_PROXY_TARGET || 'http://127.0.0.1:3080';
@@ -166,14 +167,22 @@ input{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #2e374
 button{width:100%;margin-top:22px;padding:11px;border:0;border-radius:8px;background:#3d6bff;color:#fff;font-size:15px;font-weight:600;cursor:pointer}
 .err{color:#ff7a7a;font-size:13px;margin-top:12px;min-height:18px}</style></head>
 <body><form class="card" method="post" action="/__login">
-<h1>DSH 远程访问</h1>
+<h1>远程 Agent 访问</h1>
+<input type="hidden" name="next" id="next" value="/">
 <label>用户名</label><input name="u" autocomplete="username" required>
 <label>密码</label><input name="p" type="password" autocomplete="current-password" required>
 <button type="submit">进入</button>
 <div class="err" id="e"></div>
 </form>
-<script>if(new URLSearchParams(location.search).get('fail'))document.getElementById('e').textContent='用户名或密码错误';</script>
+<script>(function(){var sp=new URLSearchParams(location.search);if(sp.get('fail'))document.getElementById('e').textContent='用户名或密码错误';sp.delete('fail');var q=sp.toString();var target=location.pathname+(q?'?'+q:'');if(target&&target.charAt(0)==='/'&&target.indexOf('//')!==0)document.getElementById('next').value=target;})();</script>
 </body></html>`;
+
+function sanitizeNextPath(raw) {
+  const s = String(raw || '').trim();
+  if (!s || !/^\/(?!\/)[^\r\n\\]*$/.test(s)) return '/';
+  if (s === '/__login' || s.startsWith('/__login?')) return '/';
+  return s;
+}
 
 // ---------- 浏览器 polyfill（注入 HTML；iOS < 17.4 兼容） ----------
 const POLYFILL = `(function(){
@@ -350,17 +359,19 @@ const server = http.createServer((req, res) => {
     req.on('end', () => {
       const ip = clientIp(req);
       const sp = new URLSearchParams(body);
+      const nextPath = sanitizeNextPath(sp.get('next'));
       const ok = sp.get('u') === USERNAME && sp.get('p') === PASSWORD;
       if (ok) {
         failCount.delete(ip);           // 成功 → 清失败计数
         grantSession(res);
-        res.writeHead(302, { Location: '/' });
+        res.writeHead(302, { Location: nextPath });
         res.end();
       } else {
         recordFail(ip);
         const wait = tooManyFails(ip);  // 连续 5 次失败后延迟回应（防爆破）
+        const failLoc = nextPath + (nextPath.includes('?') ? '&' : '?') + 'fail=1';
         setTimeout(() => {
-          res.writeHead(302, { Location: '/?fail=1' });
+          res.writeHead(302, { Location: failLoc });
           res.end();
         }, wait ? 1000 : 0);
       }
@@ -372,7 +383,7 @@ const server = http.createServer((req, res) => {
   const authed = sessionOk(req) || basicOk(req);
   if (!authed) {
     const accept = req.headers.accept || '';
-    if (accept.includes('text/html') || u.pathname === '/') {
+    if (accept.includes('text/html') || u.pathname === '/' || u.pathname === '/ag' || u.pathname === '/ag/' || u.pathname === '/hub' || u.pathname === '/hub/') {
       res.__tag = 'noauth';
       res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(LOGIN_HTML);
@@ -381,6 +392,18 @@ const server = http.createServer((req, res) => {
     res.__tag = 'noauth';
     res.writeHead(401, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'unauthorized' }));
+    return;
+  }
+
+  // Antigravity 适配器与统一总控台（复用同一鉴权网关与 ngrok 链路，不与 DSH 路由冲突）
+  if (u.pathname === '/hub' || u.pathname === '/hub/' || u.pathname === '/ag' || u.pathname.startsWith('/ag/')) {
+    agAdapter.handleRequest(req, res).catch((err) => {
+      logLine('[ag] unhandled error: ' + (err && err.message));
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'internal error' }));
+      }
+    });
     return;
   }
 
@@ -625,8 +648,11 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 loadSessions();
+const agAdapter = createAntigravityAdapter({ log: logLine });
+process.on('SIGTERM', () => { agAdapter.shutdown(); process.exit(0); });
+process.on('SIGINT', () => { agAdapter.shutdown(); process.exit(0); });
 setInterval(persistSessions, 60000); // 周期性落盘（过期项在 persistSessions 内被裁剪）
 server.listen(PORT, '127.0.0.1', () => {
-  logLine(`[dsh-proxy] listening on http://127.0.0.1:${PORT} -> ${TARGET} (PID ${process.pid})`);
+  logLine(`[dsh-proxy] listening on http://127.0.0.1:${PORT} -> ${TARGET} (+ Antigravity /ag, /hub) (PID ${process.pid})`);
   // 静态缓存惰性填充；不在启动时额外进行认证或整包下载。
 });

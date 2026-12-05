@@ -1,0 +1,1967 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const { spawn, execFile } = require('child_process');
+const { URL } = require('url');
+const bus = require('./bus');
+
+const ROOT_DIR = path.resolve(__dirname, '..');
+const CONFIG_FILE = path.join(ROOT_DIR, 'config.json');
+const SESSIONS_FILE = path.join(__dirname, 'ag_sessions.json');
+const UI_FILE = path.join(__dirname, 'antigravity.html');
+
+const MAX_TOOL_OUTPUT_CHARS = 8000;
+const MAX_MESSAGES_PER_SESSION = 200;
+const DEFAULT_HISTORY_LIMIT = 80;
+const MAX_SESSIONS = 40;
+const IDLE_CLOSE_NO_CLIENT_MS = 15 * 60 * 1000;
+const IDLE_CLOSE_WITH_CLIENT_MS = 45 * 60 * 1000;
+const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
+const SSE_HEARTBEAT_MS = 15 * 1000;
+
+const ALLOWED_MODES = new Set(['auto', 'accept-edits', 'plan', 'bypass']);
+const ALLOWED_EFFORTS = new Set(['', 'low', 'medium', 'high', 'xhigh', 'max']);
+const DESKTOP_ONLY_UI_TOOLS = new Set(['update_focus', 'update_steps']);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function truncateStr(s, maxLen) {
+  if (typeof s !== 'string') return '';
+  if (s.length <= maxLen) return s;
+  return s.slice(0, maxLen) + '\n... [已截断，共 ' + s.length + ' 字符]';
+}
+
+function safeJsonClone(obj, maxChars) {
+  try {
+    const str = JSON.stringify(obj);
+    if (!str) return null;
+    if (str.length <= maxChars) return JSON.parse(str);
+    return { _truncated: true, preview: str.slice(0, maxChars) + '...' };
+  } catch (e) {
+    return null;
+  }
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+  if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+  return n + ' B';
+}
+
+function formatLocalTime(ms) {
+  const d = new Date(ms);
+  const pad = (x) => (x < 10 ? '0' + x : '' + x);
+  return (
+    d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
+    ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes())
+  );
+}
+
+function readJsonBody(req, maxBytes) {
+  const limit = maxBytes || 256 * 1024;
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      const buf = Buffer.isBuffer(c) ? c : Buffer.from(String(c), 'utf8');
+      size += buf.length;
+      if (size > limit) {
+        reject(new Error('请求体过大'));
+        req.destroy();
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch (e) {
+        reject(new Error('JSON 格式错误'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, statusCode, data) {
+  const body = JSON.stringify(data);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+function parseModelsOutput(stdout) {
+  const models = [];
+  const lines = String(stdout || '').split(/\r?\n/);
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || /^(available|fetching)/i.test(line) || /^slug\s+/i.test(line) || /^-+$/.test(line)) continue;
+    const m = /^([a-zA-Z0-9][a-zA-Z0-9._:/-]{1,80})(?:\t+|\s{2,})(.+)$/.exec(line);
+    if (m) {
+      models.push({ id: m[1].trim(), label: m[2].trim() });
+    }
+  }
+  return models;
+}
+
+function parseConversationsOutput(stdout) {
+  const items = [];
+  const lines = String(stdout || '').split(/\r?\n/);
+  const rowRe = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s+([0-9.]+\s*[KMGT]?i?B)\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s+(active|idle)\s*(.*)$/i;
+  for (const raw of lines) {
+    const line = raw.trim();
+    const m = rowRe.exec(line);
+    if (m) {
+      items.push({
+        id: m[1],
+        size: m[2].trim(),
+        modified: m[3].trim(),
+        status: m[4].toLowerCase(),
+        title: (m[5] || '').trim() || '(未命名)',
+      });
+    }
+  }
+  return items;
+}
+
+// 解析 protobuf 文本格式（annotations/<id>.pbtxt）里的 title 字段，支持原始 UTF-8 和八进制转义
+function parsePbtxtTitle(raw) {
+  const m = /(?:^|\s)title\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(String(raw || ''));
+  if (!m) return '';
+  const body = m[1];
+  const bytes = [];
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] === '\\' && i + 1 < body.length) {
+      const next = body[i + 1];
+      if (/[0-7]/.test(next)) {
+        const oct = body.slice(i + 1, i + 4).match(/^[0-7]{1,3}/)[0];
+        bytes.push(parseInt(oct, 8) & 0xff);
+        i += oct.length;
+        continue;
+      }
+      if (next === 'n') { bytes.push(10); i++; continue; }
+      if (next === 'r') { bytes.push(13); i++; continue; }
+      if (next === 't') { bytes.push(9); i++; continue; }
+      const ch = Buffer.from(next, 'utf8');
+      for (const b of ch) bytes.push(b);
+      i++;
+      continue;
+    }
+    const ch = Buffer.from(body[i], 'utf8');
+    for (const b of ch) bytes.push(b);
+  }
+  return Buffer.from(bytes).toString('utf8').trim();
+}
+
+function extractUserPromptText(raw) {
+  const s = String(raw || '');
+  const m = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/.exec(s);
+  if (m) return m[1].trim();
+  return s
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '')
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, '')
+    .trim();
+}
+
+function parseTranscriptJsonl(jsonlText, fullJsonlLines, limit) {
+  const maxMsgs = limit || DEFAULT_HISTORY_LIMIT;
+  const lines = String(jsonlText || '').split(/\r?\n/);
+  const messages = [];
+  let currentAssistant = null;
+
+  function flushAssistant() {
+    if (!currentAssistant) return;
+    if (currentAssistant.text || currentAssistant.tools.length > 0) {
+      messages.push(currentAssistant);
+    }
+    currentAssistant = null;
+  }
+
+  for (let idx = 0; idx < lines.length; idx++) {
+    const raw = lines[idx].trim();
+    if (!raw) continue;
+    let obj;
+    try {
+      obj = JSON.parse(raw);
+    } catch (e) {
+      continue;
+    }
+    const ts = obj.created_at ? Date.parse(obj.created_at) || Date.now() : Date.now();
+
+    if (obj.type === 'USER_INPUT' && obj.source === 'USER_EXPLICIT') {
+      flushAssistant();
+      let content = obj.content || '';
+      if (Array.isArray(obj.truncated_fields) && obj.truncated_fields.includes('content') && fullJsonlLines && fullJsonlLines[idx]) {
+        try {
+          const fullObj = JSON.parse(fullJsonlLines[idx]);
+          if (fullObj && fullObj.content) content = fullObj.content;
+        } catch (e) {}
+      }
+      const text = extractUserPromptText(content);
+      if (text) {
+        messages.push({
+          id: 'hist_u_' + obj.step_index,
+          role: 'user',
+          text,
+          ts,
+          fromHistory: true,
+        });
+      }
+      continue;
+    }
+
+    if (obj.type === 'PLANNER_RESPONSE') {
+      if (!currentAssistant) {
+        currentAssistant = {
+          id: 'hist_a_' + obj.step_index,
+          role: 'assistant',
+          text: '',
+          tools: [],
+          subagents: [],
+          status: obj.status || 'DONE',
+          error: '',
+          durationSeconds: 0,
+          usage: null,
+          model: obj.model || '',
+          ts,
+          fromHistory: true,
+        };
+      }
+      let content = typeof obj.content === 'string' ? obj.content : '';
+      if (Array.isArray(obj.truncated_fields) && obj.truncated_fields.includes('content') && fullJsonlLines && fullJsonlLines[idx]) {
+        try {
+          const fullObj = JSON.parse(fullJsonlLines[idx]);
+          if (fullObj && typeof fullObj.content === 'string') content = fullObj.content;
+        } catch (e) {}
+      }
+      if (Array.isArray(obj.tool_calls)) {
+        for (let ti = 0; ti < obj.tool_calls.length; ti++) {
+          const tc = obj.tool_calls[ti];
+          if (!tc || !tc.name) continue;
+          if (tc.name === 'update_focus' || tc.name === 'update_steps') continue;
+          currentAssistant.tools.push({
+            stepIndex: Number(obj.step_index) * 100 + ti,
+            name: String(tc.name),
+            state: 'DONE',
+            parameters: tc.args ? safeJsonClone(tc.args, 1200) : null,
+            output: '',
+            error: null,
+            durationSeconds: null,
+          });
+        }
+      }
+      if (content.trim()) {
+        currentAssistant.text = currentAssistant.text
+          ? currentAssistant.text + '\n\n' + content.trim()
+          : content.trim();
+      }
+      if (obj.input_tokens || obj.output_tokens) {
+        currentAssistant.usage = {
+          input_tokens: Number(obj.input_tokens) || 0,
+          output_tokens: Number(obj.output_tokens) || 0,
+          cache_read_tokens: Number(obj.cache_read_tokens) || 0,
+          total_tokens: (Number(obj.input_tokens) || 0) + (Number(obj.output_tokens) || 0),
+        };
+      }
+      currentAssistant.ts = ts;
+      if (obj.status) currentAssistant.status = obj.status === 'DONE' ? 'SUCCESS' : obj.status;
+    }
+  }
+  flushAssistant();
+
+  const totalMessages = messages.length;
+  const sliced = totalMessages > maxMsgs ? messages.slice(totalMessages - maxMsgs) : messages;
+  return {
+    messages: sliced,
+    totalMessages,
+    truncatedCount: Math.max(0, totalMessages - sliced.length),
+  };
+}
+
+function matchProjectForText(title, preview, projects) {
+  if (!Array.isArray(projects) || projects.length === 0) return null;
+  const hayTitle = String(title || '').toLowerCase();
+  const hayPreview = String(preview || '').toLowerCase();
+  // 按关键词长度降序匹配，避免短名抢先命中长名；支持 aliases（如 _项目经理_ / _FT引擎开发大师_）
+  const candidates = [];
+  for (const p of projects) {
+    if (!p || !p.id || p.id.toLowerCase() === 'opengameprj') continue;
+    const keys = [p.id];
+    if (p.name) keys.push(p.name);
+    if (Array.isArray(p.aliases)) {
+      for (const a of p.aliases) if (a) keys.push(String(a));
+    }
+    for (const k of keys) {
+      const norm = String(k).trim().toLowerCase();
+      if (norm) candidates.push({ proj: p, key: norm });
+    }
+  }
+  candidates.sort((a, b) => b.key.length - a.key.length);
+
+  for (const c of candidates) {
+    if (hayTitle.includes(c.key)) return c.proj;
+  }
+  for (const c of candidates) {
+    if (hayPreview.includes(c.key)) return c.proj;
+  }
+  return projects.find((p) => p.id.toLowerCase() === 'opengameprj') || projects[0];
+}
+
+function buildCleanAgyEnv(baseEnv) {
+  const env = Object.assign({}, baseEnv || process.env);
+  for (const k of Object.keys(env)) {
+    if (
+      k === 'ANTIGRAVITY_AGENT' ||
+      k === 'ANTIGRAVITY_CONVERSATION_ID' ||
+      k === 'ANTIGRAVITY_TRAJECTORY_ID' ||
+      k === 'ANTIGRAVITY_SOURCE_METADATA' ||
+      k === 'ANTIGRAVITY_PROJECT_ID'
+    ) {
+      delete env[k];
+    }
+  }
+  return env;
+}
+
+function buildAgyArgs(opts) {
+  const args = ['--input-format', 'stream-json', '--output-format', 'stream-json'];
+  if (opts.conversationId) {
+    args.push('--conversation', opts.conversationId);
+  }
+  if (opts.model) {
+    args.push('--model', opts.model);
+  }
+  if (opts.effort && ALLOWED_EFFORTS.has(opts.effort)) {
+    args.push('--effort', opts.effort);
+  }
+  const mode = opts.mode || 'auto';
+  if (mode === 'bypass') {
+    args.push('--dangerously-skip-permissions');
+  } else if (mode === 'auto' || mode === 'accept-edits' || mode === 'plan') {
+    args.push('--mode', mode);
+  }
+  if (Array.isArray(opts.extraDirs)) {
+    const cwdNorm = opts.cwd ? path.resolve(opts.cwd).toLowerCase() : '';
+    for (const d of opts.extraDirs) {
+      if (!d) continue;
+      const resolved = path.resolve(String(d));
+      if (resolved.toLowerCase() === cwdNorm) continue;
+      args.push('--add-dir', resolved);
+    }
+  }
+  return args;
+}
+
+function createAntigravityAdapter(options) {
+  const opts = options || {};
+  const configFile = opts.configFile || CONFIG_FILE;
+  const sessionsFile = opts.sessionsFile || SESSIONS_FILE;
+  const uiFile = opts.uiFile || UI_FILE;
+  const desktopDataDir = opts.desktopDataDir || path.join(os.homedir(), '.gemini', 'antigravity');
+  const cliDataDir = opts.cliDataDir || path.join(os.homedir(), '.gemini', 'antigravity-cli');
+  const log = typeof opts.log === 'function' ? opts.log : () => {};
+  const spawnFn = opts.spawnFn || spawn;
+  const execFileFn = opts.execFileFn || execFile;
+
+  const sessions = new Map();
+  let cachedConfig = null;
+  let cachedConfigMtime = -1;
+  let cachedModels = null;
+  let cachedModelsAt = 0;
+  let cachedVersion = null;
+  let cachedUiHtml = null;
+  let cachedUiMtime = -1;
+
+  function loadConfig() {
+    try {
+      const st = fs.statSync(configFile);
+      if (cachedConfig && st.mtimeMs === cachedConfigMtime) return cachedConfig;
+      const raw = fs.readFileSync(configFile, 'utf8');
+      const parsed = JSON.parse(raw);
+      cachedConfig = (parsed && parsed.antigravity) || {};
+      cachedConfigMtime = st.mtimeMs;
+      return cachedConfig;
+    } catch (e) {
+      return cachedConfig || {};
+    }
+  }
+
+  function getExtraDirs() {
+    const cfg = loadConfig();
+    const dirs = Array.isArray(cfg.extra_dirs) ? cfg.extra_dirs : [];
+    const out = [];
+    for (const d of dirs) {
+      if (!d) continue;
+      try {
+        if (fs.existsSync(d) && fs.statSync(d).isDirectory()) out.push(String(d));
+      } catch (e) {}
+    }
+    return out;
+  }
+
+  function resolveAgyBin() {
+    const cfg = loadConfig();
+    const candidates = [];
+    if (process.env.AGY_BIN) candidates.push(process.env.AGY_BIN.trim());
+    if (cfg.agy_bin) candidates.push(String(cfg.agy_bin).trim());
+    if (process.platform === 'win32') {
+      const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+      candidates.push(path.join(localAppData, 'agy', 'bin', 'agy.exe'));
+    } else {
+      candidates.push(path.join(os.homedir(), '.local', 'bin', 'agy'));
+    }
+    for (const c of candidates) {
+      if (!c) continue;
+      try {
+        if (fs.existsSync(c)) return c;
+      } catch (e) {}
+    }
+    return process.platform === 'win32' ? 'agy.exe' : 'agy';
+  }
+
+  function getProjects() {
+    const cfg = loadConfig();
+    const list = Array.isArray(cfg.projects) ? cfg.projects : [];
+    return list
+      .filter((p) => p && p.id && p.cwd)
+      .map((p) => {
+        let exists = false;
+        try {
+          exists = fs.existsSync(p.cwd) && fs.statSync(p.cwd).isDirectory();
+        } catch (e) {}
+        return {
+          id: String(p.id),
+          name: String(p.name || p.id),
+          aliases: Array.isArray(p.aliases) ? p.aliases.map(String) : [],
+          cwd: String(p.cwd),
+          syncFile: p.sync_file ? String(p.sync_file) : '',
+          defaultConversationId: p.default_conversation_id ? String(p.default_conversation_id) : '',
+          exists,
+        };
+      });
+  }
+
+  function execAgy(args, timeoutMs) {
+    const bin = resolveAgyBin();
+    return new Promise((resolve, reject) => {
+      execFileFn(
+        bin,
+        args,
+        {
+          timeout: timeoutMs || 12000,
+          windowsHide: true,
+          env: buildCleanAgyEnv(process.env),
+          maxBuffer: 2 * 1024 * 1024,
+        },
+        (err, stdout, stderr) => {
+          if (err) {
+            err.stdout = stdout;
+            err.stderr = stderr;
+            return reject(err);
+          }
+          resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
+        }
+      );
+    });
+  }
+
+  async function getAgyVersion() {
+    if (cachedVersion) return cachedVersion;
+    try {
+      const r = await execAgy(['--version'], 6000);
+      cachedVersion = (r.stdout || r.stderr || '').trim().split(/\r?\n/)[0] || 'unknown';
+      return cachedVersion;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  async function listModels(force) {
+    if (!force && cachedModels && Date.now() - cachedModelsAt < MODEL_CACHE_TTL_MS) {
+      return cachedModels;
+    }
+    try {
+      const r = await execAgy(['models'], 10000);
+      cachedModels = parseModelsOutput(r.stdout);
+      cachedModelsAt = Date.now();
+      return cachedModels;
+    } catch (e) {
+      log('[ag] agy models failed: ' + (e && e.message));
+      return cachedModels || [];
+    }
+  }
+
+  function getDbMtimeMs(baseDir, convId) {
+    let latest = 0;
+    for (const suffix of ['.db', '.db-wal']) {
+      const p = path.join(baseDir, 'conversations', convId + suffix);
+      try {
+        const st = fs.statSync(p);
+        if (st.mtimeMs > latest) latest = st.mtimeMs;
+      } catch (e) {}
+    }
+    return latest;
+  }
+
+  function getDbTotalSize(baseDir, convId) {
+    let total = 0;
+    for (const suffix of ['.db', '.db-wal', '.db-shm']) {
+      const p = path.join(baseDir, 'conversations', convId + suffix);
+      try {
+        total += fs.statSync(p).size;
+      } catch (e) {}
+    }
+    return total;
+  }
+
+  function getTranscriptPaths(baseDir, convId) {
+    const dir = path.join(baseDir, 'brain', convId, '.system_generated', 'logs');
+    return {
+      compact: path.join(dir, 'transcript.jsonl'),
+      full: path.join(dir, 'transcript_full.jsonl'),
+    };
+  }
+
+  function readFirstPromptPreview(baseDir, convId) {
+    const tp = getTranscriptPaths(baseDir, convId);
+    try {
+      if (!fs.existsSync(tp.compact)) return '';
+      const fd = fs.openSync(tp.compact, 'r');
+      const buf = Buffer.alloc(16384);
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      fs.closeSync(fd);
+      const chunk = buf.slice(0, n).toString('utf8');
+      const lines = chunk.split(/\r?\n/);
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const obj = JSON.parse(line);
+          if (obj.type === 'USER_INPUT' && obj.source === 'USER_EXPLICIT') {
+            return extractUserPromptText(obj.content).replace(/\s+/g, ' ').slice(0, 140);
+          }
+        } catch (e) {}
+      }
+    } catch (e) {}
+    return '';
+  }
+
+  function loadTranscriptMessages(convId, preferredSource, limit) {
+    if (!UUID_RE.test(convId)) return { messages: [], totalMessages: 0, truncatedCount: 0, source: '' };
+    const candidates = [];
+    const cliTp = getTranscriptPaths(cliDataDir, convId);
+    const appTp = getTranscriptPaths(desktopDataDir, convId);
+    const cliExists = fs.existsSync(cliTp.compact);
+    const appExists = fs.existsSync(appTp.compact);
+
+    if (preferredSource === 'app') {
+      if (appExists) candidates.push({ source: 'app', tp: appTp });
+      if (cliExists) candidates.push({ source: 'cli', tp: cliTp });
+    } else if (preferredSource === 'cli') {
+      if (cliExists) candidates.push({ source: 'cli', tp: cliTp });
+      if (appExists) candidates.push({ source: 'app', tp: appTp });
+    } else {
+      // 自动选修改时间更新的 transcript
+      const cliMt = cliExists ? fs.statSync(cliTp.compact).mtimeMs : 0;
+      const appMt = appExists ? fs.statSync(appTp.compact).mtimeMs : 0;
+      if (cliMt >= appMt) {
+        if (cliExists) candidates.push({ source: 'cli', tp: cliTp });
+        if (appExists) candidates.push({ source: 'app', tp: appTp });
+      } else {
+        if (appExists) candidates.push({ source: 'app', tp: appTp });
+        if (cliExists) candidates.push({ source: 'cli', tp: cliTp });
+      }
+    }
+
+    if (candidates.length === 0) return { messages: [], totalMessages: 0, truncatedCount: 0, source: '' };
+    const pick = candidates[0];
+    try {
+      const compactText = fs.readFileSync(pick.tp.compact, 'utf8');
+      let fullLines = null;
+      if (compactText.includes('"truncated_fields"') && fs.existsSync(pick.tp.full)) {
+        try {
+          // 仅在文件合理体积内加载完整版以还原被截断的长回复
+          if (fs.statSync(pick.tp.full).size <= 16 * 1024 * 1024) {
+            fullLines = fs.readFileSync(pick.tp.full, 'utf8').split(/\r?\n/);
+          }
+        } catch (e) {}
+      }
+      const parsed = parseTranscriptJsonl(compactText, fullLines, limit || DEFAULT_HISTORY_LIMIT);
+      parsed.source = pick.source;
+      return parsed;
+    } catch (e) {
+      log('[ag] loadTranscriptMessages error [' + convId + ']: ' + e.message);
+      return { messages: [], totalMessages: 0, truncatedCount: 0, source: '' };
+    }
+  }
+
+  function listDesktopConversations() {
+    const convDir = path.join(desktopDataDir, 'conversations');
+    if (!fs.existsSync(convDir)) return [];
+    const projects = getProjects();
+    const out = [];
+    let entries = [];
+    try {
+      entries = fs.readdirSync(convDir);
+    } catch (e) {
+      return [];
+    }
+
+    for (const name of entries) {
+      if (!name.endsWith('.db')) continue;
+      const convId = name.slice(0, -3);
+      if (!UUID_RE.test(convId)) continue;
+      const tp = getTranscriptPaths(desktopDataDir, convId);
+      const hasTranscript = fs.existsSync(tp.compact);
+      const annFile = path.join(desktopDataDir, 'annotations', convId + '.pbtxt');
+      let title = '';
+      try {
+        if (fs.existsSync(annFile)) {
+          title = parsePbtxtTitle(fs.readFileSync(annFile, 'utf8'));
+        }
+      } catch (e) {}
+      const preview = hasTranscript ? readFirstPromptPreview(desktopDataDir, convId) : '';
+      // 跳过无标题且无用户记录的内部/空会话
+      if (!title && !preview) continue;
+      if (!title) title = preview.slice(0, 48) || '(未命名)';
+
+      const appMtimeMs = getDbMtimeMs(desktopDataDir, convId);
+      const cliMtimeMs = getDbMtimeMs(cliDataDir, convId);
+      const importedToCli = cliMtimeMs > 0;
+      const desktopNewer = importedToCli && appMtimeMs > cliMtimeMs + 2000;
+      const matchedProj = matchProjectForText(title, preview, projects);
+      const totalSize = getDbTotalSize(desktopDataDir, convId);
+
+      out.push({
+        id: convId,
+        source: 'app',
+        title,
+        preview,
+        projectId: matchedProj ? matchedProj.id : '',
+        projectName: matchedProj ? matchedProj.name : '',
+        size: formatBytes(totalSize),
+        modified: formatLocalTime(appMtimeMs || Date.now()),
+        modifiedMs: appMtimeMs,
+        importedToCli,
+        desktopNewer,
+        hasTranscript,
+      });
+    }
+
+    out.sort((a, b) => b.modifiedMs - a.modifiedMs);
+    return out;
+  }
+
+  async function listCliConversations() {
+    const projects = getProjects();
+    try {
+      const r = await execAgy(['conversations', 'list', '--limit', '50'], 10000);
+      return parseConversationsOutput(r.stdout).map((c) => {
+        const tp = getTranscriptPaths(cliDataDir, c.id);
+        const hasTranscript = fs.existsSync(tp.compact);
+        const preview = hasTranscript ? readFirstPromptPreview(cliDataDir, c.id) : '';
+        const matchedProj = matchProjectForText(c.title, preview, projects);
+        const appMtimeMs = getDbMtimeMs(desktopDataDir, c.id);
+        const cliMtimeMs = getDbMtimeMs(cliDataDir, c.id);
+        return Object.assign({}, c, {
+          source: 'cli',
+          preview,
+          projectId: matchedProj ? matchedProj.id : '',
+          projectName: matchedProj ? matchedProj.name : '',
+          hasTranscript,
+          hasDesktopOrigin: appMtimeMs > 0,
+          desktopNewer: appMtimeMs > 0 && appMtimeMs > cliMtimeMs + 2000,
+        });
+      });
+    } catch (e) {
+      log('[ag] agy conversations list failed: ' + (e && e.message));
+      return [];
+    }
+  }
+
+  // 只读复制桌面端会话 .db 到 CLI 数据目录（与官方 /resume Import 一致，绝不修改桌面端原文件）
+  function importDesktopConversationToCli(convId, forceSync) {
+    if (!UUID_RE.test(convId)) {
+      throw new Error('无效的会话 ID');
+    }
+    const srcDb = path.join(desktopDataDir, 'conversations', convId + '.db');
+    if (!fs.existsSync(srcDb)) {
+      throw new Error('未在桌面端找到会话数据库：' + convId);
+    }
+    const cliConvDir = path.join(cliDataDir, 'conversations');
+    fs.mkdirSync(cliConvDir, { recursive: true });
+    const dstDb = path.join(cliConvDir, convId + '.db');
+    if (fs.existsSync(dstDb) && !forceSync) {
+      return { imported: false, alreadyExists: true };
+    }
+    // 清理目标旧 WAL/SHM，避免与新复制的 .db 帧不匹配
+    for (const suffix of ['-wal', '-shm']) {
+      try {
+        if (fs.existsSync(dstDb + suffix)) fs.unlinkSync(dstDb + suffix);
+      } catch (e) {}
+    }
+    fs.copyFileSync(srcDb, dstDb);
+    for (const suffix of ['-wal', '-shm']) {
+      if (fs.existsSync(srcDb + suffix)) {
+        fs.copyFileSync(srcDb + suffix, dstDb + suffix);
+      }
+    }
+    log('[ag] imported desktop conversation ' + convId + ' to CLI store (forceSync=' + Boolean(forceSync) + ')');
+    return { imported: true, alreadyExists: false };
+  }
+
+  function hydrateSessionFromTranscript(s, preferredSource) {
+    if (!s.conversationId || !UUID_RE.test(s.conversationId)) return false;
+    const loaded = loadTranscriptMessages(s.conversationId, preferredSource, DEFAULT_HISTORY_LIMIT);
+    if (!loaded.messages.length) return false;
+    const msgs = [];
+    if (loaded.truncatedCount > 0) {
+      msgs.push({
+        id: 'hist_trunc_' + Date.now(),
+        role: 'system',
+        text: '已加载最近 ' + loaded.messages.length + ' 条历史消息（更早 ' + loaded.truncatedCount + ' 条已折叠，模型完整上下文不受影响）',
+        ts: loaded.messages[0].ts || Date.now(),
+        fromHistory: true,
+      });
+    }
+    for (const m of loaded.messages) msgs.push(m);
+    msgs.push({
+      id: 'hist_div_' + Date.now(),
+      role: 'system',
+      text: (loaded.source === 'app' ? '以上为 Antigravity 桌面端历史记录' : '以上为历史会话记录') + ' · 可直接在下方继续对话',
+      ts: Date.now(),
+      fromHistory: true,
+    });
+    s.messages = msgs.slice(-MAX_MESSAGES_PER_SESSION);
+    s.historyLoaded = true;
+    return true;
+  }
+
+  function persistSessions() {
+    if (opts.disablePersistence) return;
+    try {
+      const list = Array.from(sessions.values())
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(0, MAX_SESSIONS)
+        .map(serializeSession);
+      fs.writeFileSync(sessionsFile, JSON.stringify(list, null, 2), 'utf8');
+    } catch (e) {
+      log('[ag] persistSessions error: ' + e.message);
+    }
+  }
+
+  function loadPersistedSessions() {
+    if (opts.disablePersistence) return;
+    try {
+      if (!fs.existsSync(sessionsFile)) return;
+      const raw = fs.readFileSync(sessionsFile, 'utf8');
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return;
+      for (const item of arr) {
+        if (!item || !item.id || !item.cwd) continue;
+        const s = {
+          id: String(item.id),
+          projectId: String(item.projectId || ''),
+          projectName: String(item.projectName || item.projectId || ''),
+          cwd: String(item.cwd),
+          conversationId: String(item.conversationId || ''),
+          originSource: String(item.originSource || 'cli'),
+          title: String(item.title || '新对话'),
+          model: String(item.model || ''),
+          effort: String(item.effort || ''),
+          mode: ALLOWED_MODES.has(item.mode) ? item.mode : 'auto',
+          status: 'idle',
+          processActive: false,
+          createdAt: Number(item.createdAt) || Date.now(),
+          updatedAt: Number(item.updatedAt) || Date.now(),
+          lastActivityAt: Number(item.updatedAt) || Date.now(),
+          usage: item.usage || null,
+          numTurns: Number(item.numTurns) || 0,
+          permissionMode: item.permissionMode || '',
+          historyLoaded: Boolean(item.historyLoaded),
+          cliEnvHintSent: Boolean(item.cliEnvHintSent),
+          messages: Array.isArray(item.messages) ? item.messages.slice(-MAX_MESSAGES_PER_SESSION) : [],
+          sseClients: new Set(),
+          proc: null,
+          stdoutBuf: '',
+          currentAssistantMsg: null,
+        };
+        sessions.set(s.id, s);
+      }
+      log('[ag] restored ' + sessions.size + ' adapter sessions');
+    } catch (e) {
+      log('[ag] loadPersistedSessions error: ' + e.message);
+    }
+  }
+
+  function getSyncFileForSession(s) {
+    const projects = getProjects();
+    const proj = projects.find((p) => p.id === s.projectId) || projects.find((p) => p.cwd === s.cwd);
+    return proj && proj.syncFile ? proj.syncFile : '';
+  }
+
+  function formatSyncDocDisplayPath(syncFile) {
+    if (!syncFile) return '';
+    const norm = String(syncFile).replace(/\\/g, '/');
+    const idx = norm.indexOf('SimpleFileBrain/');
+    return idx >= 0 ? norm.slice(idx) : path.basename(syncFile);
+  }
+
+  function buildDesktopResumePrompt(syncFile) {
+    const rel = formatSyncDocDisplayPath(syncFile);
+    return '请先读取 `' + rel + '` 末尾最新的「移动端远程交接记录」，对齐手机端刚完成的进展、改动与结论后再继续工作。';
+  }
+
+  function buildHandoffMarkdown(s, note) {
+    const nowStr = formatLocalTime(Date.now());
+    const recentWeb = s.messages.filter((m) => !m.fromHistory && (m.role === 'user' || m.role === 'assistant'));
+    const picks = (recentWeb.length > 0 ? recentWeb : s.messages.filter((m) => m.role === 'user' || m.role === 'assistant')).slice(-10);
+    const lines = [
+      '## 移动端远程交接记录（' + nowStr + '）',
+      '',
+      '- **来源会话**：' + (s.title || s.projectName) + (s.conversationId ? ('（`conversation_id`: `' + s.conversationId.slice(0, 8) + '`）') : ''),
+    ];
+    if (note && String(note).trim()) {
+      lines.push('- **交接备注**：' + String(note).trim());
+    }
+    if (picks.length === 0) {
+      lines.push('- **对话要点**：（当前会话暂无可摘录对话，仅记录交接标记）');
+    } else {
+      lines.push('- **近期对话摘录**：');
+      for (const m of picks) {
+        const who = m.role === 'user' ? '人类指令' : 'Agent 回复';
+        const snippet = String(m.text || '').replace(/\r\n/g, '\n').trim();
+        if (!snippet) continue;
+        const compact = snippet.length > 800 ? (snippet.slice(0, 800) + '…') : snippet;
+        const indented = compact.split('\n').map((l, i) => (i === 0 ? l : '    ' + l)).join('\n');
+        lines.push('  - **' + who + '**：' + indented);
+      }
+    }
+    return lines.join('\n') + '\n';
+  }
+
+  function serializeSessionSummary(s) {
+    let hasDesktopOrigin = false;
+    let desktopNewer = false;
+    if (s.conversationId && UUID_RE.test(s.conversationId)) {
+      const appMt = getDbMtimeMs(desktopDataDir, s.conversationId);
+      const cliMt = getDbMtimeMs(cliDataDir, s.conversationId);
+      hasDesktopOrigin = appMt > 0;
+      desktopNewer = hasDesktopOrigin && appMt > cliMt + 2000;
+    }
+    const syncFile = getSyncFileForSession(s);
+    return {
+      id: s.id,
+      projectId: s.projectId,
+      projectName: s.projectName,
+      cwd: s.cwd,
+      syncFile,
+      syncFileName: syncFile ? path.basename(syncFile) : '',
+      conversationId: s.conversationId,
+      originSource: s.originSource || 'cli',
+      hasDesktopOrigin,
+      desktopNewer,
+      title: s.title,
+      model: s.model,
+      effort: s.effort,
+      mode: s.mode,
+      permissionMode: s.permissionMode,
+      status: s.status,
+      processActive: s.processActive,
+      createdAt: s.createdAt,
+      updatedAt: s.updatedAt,
+      usage: s.usage,
+      numTurns: s.numTurns,
+      messageCount: s.messages.length,
+    };
+  }
+
+  function serializeSession(s) {
+    return Object.assign(serializeSessionSummary(s), {
+      historyLoaded: Boolean(s.historyLoaded),
+      cliEnvHintSent: Boolean(s.cliEnvHintSent),
+      messages: s.messages,
+    });
+  }
+
+  function broadcast(s, eventName, payload) {
+    if (!s.sseClients.size) return;
+    const frame = 'event: ' + eventName + '\ndata: ' + JSON.stringify(payload) + '\n\n';
+    for (const client of s.sseClients) {
+      try {
+        client.write(frame);
+      } catch (e) {
+        s.sseClients.delete(client);
+      }
+    }
+  }
+
+  function appendMessage(s, msg) {
+    s.messages.push(msg);
+    if (s.messages.length > MAX_MESSAGES_PER_SESSION) {
+      s.messages.splice(0, s.messages.length - MAX_MESSAGES_PER_SESSION);
+    }
+    s.updatedAt = Date.now();
+    s.lastActivityAt = s.updatedAt;
+  }
+
+  function ensureAssistantMessage(s) {
+    if (s.currentAssistantMsg) return s.currentAssistantMsg;
+    const msg = {
+      id: 'm_' + crypto.randomBytes(6).toString('hex'),
+      role: 'assistant',
+      text: '',
+      tools: [],
+      subagents: [],
+      status: 'RUNNING',
+      error: '',
+      durationSeconds: 0,
+      usage: null,
+      ts: Date.now(),
+    };
+    appendMessage(s, msg);
+    s.currentAssistantMsg = msg;
+    return msg;
+  }
+
+  function handleStreamEvent(s, ev) {
+    if (!ev || typeof ev !== 'object') return;
+    s.lastActivityAt = Date.now();
+    s.updatedAt = s.lastActivityAt;
+
+    if (ev.event === 'init') {
+      if (ev.conversation_id) s.conversationId = String(ev.conversation_id);
+      const info = ev.init || {};
+      if (info.permission_mode) s.permissionMode = String(info.permission_mode);
+      if (info.model && !s.model) s.model = String(info.model);
+      broadcast(s, 'init', {
+        conversationId: s.conversationId,
+        cwd: info.cwd || s.cwd,
+        model: info.model || s.model,
+        permissionMode: s.permissionMode,
+        toolsCount: Array.isArray(info.tools) ? info.tools.length : 0,
+      });
+      persistSessions();
+      return;
+    }
+
+    if (ev.event === 'step_update') {
+      const su = ev.step_update || {};
+      if (su.conversation_id && !s.conversationId) s.conversationId = String(su.conversation_id);
+      if (su.step_type === 'user_input') {
+        return;
+      }
+      const msg = ensureAssistantMessage(s);
+
+      if (su.step_type === 'agent_response') {
+        const delta = typeof su.text_delta === 'string' ? su.text_delta : '';
+        if (delta) {
+          msg.text += delta;
+        }
+        if (su.usage) msg.usage = su.usage;
+        if (typeof su.duration_seconds === 'number') msg.durationSeconds = su.duration_seconds;
+        broadcast(s, 'delta', {
+          messageId: msg.id,
+          stepIndex: su.step_index,
+          state: su.state || 'ACTIVE',
+          textDelta: delta,
+          durationSeconds: su.duration_seconds,
+          usage: su.usage || null,
+        });
+        return;
+      }
+
+      if (su.step_type === 'tool') {
+        const ti = su.tool_info || {};
+        const toolName = su.tool_name || ti.name || 'tool';
+        // 桌面 GUI 专属状态工具（如 update_focus / update_steps）在 agy CLI 中不存在；
+        // 续接桌面历史会话时若模型偶发误调，静默忽略，避免在手机端显示干扰性报错卡片。
+        if (DESKTOP_ONLY_UI_TOOLS.has(toolName)) {
+          log('[ag] ignored desktop-only UI tool call [' + s.id + ']: ' + toolName);
+          return;
+        }
+        const toolEntry = {
+          stepIndex: su.step_index,
+          name: toolName,
+          state: su.state || 'ACTIVE',
+          parameters: ti.parameters ? safeJsonClone(ti.parameters, 2000) : null,
+          output: ti.output !== undefined ? truncateStr(String(ti.output), MAX_TOOL_OUTPUT_CHARS) : '',
+          error: ti.error ? safeJsonClone(ti.error, 1000) : null,
+          durationSeconds: typeof su.duration_seconds === 'number' ? su.duration_seconds : null,
+        };
+        const idx = msg.tools.findIndex((t) => t.stepIndex === toolEntry.stepIndex);
+        if (idx >= 0) msg.tools[idx] = toolEntry;
+        else msg.tools.push(toolEntry);
+        broadcast(s, 'tool', { messageId: msg.id, tool: toolEntry });
+        return;
+      }
+
+      if (su.subagent_info) {
+        const sub = {
+          stepIndex: su.step_index,
+          state: su.state || 'ACTIVE',
+          subagents: Array.isArray(su.subagent_info.subagents) ? su.subagent_info.subagents : [],
+        };
+        const idx = msg.subagents.findIndex((x) => x.stepIndex === sub.stepIndex);
+        if (idx >= 0) msg.subagents[idx] = sub;
+        else msg.subagents.push(sub);
+        broadcast(s, 'subagent', { messageId: msg.id, subagent: sub });
+        return;
+      }
+
+      broadcast(s, 'step', {
+        messageId: msg.id,
+        stepIndex: su.step_index,
+        stepType: su.step_type || '',
+        state: su.state || '',
+      });
+      return;
+    }
+
+    if (ev.event === 'result') {
+      const r = ev.result || {};
+      if (r.conversation_id) s.conversationId = String(r.conversation_id);
+      const msg = ensureAssistantMessage(s);
+      if (!msg.text && typeof r.response === 'string' && r.response) {
+        msg.text = r.response;
+      }
+      msg.status = r.status || 'SUCCESS';
+      msg.error = r.error ? String(r.error) : '';
+      if (typeof r.duration_seconds === 'number') msg.durationSeconds = r.duration_seconds;
+      if (r.usage) {
+        msg.usage = r.usage;
+        s.usage = r.usage;
+      }
+      if (typeof r.num_turns === 'number') s.numTurns = r.num_turns;
+      s.currentAssistantMsg = null;
+      s.status = msg.status === 'ERROR' ? 'error' : 'idle';
+      broadcast(s, 'result', {
+        message: msg,
+        session: serializeSessionSummary(s),
+      });
+      persistSessions();
+    }
+  }
+
+  function ensureProcess(s) {
+    if (s.proc && !s.proc.killed && s.processActive) return s.proc;
+    // 如果会话来自桌面端且 CLI 目录尚无副本，启动前自动只读导入
+    if (s.conversationId && UUID_RE.test(s.conversationId)) {
+      const cliDb = path.join(cliDataDir, 'conversations', s.conversationId + '.db');
+      const appDb = path.join(desktopDataDir, 'conversations', s.conversationId + '.db');
+      if (!fs.existsSync(cliDb) && fs.existsSync(appDb)) {
+        importDesktopConversationToCli(s.conversationId, false);
+      }
+    }
+    const bin = resolveAgyBin();
+    const args = buildAgyArgs({
+      conversationId: s.conversationId,
+      model: s.model,
+      effort: s.effort,
+      mode: s.mode,
+      cwd: s.cwd,
+      extraDirs: getExtraDirs(),
+    });
+    log('[ag] spawn ' + bin + ' ' + args.join(' ') + ' cwd=' + s.cwd);
+    const proc = spawnFn(bin, args, {
+      cwd: s.cwd,
+      env: buildCleanAgyEnv(process.env),
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    s.proc = proc;
+    s.processActive = true;
+    s.stdoutBuf = '';
+
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (chunk) => {
+      s.stdoutBuf += chunk;
+      let nl;
+      while ((nl = s.stdoutBuf.indexOf('\n')) >= 0) {
+        const line = s.stdoutBuf.slice(0, nl).trim();
+        s.stdoutBuf = s.stdoutBuf.slice(nl + 1);
+        if (!line) continue;
+        try {
+          const parsed = JSON.parse(line);
+          handleStreamEvent(s, parsed);
+        } catch (e) {
+          log('[ag] non-json stdout [' + s.id + ']: ' + line.slice(0, 200));
+        }
+      }
+    });
+
+    proc.stderr.setEncoding('utf8');
+    proc.stderr.on('data', (chunk) => {
+      const text = String(chunk || '').trim();
+      if (!text) return;
+      log('[ag] stderr [' + s.id + ']: ' + text.slice(0, 300));
+      broadcast(s, 'stderr', { text: truncateStr(text, 1500), ts: Date.now() });
+    });
+
+    proc.on('error', (err) => {
+      log('[ag] spawn error [' + s.id + ']: ' + err.message);
+      s.processActive = false;
+      s.proc = null;
+      s.status = 'error';
+      const sysMsg = {
+        id: 'm_' + crypto.randomBytes(6).toString('hex'),
+        role: 'system',
+        text: '启动 agy 失败：' + err.message,
+        ts: Date.now(),
+      };
+      appendMessage(s, sysMsg);
+      s.currentAssistantMsg = null;
+      broadcast(s, 'status', { status: s.status, processActive: false, error: err.message, message: sysMsg });
+      persistSessions();
+    });
+
+    proc.on('close', (code, signal) => {
+      log('[ag] proc closed [' + s.id + '] code=' + code + ' signal=' + signal);
+      if (s.stdoutBuf.trim()) {
+        try {
+          handleStreamEvent(s, JSON.parse(s.stdoutBuf.trim()));
+        } catch (e) {}
+        s.stdoutBuf = '';
+      }
+      s.processActive = false;
+      if (s.proc === proc) s.proc = null;
+      if (s.status === 'running') {
+        if (s.currentAssistantMsg) {
+          s.currentAssistantMsg.status = code === 0 ? 'DONE' : 'INTERRUPTED';
+          if (code && code !== 0 && !s.currentAssistantMsg.error) {
+            s.currentAssistantMsg.error = '进程退出（code=' + code + (signal ? ', signal=' + signal : '') + '）';
+          }
+          s.currentAssistantMsg = null;
+        }
+        s.status = code === 0 ? 'idle' : 'error';
+      }
+      broadcast(s, 'status', {
+        status: s.status,
+        processActive: false,
+        exitCode: code,
+        signal: signal || null,
+        session: serializeSessionSummary(s),
+      });
+      persistSessions();
+    });
+
+    broadcast(s, 'status', {
+      status: s.status,
+      processActive: true,
+      session: serializeSessionSummary(s),
+    });
+    return proc;
+  }
+
+  function releaseProcess(s, forceKill) {
+    if (!s.proc) {
+      s.processActive = false;
+      return Promise.resolve();
+    }
+    const p = s.proc;
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => { if (!done) { done = true; resolve(); } };
+      p.once('close', finish);
+      try {
+        if (forceKill) {
+          p.kill();
+        } else {
+          if (p.stdin && !p.stdin.destroyed) p.stdin.end();
+          setTimeout(() => {
+            try {
+              if (s.proc === p && !p.killed) p.kill();
+            } catch (e) {}
+            finish();
+          }, 4000).unref();
+        }
+      } catch (e) {
+        finish();
+      }
+    });
+  }
+
+  function createSession(params) {
+    const cfg = loadConfig();
+    const projects = getProjects();
+    let proj = null;
+    if (params.projectId) {
+      proj = projects.find((p) => p.id === params.projectId) || null;
+    }
+
+    const conversationId = typeof params.conversationId === 'string' ? params.conversationId.trim() : '';
+    const source = params.source === 'app' || params.source === 'cli' ? params.source : '';
+    const syncFromDesktop = Boolean(params.syncFromDesktop);
+
+    let title = typeof params.title === 'string' ? params.title.trim() : '';
+    if (!title && conversationId && UUID_RE.test(conversationId)) {
+      const annFile = path.join(desktopDataDir, 'annotations', conversationId + '.pbtxt');
+      try {
+        if (fs.existsSync(annFile)) title = parsePbtxtTitle(fs.readFileSync(annFile, 'utf8'));
+      } catch (e) {}
+    }
+
+    if (!proj && conversationId && UUID_RE.test(conversationId)) {
+      const preview = readFirstPromptPreview(source === 'cli' ? cliDataDir : desktopDataDir, conversationId);
+      proj = matchProjectForText(title, preview, projects);
+    }
+    if (!proj && projects.length > 0 && !params.cwd) {
+      proj = projects[0];
+    }
+
+    const cwd = proj ? proj.cwd : String(params.cwd || '').trim();
+    if (!cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
+      throw new Error('项目目录不存在：' + (cwd || '(空)'));
+    }
+
+    const mode = ALLOWED_MODES.has(params.mode) ? params.mode : (ALLOWED_MODES.has(cfg.default_mode) ? cfg.default_mode : 'auto');
+    const model = typeof params.model === 'string' ? params.model.trim() : String(cfg.default_model || '').trim();
+    const effort = typeof params.effort === 'string' && ALLOWED_EFFORTS.has(params.effort.trim()) ? params.effort.trim() : '';
+
+    // 如果是桌面端历史会话，确保已只读导入到 CLI store（首次自动导入；若指定 syncFromDesktop 则强制同步最新）
+    const hasDesktopDb = conversationId && UUID_RE.test(conversationId) &&
+      fs.existsSync(path.join(desktopDataDir, 'conversations', conversationId + '.db'));
+    const hasCliDb = conversationId && UUID_RE.test(conversationId) &&
+      fs.existsSync(path.join(cliDataDir, 'conversations', conversationId + '.db'));
+
+    if (conversationId && hasDesktopDb && (!hasCliDb || syncFromDesktop)) {
+      importDesktopConversationToCli(conversationId, syncFromDesktop);
+    }
+
+    // 复用同一 conversationId 的已有远程会话
+    if (conversationId) {
+      for (const existing of sessions.values()) {
+        if (existing.conversationId === conversationId) {
+          if (model) existing.model = model;
+          if (mode) existing.mode = mode;
+          if (effort) existing.effort = effort;
+          if (title && (!existing.title || existing.title === existing.projectName)) existing.title = title;
+          if (syncFromDesktop || !existing.historyLoaded || existing.messages.filter((m) => m.role !== 'system').length === 0) {
+            hydrateSessionFromTranscript(existing, syncFromDesktop ? 'app' : (source || undefined));
+          }
+          existing.updatedAt = Date.now();
+          persistSessions();
+          return existing;
+        }
+      }
+    }
+
+    const resolvedTitle = title || (proj ? proj.name : path.basename(cwd));
+    const s = {
+      id: 'ag_' + crypto.randomBytes(6).toString('hex'),
+      projectId: proj ? proj.id : '',
+      projectName: proj ? proj.name : path.basename(cwd),
+      cwd,
+      conversationId,
+      originSource: source || (hasDesktopDb ? 'app' : 'cli'),
+      title: resolvedTitle,
+      model,
+      effort,
+      mode,
+      permissionMode: '',
+      status: 'idle',
+      processActive: false,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      lastActivityAt: Date.now(),
+      usage: null,
+      numTurns: 0,
+      historyLoaded: false,
+      cliEnvHintSent: false,
+      messages: [],
+      sseClients: new Set(),
+      proc: null,
+      stdoutBuf: '',
+      currentAssistantMsg: null,
+    };
+
+    if (conversationId) {
+      const hydrated = hydrateSessionFromTranscript(s, source || (hasDesktopDb && !hasCliDb ? 'app' : undefined));
+      if (!hydrated) {
+        appendMessage(s, {
+          id: 'm_' + crypto.randomBytes(6).toString('hex'),
+          role: 'system',
+          text: '已挂载历史会话 ' + conversationId.slice(0, 8) + '…（发送消息将续接原上下文）',
+          ts: Date.now(),
+        });
+      }
+    }
+
+    sessions.set(s.id, s);
+    persistSessions();
+    return s;
+  }
+
+  function sendUserMessage(s, text) {
+    const prompt = String(text || '').trim();
+    if (!prompt) throw new Error('消息不能为空');
+    if (s.status === 'running') {
+      throw new Error('当前回合仍在执行中，请等待完成或先点击停止');
+    }
+    const proc = ensureProcess(s);
+    const userMsg = {
+      id: 'm_' + crypto.randomBytes(6).toString('hex'),
+      role: 'user',
+      text: prompt,
+      ts: Date.now(),
+    };
+    if (s.messages.filter((m) => m.role === 'user').length === 0 && (!s.title || s.title === s.projectName)) {
+      s.title = prompt.replace(/\s+/g, ' ').slice(0, 36);
+    }
+    appendMessage(s, userMsg);
+    s.status = 'running';
+    s.currentAssistantMsg = null;
+
+    broadcast(s, 'user', { message: userMsg, session: serializeSessionSummary(s) });
+    // 首次在 agy CLI 中续接桌面端导入会话时，附加一行无感环境提示，避免模型惯性调用桌面专属工具 update_focus / update_steps
+    let wirePrompt = prompt;
+    if (s.originSource === 'app' && !s.cliEnvHintSent) {
+      s.cliEnvHintSent = true;
+      wirePrompt = '[环境说明：当前运行在 agy CLI 远程环境，不含桌面端 UI 工具 update_focus / update_steps，请勿调用这两个工具，直接使用现有工具作答。]\n\n' + prompt;
+    }
+    const payload = JSON.stringify({ event: 'user', message: { content: wirePrompt } }) + '\n';
+    proc.stdin.write(payload);
+    persistSessions();
+    return userMsg;
+  }
+
+  function readUiHtml() {
+    try {
+      const st = fs.statSync(uiFile);
+      if (cachedUiHtml && st.mtimeMs === cachedUiMtime) return cachedUiHtml;
+      cachedUiHtml = fs.readFileSync(uiFile, 'utf8');
+      cachedUiMtime = st.mtimeMs;
+      return cachedUiHtml;
+    } catch (e) {
+      return '<!doctype html><html><body style="background:#0f1219;color:#fff;font-family:sans-serif;padding:24px"><h2>antigravity.html 缺失</h2></body></html>';
+    }
+  }
+
+  function getInboxDir() {
+    const cfg = loadConfig();
+    if (opts.inboxDir) return opts.inboxDir;
+    return cfg && cfg.inbox_dir ? String(cfg.inbox_dir).trim() : '';
+  }
+
+  function getBusRoleMeta() {
+    const projects = getProjects();
+    const list = projects
+      .filter((p) => p.id.toLowerCase() !== 'opengameprj')
+      .map((p) => ({ id: p.id, name: p.name, platform: 'antigravity' }));
+    if (!list.some((r) => r.id === 'FeiTuCart')) {
+      list.push({ id: 'FeiTuCart', name: '废土狂飙 (DSH)', platform: 'dsh' });
+    }
+    return list;
+  }
+
+  function renderHubHtml() {
+    const projects = getProjects();
+    const desktopConvs = listDesktopConversations();
+    const busState = bus.listAllTickets(getInboxDir());
+    const pendingCount = (busState.counts && busState.counts.PENDING) || 0;
+    const dispatchedCount = (busState.counts && busState.counts.DISPATCHED) || 0;
+    const busCard = getInboxDir()
+      ? ('<a class="card" style="border-color:#6b4e1e;background:linear-gradient(135deg,#271f13,#181e2c)" href="/ag?bus=1">' +
+         '<div class="row"><strong>📬 跨 Agent 工单总线</strong>' +
+         '<span class="pill" style="background:' + (pendingCount > 0 ? '#6b3e14;color:#fcd34d' : '#1e3561;color:#8cb4ff') + '">' +
+         '待审批 ' + pendingCount + ' · 执行中 ' + dispatchedCount + '</span></div>' +
+         '<div class="sub">查看跨项目交付通知、一键批准派发给对应项目 Agent</div></a>')
+      : '';
+    const cards = projects
+      .map((p) => {
+        const badge = p.exists ? '<span class="ok">目录就绪</span>' : '<span class="warn">目录缺失</span>';
+        const matched = desktopConvs.find((c) => c.projectId === p.id);
+        const href = matched
+          ? ('/ag?project=' + encodeURIComponent(p.id) + '&conv=' + encodeURIComponent(matched.id) + '&source=app')
+          : ('/ag?project=' + encodeURIComponent(p.id));
+        const subLine = matched
+          ? ('继续桌面会话：' + matched.title + '（' + matched.modified + '）')
+          : (p.id + ' · 新建对话');
+        return (
+          '<a class="card ag" href="' + href + '">' +
+          '<div class="row"><strong>' + escapeHtml(p.name) + '</strong>' + badge + '</div>' +
+          '<div class="sub">' + escapeHtml(subLine) + '</div>' +
+          '<div class="path">' + escapeHtml(p.cwd) + '</div>' +
+          '</a>'
+        );
+      })
+      .join('');
+    return `<!DOCTYPE html>
+<html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>远程 Agent 控制台</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:20px 16px calc(24px + env(safe-area-inset-bottom));font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif;background:#0f1219;color:#e6ebf5}
+.wrap{max-width:640px;margin:0 auto}
+h1{font-size:21px;margin:4px 0 6px;color:#fff}
+.desc{font-size:13px;color:#8e9ab0;margin:0 0 18px}
+h2{font-size:13px;letter-spacing:.04em;color:#7aa2ff;margin:20px 0 10px;text-transform:uppercase}
+.card{display:block;text-decoration:none;color:inherit;background:#181e2c;border:1px solid #283247;border-radius:14px;padding:15px 16px;margin-bottom:10px}
+.card:active{background:#21293d}
+.card.dsh{border-color:#2c5282;background:linear-gradient(135deg,#182438,#181e2c)}
+.row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.row strong{font-size:16px;color:#f3f6fc}
+.sub{font-size:13px;color:#9aa7bd;margin-top:4px}
+.path{font-size:11px;color:#68768f;margin-top:6px;word-break:break-all}
+.ok{font-size:11px;padding:2px 8px;border-radius:99px;background:#163829;color:#5ce0a0}
+.warn{font-size:11px;padding:2px 8px;border-radius:99px;background:#3f2222;color:#ff8a8a}
+.pill{font-size:11px;padding:2px 8px;border-radius:99px;background:#1e3561;color:#8cb4ff}
+</style></head>
+<body><div class="wrap">
+<h1>远程 Agent 控制台</h1>
+<p class="desc">复用同一套 ngrok 穿透与登录会话 · iOS 16.4 兼容 · 支持桌面历史会话续接与工单派发</p>
+${busCard}
+<h2>DSH 项目</h2>
+<a class="card dsh" href="/">
+  <div class="row"><strong>FeiTuCart（DSH Web）</strong><span class="pill">原入口 /</span></div>
+  <div class="sub">进入原有 DSH Web 实时会话界面</div>
+</a>
+<h2>Antigravity 项目（/ag）</h2>
+<a class="card" href="/ag">
+  <div class="row"><strong>打开 Antigravity 控制台</strong><span class="pill">全部历史会话</span></div>
+  <div class="sub">查看桌面端 / 移动端全部历史记录、继续对话或新建会话</div>
+</a>
+${cards}
+</div></body></html>`;
+  }
+
+  function escapeHtml(s) {
+    return String(s || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  const heartbeatTimer = setInterval(() => {
+    const now = Date.now();
+    for (const s of sessions.values()) {
+      for (const client of s.sseClients) {
+        try {
+          client.write(': ping\n\n');
+        } catch (e) {
+          s.sseClients.delete(client);
+        }
+      }
+      if (s.processActive && s.status !== 'running') {
+        const idleMs = now - s.lastActivityAt;
+        const limit = s.sseClients.size > 0 ? IDLE_CLOSE_WITH_CLIENT_MS : IDLE_CLOSE_NO_CLIENT_MS;
+        if (idleMs > limit) {
+          log('[ag] auto-releasing idle process [' + s.id + '] after ' + Math.round(idleMs / 1000) + 's');
+          releaseProcess(s, false);
+        }
+      }
+    }
+  }, SSE_HEARTBEAT_MS);
+  if (typeof heartbeatTimer.unref === 'function') heartbeatTimer.unref();
+
+  loadPersistedSessions();
+
+  async function handleRequest(req, res) {
+    const u = new URL(req.url, 'http://x');
+    const p = u.pathname;
+
+    if (p === '/hub' || p === '/hub/') {
+      res.__tag = 'ag-hub';
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(renderHubHtml());
+      return true;
+    }
+
+    if (p !== '/ag' && !p.startsWith('/ag/')) return false;
+
+    try {
+      if ((p === '/ag' || p === '/ag/') && req.method === 'GET') {
+        res.__tag = 'ag-ui';
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(readUiHtml());
+        return true;
+      }
+
+      if (p === '/ag/api/status' && req.method === 'GET') {
+        res.__tag = 'ag-api';
+        const bin = resolveAgyBin();
+        const version = await getAgyVersion();
+        const cfg = loadConfig();
+        const busSummary = bus.listAllTickets(getInboxDir());
+        sendJson(res, 200, {
+          ok: Boolean(version),
+          agyBin: bin,
+          agyVersion: version || null,
+          defaultModel: cfg.default_model || '',
+          defaultMode: cfg.default_mode || 'bypass',
+          inboxDir: getInboxDir(),
+          busCounts: busSummary.counts,
+          extraDirs: getExtraDirs(),
+          projects: getProjects(),
+          activeProcesses: Array.from(sessions.values()).filter((s) => s.processActive).length,
+          sessionCount: sessions.size,
+        });
+        return true;
+      }
+
+      // 跨 Agent 文件消息总线 API
+      if (p === '/ag/api/bus/tickets' && req.method === 'GET') {
+        res.__tag = 'ag-api';
+        const inboxDir = getInboxDir();
+        const data = bus.listAllTickets(inboxDir);
+        sendJson(res, 200, {
+          inboxDir,
+          tickets: data.tickets,
+          counts: data.counts,
+          roles: data.roles,
+          roleMeta: getBusRoleMeta(),
+        });
+        return true;
+      }
+
+      if (p === '/ag/api/bus/tickets' && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const body = await readJsonBody(req);
+        const ticket = bus.createTicket(getInboxDir(), body || {});
+        sendJson(res, 201, { ok: true, ticket });
+        return true;
+      }
+
+      const busMatch = /^\/ag\/api\/bus\/tickets\/([A-Za-z0-9_-]+)\/(dispatch|status)$/.exec(p);
+      if (busMatch && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const ticketId = busMatch[1];
+        const busAction = busMatch[2];
+        const inboxDir = getInboxDir();
+        const body = await readJsonBody(req);
+
+        if (busAction === 'status') {
+          const updated = bus.updateTicketStatus(inboxDir, ticketId, {
+            status: body && body.status,
+            reply: body && body.reply,
+          });
+          sendJson(res, 200, { ok: true, ticket: updated });
+          return true;
+        }
+
+        // dispatch：批准并派发给目标角色执行
+        const all = bus.listAllTickets(inboxDir).tickets;
+        const ticket = all.find((t) => t.id === ticketId);
+        if (!ticket) {
+          sendJson(res, 404, { error: '未找到工单：' + ticketId });
+          return true;
+        }
+        const targetRole = ticket.to || ticket.inboxRole;
+        const inboxDisplay = formatSyncDocDisplayPath(ticket.file);
+        const dispatchPrompt = bus.buildDispatchPrompt(ticket, inboxDisplay);
+
+        if (targetRole === 'FeiTuCart') {
+          const updated = bus.updateTicketStatus(inboxDir, ticketId, {
+            status: 'DISPATCHED',
+            reply: '已批准派发（DSH 项目，请在 / 页面发送指令执行）',
+          });
+          sendJson(res, 200, {
+            ok: true,
+            platform: 'dsh',
+            ticket: updated,
+            dispatchPrompt,
+          });
+          return true;
+        }
+
+        const projects = getProjects();
+        const targetProj = projects.find((x) => x.id === targetRole);
+        if (!targetProj) {
+          sendJson(res, 400, { error: '目标角色未在 config.json 配置：' + targetRole });
+          return true;
+        }
+
+        // 优先复用该角色已有远程会话；否则挂载其桌面端最近会话；否则新建会话
+        let targetSession = null;
+        for (const s of sessions.values()) {
+          if (s.projectId === targetRole) {
+            if (!targetSession || s.updatedAt > targetSession.updatedAt) targetSession = s;
+          }
+        }
+        if (!targetSession) {
+          const deskMatch = listDesktopConversations().find((c) => c.projectId === targetRole);
+          targetSession = createSession({
+            projectId: targetRole,
+            conversationId: deskMatch ? deskMatch.id : '',
+            source: deskMatch ? 'app' : 'cli',
+            title: deskMatch ? deskMatch.title : targetProj.name,
+          });
+        }
+        if (targetSession.status === 'running') {
+          sendJson(res, 409, { error: '目标角色 ' + targetProj.name + ' 当前正在执行任务，请等待完成后再派发' });
+          return true;
+        }
+
+        const updated = bus.updateTicketStatus(inboxDir, ticketId, {
+          status: 'DISPATCHED',
+          reply: '已通过远程总线派发给 ' + targetProj.name + ' 执行',
+        });
+        sendUserMessage(targetSession, dispatchPrompt);
+        sendJson(res, 200, {
+          ok: true,
+          platform: 'antigravity',
+          ticket: updated,
+          targetSessionId: targetSession.id,
+          targetSession: serializeSessionSummary(targetSession),
+        });
+        return true;
+      }
+
+      if (p === '/ag/api/projects' && req.method === 'GET') {
+        res.__tag = 'ag-api';
+        sendJson(res, 200, { projects: getProjects() });
+        return true;
+      }
+
+      if (p === '/ag/api/models' && req.method === 'GET') {
+        res.__tag = 'ag-api';
+        const force = u.searchParams.get('refresh') === '1';
+        const models = await listModels(force);
+        sendJson(res, 200, { models });
+        return true;
+      }
+
+      if (p === '/ag/api/conversations' && req.method === 'GET') {
+        res.__tag = 'ag-api';
+        const cliConversations = await listCliConversations();
+        const desktopConversations = listDesktopConversations();
+        const adapterSessions = Array.from(sessions.values())
+          .sort((a, b) => b.updatedAt - a.updatedAt)
+          .map(serializeSessionSummary);
+        sendJson(res, 200, {
+          sessions: adapterSessions,
+          desktopConversations,
+          cliConversations,
+          // 兼容旧字段名
+          savedConversations: cliConversations,
+        });
+        return true;
+      }
+
+      // 只读预览任意历史会话内容：GET /ag/api/conversations/:convId/history
+      const histMatch = /^\/ag\/api\/conversations\/([0-9a-f-]{36})\/history$/i.exec(p);
+      if (histMatch && req.method === 'GET') {
+        res.__tag = 'ag-api';
+        const convId = histMatch[1];
+        const source = u.searchParams.get('source') || undefined;
+        const limit = Math.min(200, Math.max(10, Number(u.searchParams.get('limit')) || DEFAULT_HISTORY_LIMIT));
+        const data = loadTranscriptMessages(convId, source, limit);
+        sendJson(res, 200, data);
+        return true;
+      }
+
+      if (p === '/ag/api/sessions' && req.method === 'GET') {
+        res.__tag = 'ag-api';
+        const list = Array.from(sessions.values())
+          .sort((a, b) => b.updatedAt - a.updatedAt)
+          .map(serializeSessionSummary);
+        sendJson(res, 200, { sessions: list });
+        return true;
+      }
+
+      if (p === '/ag/api/sessions' && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const body = await readJsonBody(req);
+        const s = createSession(body || {});
+        if (body && typeof body.initialPrompt === 'string' && body.initialPrompt.trim()) {
+          sendUserMessage(s, body.initialPrompt);
+        }
+        sendJson(res, 201, { session: serializeSession(s) });
+        return true;
+      }
+
+      const m = /^\/ag\/api\/sessions\/([a-zA-Z0-9_-]+)(?:\/(events|message|cancel|release|settings|sync-desktop|sync-doc|handoff))?$/.exec(p);
+      if (m) {
+        const sid = m[1];
+        const action = m[2] || '';
+        const s = sessions.get(sid);
+        if (!s) {
+          sendJson(res, 404, { error: '会话不存在或已删除' });
+          return true;
+        }
+
+        if (!action && req.method === 'GET') {
+          res.__tag = 'ag-api';
+          if (s.conversationId && !s.historyLoaded && s.messages.filter((x) => x.role !== 'system').length === 0) {
+            hydrateSessionFromTranscript(s, s.originSource);
+          }
+          sendJson(res, 200, { session: serializeSession(s) });
+          return true;
+        }
+
+        if (!action && req.method === 'DELETE') {
+          res.__tag = 'ag-api';
+          releaseProcess(s, false);
+          for (const client of s.sseClients) {
+            try { client.end(); } catch (e) {}
+          }
+          s.sseClients.clear();
+          sessions.delete(sid);
+          persistSessions();
+          sendJson(res, 200, { ok: true });
+          return true;
+        }
+
+        if (action === 'events' && req.method === 'GET') {
+          res.__tag = 'ag-sse';
+          if (s.conversationId && !s.historyLoaded && s.messages.filter((x) => x.role !== 'system').length === 0) {
+            hydrateSessionFromTranscript(s, s.originSource);
+          }
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            'Connection': 'keep-alive',
+            'X-Accel-Buffering': 'no',
+          });
+          res.write('retry: 3000\n\n');
+          res.write('event: snapshot\ndata: ' + JSON.stringify(serializeSession(s)) + '\n\n');
+          s.sseClients.add(res);
+          req.on('close', () => {
+            s.sseClients.delete(res);
+          });
+          return true;
+        }
+
+        if (action === 'message' && req.method === 'POST') {
+          res.__tag = 'ag-api';
+          const body = await readJsonBody(req);
+          const msg = sendUserMessage(s, body && body.content);
+          sendJson(res, 200, { ok: true, message: msg, session: serializeSessionSummary(s) });
+          return true;
+        }
+
+        if (action === 'cancel' && req.method === 'POST') {
+          res.__tag = 'ag-api';
+          releaseProcess(s, true);
+          s.status = 'idle';
+          if (s.currentAssistantMsg) {
+            s.currentAssistantMsg.status = 'CANCELED';
+            s.currentAssistantMsg = null;
+          }
+          broadcast(s, 'status', { status: 'idle', processActive: false, canceled: true, session: serializeSessionSummary(s) });
+          persistSessions();
+          sendJson(res, 200, { ok: true, session: serializeSessionSummary(s) });
+          return true;
+        }
+
+        if (action === 'release' && req.method === 'POST') {
+          res.__tag = 'ag-api';
+          await releaseProcess(s, false);
+          broadcast(s, 'status', { status: s.status, processActive: false, released: true, session: serializeSessionSummary(s) });
+          sendJson(res, 200, { ok: true, session: serializeSessionSummary(s) });
+          return true;
+        }
+
+        if (action === 'sync-desktop' && req.method === 'POST') {
+          res.__tag = 'ag-api';
+          if (s.status === 'running') {
+            sendJson(res, 409, { error: '当前回合执行中，完成后再同步桌面端进度' });
+            return true;
+          }
+          if (!s.conversationId || !UUID_RE.test(s.conversationId)) {
+            sendJson(res, 400, { error: '当前会话尚未关联桌面端会话 ID' });
+            return true;
+          }
+          await releaseProcess(s, false);
+          importDesktopConversationToCli(s.conversationId, true);
+          hydrateSessionFromTranscript(s, 'app');
+          s.updatedAt = Date.now();
+          persistSessions();
+          broadcast(s, 'snapshot', serializeSession(s));
+          sendJson(res, 200, { ok: true, session: serializeSession(s) });
+          return true;
+        }
+
+        if (action === 'sync-doc' && req.method === 'GET') {
+          res.__tag = 'ag-api';
+          const syncFile = getSyncFileForSession(s);
+          if (!syncFile) {
+            sendJson(res, 200, { exists: false, path: '', name: '', content: '', desktopPrompt: '' });
+            return true;
+          }
+          let exists = false;
+          let content = '';
+          let updatedAt = '';
+          try {
+            if (fs.existsSync(syncFile)) {
+              exists = true;
+              const st = fs.statSync(syncFile);
+              updatedAt = formatLocalTime(st.mtimeMs);
+              content = fs.readFileSync(syncFile, 'utf8');
+            }
+          } catch (e) {
+            throw new Error('读取同步文档失败：' + e.message);
+          }
+          sendJson(res, 200, {
+            exists,
+            path: syncFile,
+            name: path.basename(syncFile),
+            displayPath: formatSyncDocDisplayPath(syncFile),
+            updatedAt,
+            content,
+            desktopPrompt: buildDesktopResumePrompt(syncFile),
+          });
+          return true;
+        }
+
+        if (action === 'handoff' && req.method === 'POST') {
+          res.__tag = 'ag-api';
+          const body = await readJsonBody(req);
+          const syncFile = getSyncFileForSession(s);
+          if (!syncFile) {
+            sendJson(res, 400, { error: '当前项目未在 config.json 配置 sync_file（记忆同步文档）' });
+            return true;
+          }
+          const hMode = body && body.mode === 'agent' ? 'agent' : 'quick';
+          const note = body && typeof body.note === 'string' ? body.note.trim() : '';
+          const desktopPrompt = buildDesktopResumePrompt(syncFile);
+
+          if (hMode === 'quick') {
+            fs.mkdirSync(path.dirname(syncFile), { recursive: true });
+            const block = buildHandoffMarkdown(s, note);
+            let prefix = '';
+            if (fs.existsSync(syncFile)) {
+              const existing = fs.readFileSync(syncFile, 'utf8');
+              if (existing.length > 0) {
+                prefix = existing.endsWith('\n\n') ? '' : (existing.endsWith('\n') ? '\n' : '\n\n');
+              }
+            }
+            fs.appendFileSync(syncFile, prefix + block, 'utf8');
+            const sysMsg = {
+              id: 'm_' + crypto.randomBytes(6).toString('hex'),
+              role: 'system',
+              text: '已将近期对话交接摘要直写到文件记忆：' + path.basename(syncFile),
+              ts: Date.now(),
+            };
+            appendMessage(s, sysMsg);
+            broadcast(s, 'status', { status: s.status, processActive: s.processActive, message: sysMsg, session: serializeSessionSummary(s) });
+            persistSessions();
+            sendJson(res, 200, {
+              ok: true,
+              mode: 'quick',
+              syncFile,
+              name: path.basename(syncFile),
+              appendedChars: block.length,
+              desktopPrompt,
+            });
+            return true;
+          }
+
+          // agent 模式：让当前 Agent 按文档原格式整理并写回记忆同步文件
+          const agentPrompt = [
+            '请执行「文件记忆交接」任务，把本会话中最新完成的进展、结论、文件改动、git 提交与下一步建议整理后，更新写入项目同步状态文档：',
+            '`' + syncFile + '`',
+            '',
+            '要求：',
+            '1. 先读取该文档现有内容，严格保留原有历史章节与排版风格，在合适位置补充/更新最新进度（不要覆盖或删除旧里程碑）。',
+            note ? ('2. 人类补充备注：' + note) : '2. 重点提炼本轮远程对话中新增的事实、决策与待办。',
+            '3. 写完后简短回复更新了哪些要点，便于桌面端 Antigravity 接手。',
+          ].join('\n');
+          const msg = sendUserMessage(s, agentPrompt);
+          sendJson(res, 200, {
+            ok: true,
+            mode: 'agent',
+            syncFile,
+            name: path.basename(syncFile),
+            message: msg,
+            desktopPrompt,
+            session: serializeSessionSummary(s),
+          });
+          return true;
+        }
+
+        if (action === 'settings' && req.method === 'POST') {
+          res.__tag = 'ag-api';
+          const body = await readJsonBody(req);
+          if (s.status === 'running') {
+            sendJson(res, 409, { error: '当前回合执行中，完成后再切换模型或模式' });
+            return true;
+          }
+          let needRestart = false;
+          if (typeof body.model === 'string' && body.model.trim() !== s.model) {
+            s.model = body.model.trim();
+            needRestart = true;
+          }
+          if (typeof body.mode === 'string' && ALLOWED_MODES.has(body.mode) && body.mode !== s.mode) {
+            s.mode = body.mode;
+            needRestart = true;
+          }
+          if (typeof body.effort === 'string' && ALLOWED_EFFORTS.has(body.effort.trim()) && body.effort.trim() !== s.effort) {
+            s.effort = body.effort.trim();
+            needRestart = true;
+          }
+          if (typeof body.title === 'string' && body.title.trim()) {
+            s.title = body.title.trim().slice(0, 60);
+          }
+          if (needRestart && s.processActive) {
+            releaseProcess(s, false);
+          }
+          persistSessions();
+          broadcast(s, 'status', { status: s.status, processActive: s.processActive, session: serializeSessionSummary(s) });
+          sendJson(res, 200, { ok: true, session: serializeSessionSummary(s) });
+          return true;
+        }
+      }
+
+      sendJson(res, 404, { error: '未知接口：' + p });
+      return true;
+    } catch (err) {
+      log('[ag] request error ' + p + ': ' + (err && err.message));
+      sendJson(res, 400, { error: (err && err.message) || '请求失败' });
+      return true;
+    }
+  }
+
+  function shutdown() {
+    clearInterval(heartbeatTimer);
+    for (const s of sessions.values()) {
+      releaseProcess(s, false);
+    }
+    persistSessions();
+  }
+
+  return {
+    handleRequest,
+    shutdown,
+    _internal: {
+      sessions,
+      handleStreamEvent,
+      createSession,
+      sendUserMessage,
+      listDesktopConversations,
+      importDesktopConversationToCli,
+      loadTranscriptMessages,
+      buildAgyArgs,
+      buildHandoffMarkdown,
+      buildDesktopResumePrompt,
+      parseModelsOutput,
+      parseConversationsOutput,
+    },
+  };
+}
+
+module.exports = {
+  createAntigravityAdapter,
+  parseModelsOutput,
+  parseConversationsOutput,
+  parsePbtxtTitle,
+  extractUserPromptText,
+  parseTranscriptJsonl,
+  matchProjectForText,
+  buildAgyArgs,
+  buildCleanAgyEnv,
+};

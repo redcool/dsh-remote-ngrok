@@ -1,0 +1,268 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+
+const VALID_STATUSES = new Set(['PENDING', 'DISPATCHED', 'DONE', 'REJECTED']);
+const STATUS_ORDER = { PENDING: 0, DISPATCHED: 1, DONE: 2, REJECTED: 3 };
+const SAFE_ROLE_RE = /^[A-Za-z0-9_-]{1,40}$/;
+const TICKET_HEADER_RE = /^###\s+\[(PENDING|DISPATCHED|DONE|REJECTED)\]\s+([A-Za-z0-9_-]+)\s*\|\s*(.+?)\s*$/;
+const FIELD_RE = /^-\s+\*\*([a-zA-Z0-9_-]+)\*\*\s*:\s*(.*)$/;
+
+function formatLocalTimestamp(ms) {
+  const d = new Date(ms || Date.now());
+  const pad = (x) => (x < 10 ? '0' + x : '' + x);
+  return (
+    d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
+    ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes())
+  );
+}
+
+function formatDateCompact(ms) {
+  const d = new Date(ms || Date.now());
+  const pad = (x) => (x < 10 ? '0' + x : '' + x);
+  return '' + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate());
+}
+
+function parseInboxMarkdown(mdText, inboxRole, filePath) {
+  const lines = String(mdText || '').replace(/\r\n/g, '\n').split('\n');
+  const tickets = [];
+  let cur = null;
+  let lastField = '';
+
+  function flush() {
+    if (!cur) return;
+    if (!cur.to) cur.to = inboxRole || '';
+    tickets.push(cur);
+    cur = null;
+    lastField = '';
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const hm = TICKET_HEADER_RE.exec(line.trim());
+    if (hm) {
+      flush();
+      cur = {
+        status: hm[1],
+        id: hm[2],
+        title: hm[3].trim(),
+        from: '',
+        to: inboxRole || '',
+        priority: 'P2',
+        created: '',
+        ref: '',
+        detail: '',
+        acceptance: '',
+        reply: '',
+        inboxRole: inboxRole || '',
+        file: filePath || '',
+        headerLineIndex: i,
+      };
+      continue;
+    }
+    if (!cur) continue;
+    if (/^##\s+/.test(line.trim())) {
+      flush();
+      continue;
+    }
+    const fm = FIELD_RE.exec(line.trim());
+    if (fm) {
+      const key = fm[1].toLowerCase();
+      const val = fm[2].trim();
+      lastField = key;
+      if (key in cur) cur[key] = val;
+      continue;
+    }
+    if (lastField && (lastField === 'detail' || lastField === 'acceptance' || lastField === 'reply') && line.trim()) {
+      cur[lastField] = cur[lastField] ? (cur[lastField] + '\n' + line.trim()) : line.trim();
+    }
+  }
+  flush();
+  return tickets;
+}
+
+function listAllTickets(inboxDir) {
+  if (!inboxDir || !fs.existsSync(inboxDir)) {
+    return { tickets: [], counts: { PENDING: 0, DISPATCHED: 0, DONE: 0, REJECTED: 0 }, roles: [] };
+  }
+  const entries = fs.readdirSync(inboxDir);
+  const tickets = [];
+  const roles = [];
+  const counts = { PENDING: 0, DISPATCHED: 0, DONE: 0, REJECTED: 0 };
+
+  for (const name of entries) {
+    const m = /^inbox-([A-Za-z0-9_-]+)\.md$/.exec(name);
+    if (!m) continue;
+    const role = m[1];
+    roles.push(role);
+    const full = path.join(inboxDir, name);
+    try {
+      const text = fs.readFileSync(full, 'utf8');
+      const list = parseInboxMarkdown(text, role, full);
+      for (const t of list) {
+        tickets.push(t);
+        if (t.status in counts) counts[t.status]++;
+      }
+    } catch (e) {}
+  }
+
+  tickets.sort((a, b) => {
+    const sa = STATUS_ORDER[a.status] ?? 9;
+    const sb = STATUS_ORDER[b.status] ?? 9;
+    if (sa !== sb) return sa - sb;
+    return String(b.created || b.id).localeCompare(String(a.created || a.id));
+  });
+
+  return { tickets, counts, roles };
+}
+
+function nextTicketId(inboxDir) {
+  const today = formatDateCompact(Date.now());
+  const prefix = 'T-' + today + '-';
+  const all = listAllTickets(inboxDir).tickets;
+  let maxSeq = 0;
+  for (const t of all) {
+    if (t.id.startsWith(prefix)) {
+      const n = parseInt(t.id.slice(prefix.length), 10);
+      if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+    }
+  }
+  const seq = String(maxSeq + 1).padStart(3, '0');
+  return prefix + seq;
+}
+
+function createTicket(inboxDir, params) {
+  if (!inboxDir) throw new Error('未配置 inbox_dir（工单总线目录）');
+  const to = String((params && params.to) || '').trim();
+  if (!SAFE_ROLE_RE.test(to)) throw new Error('无效的接收角色 ID：' + to);
+  const from = String((params && params.from) || 'Human').trim().replace(/[\r\n]/g, ' ').slice(0, 40);
+  const title = String((params && params.title) || '').trim().replace(/[\r\n]/g, ' ').slice(0, 120);
+  if (!title) throw new Error('工单标题不能为空');
+  const priority = /^(P0|P1|P2|P3)$/i.test(String(params.priority || '').trim())
+    ? String(params.priority).trim().toUpperCase()
+    : 'P1';
+  const ref = String((params && params.ref) || '').trim().replace(/[\r\n]/g, ' ');
+  const detail = String((params && params.detail) || '').trim().replace(/\r\n/g, '\n');
+  const acceptance = String((params && params.acceptance) || '完成改动并更新同步状态文档与工单回执').trim().replace(/\r\n/g, '\n');
+
+  fs.mkdirSync(inboxDir, { recursive: true });
+  const filePath = path.join(inboxDir, 'inbox-' + to + '.md');
+  if (!fs.existsSync(filePath)) {
+    fs.writeFileSync(filePath, '# 收件箱 — ' + to + '\n\n> 协议说明：见 `./README.md`\n', 'utf8');
+  }
+
+  const id = nextTicketId(inboxDir);
+  const created = formatLocalTimestamp(Date.now());
+  const block = [
+    '### [PENDING] ' + id + ' | ' + title,
+    '- **from**: ' + from,
+    '- **to**: ' + to,
+    '- **priority**: ' + priority,
+    '- **created**: ' + created,
+    '- **ref**: ' + (ref || '（无）'),
+    '- **detail**: ' + (detail || title),
+    '- **acceptance**: ' + acceptance,
+    '- **reply**: （待接收方完成后填写回执）',
+  ].join('\n') + '\n';
+
+  const existing = fs.readFileSync(filePath, 'utf8');
+  const prefix = existing.length === 0 ? '' : (existing.endsWith('\n\n') ? '' : (existing.endsWith('\n') ? '\n' : '\n\n'));
+  fs.appendFileSync(filePath, prefix + block, 'utf8');
+
+  return {
+    id,
+    status: 'PENDING',
+    title,
+    from,
+    to,
+    priority,
+    created,
+    ref: ref || '（无）',
+    detail: detail || title,
+    acceptance,
+    reply: '（待接收方完成后填写回执）',
+    inboxRole: to,
+    file: filePath,
+  };
+}
+
+function updateTicketStatus(inboxDir, ticketId, opts) {
+  if (!inboxDir) throw new Error('未配置 inbox_dir');
+  const newStatus = opts && opts.status ? String(opts.status).toUpperCase() : '';
+  if (newStatus && !VALID_STATUSES.has(newStatus)) {
+    throw new Error('无效工单状态：' + newStatus);
+  }
+  const all = listAllTickets(inboxDir).tickets;
+  const target = all.find((t) => t.id === ticketId);
+  if (!target) throw new Error('未找到工单：' + ticketId);
+
+  const raw = fs.readFileSync(target.file, 'utf8');
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+  const lines = raw.replace(/\r\n/g, '\n').split('\n');
+
+  let headerIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const hm = TICKET_HEADER_RE.exec(lines[i].trim());
+    if (hm && hm[2] === ticketId) {
+      headerIdx = i;
+      if (newStatus) {
+        lines[i] = '### [' + newStatus + '] ' + hm[2] + ' | ' + hm[3].trim();
+      }
+      break;
+    }
+  }
+  if (headerIdx < 0) throw new Error('工单头定位失败：' + ticketId);
+
+  const replyNote = opts && typeof opts.reply === 'string' ? opts.reply.trim() : '';
+  if (replyNote) {
+    let replyIdx = -1;
+    let endIdx = lines.length;
+    for (let i = headerIdx + 1; i < lines.length; i++) {
+      if (TICKET_HEADER_RE.test(lines[i].trim()) || /^##\s+/.test(lines[i].trim())) {
+        endIdx = i;
+        break;
+      }
+      if (/^-\s+\*\*reply\*\*\s*:/i.test(lines[i].trim())) {
+        replyIdx = i;
+      }
+    }
+    const stamped = '[' + formatLocalTimestamp(Date.now()) + '] ' + replyNote;
+    if (replyIdx >= 0) {
+      const curVal = lines[replyIdx].replace(/^-\s+\*\*reply\*\*\s*:\s*/i, '').trim();
+      const cleaned = curVal.includes('待接收方完成后填写回执') ? '' : curVal;
+      lines[replyIdx] = '- **reply**: ' + (cleaned ? (cleaned + ' ; ' + stamped) : stamped);
+    } else {
+      lines.splice(endIdx, 0, '- **reply**: ' + stamped);
+    }
+  }
+
+  fs.writeFileSync(target.file, lines.join(eol), 'utf8');
+  const refreshed = listAllTickets(inboxDir).tickets.find((t) => t.id === ticketId);
+  return refreshed || Object.assign({}, target, { status: newStatus || target.status });
+}
+
+function buildDispatchPrompt(ticket, inboxFileDisplay) {
+  return [
+    '【跨 Agent 工单派发】你收到一条已批准执行的协作工单，请立即处理：',
+    '- **工单编号**：`' + ticket.id + '`',
+    '- **标题**：' + ticket.title,
+    '- **发起方**：' + (ticket.from || 'PM'),
+    '- **优先级**：' + (ticket.priority || 'P1'),
+    ticket.ref ? ('- **关联文件/模块**：' + ticket.ref) : '',
+    '- **任务详情**：' + ticket.detail,
+    '- **验收标准**：' + (ticket.acceptance || '按项目工程纪律验收通过'),
+    '',
+    '完成后请务必执行收尾闭环：',
+    '1. 将 `' + inboxFileDisplay + '` 中本工单 `' + ticket.id + '` 的标题状态从 `[DISPATCHED]` 改为 `[DONE]`，并在 `reply` 字段写明结果摘要与验证情况。',
+    '2. 同步更新本项目的 `SimpleFileBrain/Human_AI_Sync_Info/Agent同步状态-*.md`。',
+  ].filter(Boolean).join('\n');
+}
+
+module.exports = {
+  parseInboxMarkdown,
+  listAllTickets,
+  createTicket,
+  updateTicketStatus,
+  buildDispatchPrompt,
+};

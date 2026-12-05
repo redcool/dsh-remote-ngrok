@@ -4,5 +4,21 @@
   "dsh_home": "DSH 数据目录（对应环境变量 DSH_HOME），如 /Users/you/.dsh",
   "ngrok_host": "（推荐填）你的 ngrok 静态域名：注册 ngrok 免费送一个 xxx.ngrok-free.dev，在 dashboard.ngrok.com -> Domains 查看/申请；留空则用临时随机域名（URL 每次会变）",
   "proxy_user": "proxy 登录用户名（可留空；对应环境变量 DSH_PROXY_USER）",
-  "proxy_password": "proxy 登录密码（可留空；对应环境变量 DSH_PROXY_PASSWORD）"
+  "proxy_password": "proxy 登录密码（可留空；对应环境变量 DSH_PROXY_PASSWORD）",
+  "antigravity": {
+    "agy_bin": "（可选）agy 可执行文件路径，留空自动探测 PATH 与 %LOCALAPPDATA%\\agy\\bin\\agy.exe",
+    "default_model": "（可选）默认模型 slug（通过 agy models 查看），留空使用 CLI 默认",
+    "default_mode": "bypass（可选：bypass 全自动放行 / auto / accept-edits / plan；headless 远程推荐 bypass）",
+    "inbox_dir": "（可选）跨 Agent 文件消息总线目录（如 SimpleFileBrain/Agent_Inbox）",
+    "extra_dirs": ["（可选）附加到工作区的共享目录，避免跨兄弟目录读文件被拒"],
+    "projects": [
+      {
+        "id": "my-project",
+        "name": "示例项目",
+        "cwd": "H:/path/to/project",
+        "sync_file": "（可选）项目记忆交接 Markdown 文件路径",
+        "default_conversation_id": ""
+      }
+    ]
+  }
 }

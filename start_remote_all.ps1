@@ -1,4 +1,4 @@
-# ============================================================
+﻿# ============================================================
 # DSH 远程访问 · 一键拉起（proxy + ngrok + dsh web 全链路）
 # 用法：双击 start_remote_all.bat（或在本目录跑本 ps1）
 # 链路：手机/浏览器 → ngrok(TLS) → dsh-proxy(127.0.0.1:3200) → dsh web(127.0.0.1:3080)
@@ -211,8 +211,10 @@ if (-not $webOk) {
     Write-Host ""
     Write-Host "==================================================" -ForegroundColor Cyan
     Write-Host " 启动 dsh web → 本窗口即宿主（关闭本窗口 = 关闭 dsh）"
-    Write-Host " 公网: $($script:tunnelUrl)  （登录 $env:DSH_PROXY_USER）"
-    Write-Host " 本机: http://127.0.0.1:3080"
+    Write-Host " 公网 DSH:         $($script:tunnelUrl)  （登录 $env:DSH_PROXY_USER）"
+    Write-Host " 公网 Antigravity: $($script:tunnelUrl)/ag"
+    Write-Host " 公网 统一总控台:  $($script:tunnelUrl)/hub"
+    Write-Host " 本机:             http://127.0.0.1:3200/hub （DSH 直连 3080）"
     Write-Host "==================================================" -ForegroundColor Cyan
     Write-Host ""
     $shim = Join-Path $script:dshInstallDir "node_modules\.bin\dsh.cmd"

@@ -1,0 +1,439 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const { PassThrough } = require('node:stream');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const {
+  createAntigravityAdapter,
+  parseModelsOutput,
+  parseConversationsOutput,
+  parsePbtxtTitle,
+  extractUserPromptText,
+  parseTranscriptJsonl,
+  matchProjectForText,
+  buildAgyArgs,
+  buildCleanAgyEnv,
+} = require('./antigravity');
+
+test('parseModelsOutput handles tab and space separated agy models output', () => {
+  const sample = [
+    'Fetching available models...',
+    'gemini-4-neon-high\tGemini 4 Neon (High)',
+    'gemini-4-hydrogen-low  Gemini 4 Hydrogen (Low)',
+    'claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)',
+  ].join('\n');
+  const models = parseModelsOutput(sample);
+  assert.deepEqual(models, [
+    { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
+    { id: 'gemini-4-hydrogen-low', label: 'Gemini 4 Hydrogen (Low)' },
+    { id: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 (Medium)' },
+  ]);
+});
+
+test('parseConversationsOutput parses agy conversations list rows', () => {
+  const sample = [
+    'Saved conversations: 2 (total 102.9 MB)',
+    '',
+    'ID                                    SIZE      MODIFIED          STATUS  TITLE',
+    '3c587aa5-f234-4b1e-9d04-3a1f8c2b9e41  81.3 MB   2026-11-20 14:30  idle    (untitled)',
+    '0f6f107f-c720-4c9a-8e12-7d4b1f9a2c08  21.6 KB   2026-12-04 19:40  active  废土要塞 修复',
+  ].join('\n');
+  const rows = parseConversationsOutput(sample);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].id, '3c587aa5-f234-4b1e-9d04-3a1f8c2b9e41');
+  assert.equal(rows[0].status, 'idle');
+  assert.equal(rows[1].status, 'active');
+  assert.equal(rows[1].title, '废土要塞 修复');
+});
+
+test('buildAgyArgs builds valid headless stream-json flags', () => {
+  assert.deepEqual(buildAgyArgs({ mode: 'auto' }), [
+    '--input-format', 'stream-json',
+    '--output-format', 'stream-json',
+    '--mode', 'auto',
+  ]);
+  assert.deepEqual(
+    buildAgyArgs({ conversationId: 'conv-1', model: 'gemini-4-neon-high', effort: 'high', mode: 'bypass' }),
+    [
+      '--input-format', 'stream-json',
+      '--output-format', 'stream-json',
+      '--conversation', 'conv-1',
+      '--model', 'gemini-4-neon-high',
+      '--effort', 'high',
+      '--dangerously-skip-permissions',
+    ]
+  );
+});
+
+test('buildCleanAgyEnv strips nested agent host vars', () => {
+  const cleaned = buildCleanAgyEnv({
+    PATH: '/usr/bin',
+    ANTIGRAVITY_AGENT: '1',
+    ANTIGRAVITY_CONVERSATION_ID: 'abc',
+    ANTIGRAVITY_TRAJECTORY_ID: 'def',
+  });
+  assert.equal(cleaned.PATH, '/usr/bin');
+  assert.equal(cleaned.ANTIGRAVITY_AGENT, undefined);
+  assert.equal(cleaned.ANTIGRAVITY_CONVERSATION_ID, undefined);
+});
+
+test('adapter streams NDJSON deltas, tools, and result over SSE', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-test-'));
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      projects: [{ id: 'demo', name: '演示项目', cwd: tmpDir }],
+    },
+  }));
+
+  const fakeProc = new EventEmitter();
+  fakeProc.stdin = new PassThrough();
+  fakeProc.stdout = new PassThrough();
+  fakeProc.stderr = new PassThrough();
+  fakeProc.killed = false;
+  fakeProc.kill = () => { fakeProc.killed = true; fakeProc.emit('close', 0, null); };
+
+  const stdinChunks = [];
+  fakeProc.stdin.on('data', (c) => stdinChunks.push(c.toString('utf8')));
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    disablePersistence: true,
+    spawnFn: () => fakeProc,
+  });
+
+  const session = adapter._internal.createSession({ projectId: 'demo', mode: 'auto' });
+  const sseChunks = [];
+  const sseClient = { write: (s) => sseChunks.push(s), end: () => {} };
+  session.sseClients.add(sseClient);
+
+  adapter._internal.sendUserMessage(session, '你好');
+  assert.equal(session.status, 'running');
+  assert.equal(JSON.parse(stdinChunks.join('').trim()).message.content, '你好');
+
+  fakeProc.stdout.write(JSON.stringify({ event: 'init', conversation_id: '11111111-1111-1111-1111-111111111111', init: { cwd: tmpDir, permission_mode: 'auto' } }) + '\n');
+  fakeProc.stdout.write(JSON.stringify({ event: 'step_update', step_update: { step_index: 1, state: 'DONE', step_type: 'tool', tool_name: 'list_dir', duration_seconds: 0.1, tool_info: { name: 'list_dir', parameters: { path: '.' }, output: 'a.txt' } } }) + '\n');
+  fakeProc.stdout.write(JSON.stringify({ event: 'step_update', step_update: { step_index: 2, state: 'ACTIVE', step_type: 'agent_response', text_delta: '世界' } }) + '\n');
+  fakeProc.stdout.write(JSON.stringify({ event: 'result', result: { conversation_id: '11111111-1111-1111-1111-111111111111', status: 'SUCCESS', response: '世界', duration_seconds: 0.5, num_turns: 1, usage: { total_tokens: 42 } } }) + '\n');
+
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(session.status, 'idle');
+  assert.equal(session.conversationId, '11111111-1111-1111-1111-111111111111');
+  const assistant = session.messages.find((m) => m.role === 'assistant');
+  assert.equal(assistant.text, '世界');
+  assert.equal(assistant.tools.length, 1);
+  assert.equal(assistant.tools[0].name, 'list_dir');
+  assert.ok(sseChunks.some((x) => x.includes('event: delta')));
+  assert.ok(sseChunks.some((x) => x.includes('event: tool')));
+  assert.ok(sseChunks.some((x) => x.includes('event: result')));
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('parsePbtxtTitle handles UTF-8 and octal escaped protobuf text titles', () => {
+  assert.equal(parsePbtxtTitle('title:"废土要塞<FeiTuFortress>"  last_user_view_time:{seconds:123}'), '废土要塞<FeiTuFortress>');
+  assert.equal(parsePbtxtTitle('title:"\\345\\272\\237\\345\\234\\237"'), '废土');
+  assert.equal(parsePbtxtTitle('last_user_view_time:{seconds:123}'), '');
+});
+
+test('matchProjectForText distinguishes overlapping project names accurately', () => {
+  const projects = [
+    { id: 'FeiTuGameWorld', name: '废土中的正义', cwd: '/a' },
+    { id: 'FeiTuGamePrj_rpg', name: '废土中的正义 RPG', cwd: '/b' },
+    { id: 'FeiTuFortress', name: '废土要塞', cwd: '/c' },
+    { id: 'openGamePrj', name: 'openGamePrj 根目录', cwd: '/root' },
+  ];
+  assert.equal(matchProjectForText('废土中的正义rpg<FeiTuGamePrj_rpg>', '', projects).id, 'FeiTuGamePrj_rpg');
+  assert.equal(matchProjectForText('废土中的正义<FeiTuGameWorld>', '', projects).id, 'FeiTuGameWorld');
+  assert.equal(matchProjectForText('废土要塞<FeiTuFortress>', '', projects).id, 'FeiTuFortress');
+  assert.equal(matchProjectForText('未匹配标题', '请检查 FeiTuFortress 目录', projects).id, 'FeiTuFortress');
+  assert.equal(matchProjectForText('其他', '通用任务', projects).id, 'openGamePrj');
+});
+
+test('parseTranscriptJsonl extracts user prompts, assistant replies, tools, and full fallback', () => {
+  const compact = [
+    JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-04T10:00:00Z', content: '<USER_REQUEST>\n查看进度\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>' }),
+    JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', created_at: '2026-12-04T10:00:05Z', tool_calls: [{ name: 'read_file', args: { Path: 'README.md' } }] }),
+    JSON.stringify({ step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-04T10:00:08Z', content: '截断...', truncated_fields: ['content'], input_tokens: 100, output_tokens: 50 }),
+  ].join('\n');
+  const fullLines = [
+    '',
+    '',
+    JSON.stringify({ step_index: 2, content: '完整回复内容：当前项目一切正常。' }),
+  ];
+  const res = parseTranscriptJsonl(compact, fullLines, 20);
+  assert.equal(res.totalMessages, 2);
+  assert.equal(res.messages[0].role, 'user');
+  assert.equal(res.messages[0].text, '查看进度');
+  assert.equal(res.messages[1].role, 'assistant');
+  assert.equal(res.messages[1].text, '完整回复内容：当前项目一切正常。');
+  assert.equal(res.messages[1].tools.length, 1);
+  assert.equal(res.messages[1].tools[0].name, 'read_file');
+});
+
+test('adapter scans desktop conversations, imports .db read-only, and hydrates history', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-desk-'));
+  const desktopDir = path.join(tmpDir, 'desktop');
+  const cliDir = path.join(tmpDir, 'cli');
+  const projDir = path.join(tmpDir, 'FeiTuFortress');
+  const convId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.mkdirSync(path.join(desktopDir, 'conversations'), { recursive: true });
+  fs.mkdirSync(path.join(desktopDir, 'annotations'), { recursive: true });
+  fs.mkdirSync(path.join(desktopDir, 'brain', convId, '.system_generated', 'logs'), { recursive: true });
+
+  fs.writeFileSync(path.join(desktopDir, 'conversations', convId + '.db'), Buffer.from('FAKE_SQLITE_BYTES'));
+  fs.writeFileSync(path.join(desktopDir, 'annotations', convId + '.pbtxt'), 'title:"废土要塞<FeiTuFortress>"');
+  fs.writeFileSync(
+    path.join(desktopDir, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl'),
+    [
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\n检查要塞状态\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '要塞状态正常。' }),
+    ].join('\n')
+  );
+
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      extra_dirs: [tmpDir],
+      projects: [{ id: 'FeiTuFortress', name: '废土要塞', cwd: projDir }],
+    },
+  }));
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    desktopDataDir: desktopDir,
+    cliDataDir: cliDir,
+    disablePersistence: true,
+  });
+
+  const deskList = adapter._internal.listDesktopConversations();
+  assert.equal(deskList.length, 1);
+  assert.equal(deskList[0].id, convId);
+  assert.equal(deskList[0].title, '废土要塞<FeiTuFortress>');
+  assert.equal(deskList[0].projectId, 'FeiTuFortress');
+  assert.equal(deskList[0].importedToCli, false);
+
+  const sess = adapter._internal.createSession({ projectId: 'FeiTuFortress', conversationId: convId, source: 'app' });
+  assert.equal(fs.existsSync(path.join(cliDir, 'conversations', convId + '.db')), true);
+  assert.ok(sess.messages.some((m) => m.role === 'user' && m.text === '检查要塞状态'));
+  assert.ok(sess.messages.some((m) => m.role === 'assistant' && m.text === '要塞状态正常。'));
+
+  const argsWithExtra = buildAgyArgs({ mode: 'auto', cwd: projDir, extraDirs: [tmpDir, projDir] });
+  assert.deepEqual(argsWithExtra.slice(-2), ['--add-dir', path.resolve(tmpDir)]);
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('adapter handoff quick mode appends markdown to configured sync_file and returns desktop prompt', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-handoff-'));
+  const projDir = path.join(tmpDir, 'FeiTuFortress');
+  const syncFile = path.join(tmpDir, 'SimpleFileBrain', 'Human_AI_Sync_Info', 'Agent同步状态-废土要塞.md');
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.mkdirSync(path.dirname(syncFile), { recursive: true });
+  fs.writeFileSync(syncFile, '# 原同步文档\n\n- 旧记录\n', 'utf8');
+
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      default_mode: 'bypass',
+      projects: [{ id: 'FeiTuFortress', name: '废土要塞', cwd: projDir, sync_file: syncFile }],
+    },
+  }));
+
+  const adapter = createAntigravityAdapter({ configFile: cfgFile, disablePersistence: true });
+  const s = adapter._internal.createSession({ projectId: 'FeiTuFortress' });
+  assert.equal(s.mode, 'bypass');
+  s.messages.push({ id: 'u1', role: 'user', text: '检查音频素材目录', ts: Date.now() });
+  s.messages.push({ id: 'a1', role: 'assistant', text: '已盘点 F:\\Assets\\Assets\\audio 并确认 ffmpeg 可用。', ts: Date.now() });
+
+  // 模拟 POST /ag/api/sessions/:id/handoff (quick)
+  const { Readable } = require('node:stream');
+  const req = Readable.from([JSON.stringify({ mode: 'quick', note: '音频检查完毕' })]);
+  req.url = '/ag/api/sessions/' + s.id + '/handoff';
+  req.method = 'POST';
+  let statusCode = 0;
+  let bodyStr = '';
+  const res = {
+    writeHead(code) { statusCode = code; },
+    end(chunk) { bodyStr += chunk || ''; },
+  };
+  await adapter.handleRequest(req, res);
+  assert.equal(statusCode, 200);
+  const json = JSON.parse(bodyStr);
+  assert.equal(json.ok, true);
+  assert.equal(json.mode, 'quick');
+  assert.ok(json.desktopPrompt.includes('SimpleFileBrain/Human_AI_Sync_Info/Agent同步状态-废土要塞.md'));
+
+  const updatedDoc = fs.readFileSync(syncFile, 'utf8');
+  assert.ok(updatedDoc.includes('# 原同步文档'));
+  assert.ok(updatedDoc.includes('移动端远程交接记录'));
+  assert.ok(updatedDoc.includes('音频检查完毕'));
+  assert.ok(updatedDoc.includes('检查音频素材目录'));
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('bus.js creates, parses, updates status, and dispatches Markdown tickets cleanly', async () => {
+  const bus = require('./bus');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-bus-'));
+  const inboxDir = path.join(tmpDir, 'Agent_Inbox');
+  const projDir = path.join(tmpDir, 'FeiTuTeamPrj');
+  fs.mkdirSync(projDir, { recursive: true });
+
+  const created = bus.createTicket(inboxDir, {
+    from: 'FTEngineMaster',
+    to: 'FeiTuTeamPrj',
+    priority: 'P1',
+    title: '接入 anim-texture v2',
+    ref: 'FTCommonTools/anim-texture',
+    detail: '新增 GPU 多动作混合，请接入。',
+    acceptance: '单测全绿',
+  });
+  assert.match(created.id, /^T-\d{8}-001$/);
+
+  const listed = bus.listAllTickets(inboxDir);
+  assert.equal(listed.tickets.length, 1);
+  assert.equal(listed.counts.PENDING, 1);
+  assert.equal(listed.tickets[0].from, 'FTEngineMaster');
+  assert.equal(listed.tickets[0].to, 'FeiTuTeamPrj');
+
+  const updated = bus.updateTicketStatus(inboxDir, created.id, {
+    status: 'DONE',
+    reply: '已完成接入，59/59 单测通过',
+  });
+  assert.equal(updated.status, 'DONE');
+  assert.ok(updated.reply.includes('已完成接入'));
+
+  // 测试别名匹配 (_项目经理_ / _FT引擎开发大师_ / _工具开发_)
+  const projects = [
+    { id: 'PM', name: '项目经理（总控）', aliases: ['_项目经理_', '项目经理'], cwd: tmpDir },
+    { id: 'FTEngineMaster', name: 'FT 引擎开发大师', aliases: ['_FT引擎开发大师_'], cwd: tmpDir },
+    { id: 'ToolsDev', name: '工具开发', aliases: ['_工具开发_'], cwd: tmpDir },
+  ];
+  assert.equal(matchProjectForText('_项目经理_', '', projects).id, 'PM');
+  assert.equal(matchProjectForText('_FT引擎开发大师_', '', projects).id, 'FTEngineMaster');
+  assert.equal(matchProjectForText('_工具开发_', '', projects).id, 'ToolsDev');
+
+  // 测试通过适配器 API 派发工单给模拟 agy 进程
+  const t2 = bus.createTicket(inboxDir, {
+    from: 'PM',
+    to: 'FeiTuTeamPrj',
+    title: '巡检同步状态',
+    detail: '请检查最新提交。',
+  });
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      inbox_dir: inboxDir,
+      projects: [{ id: 'FeiTuTeamPrj', name: '废土小队', cwd: projDir }],
+    },
+  }));
+  const fakeProc = new EventEmitter();
+  fakeProc.stdin = new PassThrough();
+  fakeProc.stdout = new PassThrough();
+  fakeProc.stderr = new PassThrough();
+  fakeProc.killed = false;
+  fakeProc.kill = () => { fakeProc.killed = true; fakeProc.emit('close', 0, null); };
+  const sentStdin = [];
+  fakeProc.stdin.on('data', (c) => sentStdin.push(c.toString('utf8')));
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    inboxDir,
+    disablePersistence: true,
+    spawnFn: () => fakeProc,
+  });
+  const { Readable } = require('node:stream');
+  const req = Readable.from([Buffer.from('{}')]);
+  req.url = '/ag/api/bus/tickets/' + t2.id + '/dispatch';
+  req.method = 'POST';
+  let code = 0, out = '';
+  await adapter.handleRequest(req, { writeHead(c) { code = c; }, end(s) { out += s || ''; } });
+  assert.equal(code, 200);
+  const resJson = JSON.parse(out);
+  assert.equal(resJson.ok, true);
+  assert.equal(resJson.ticket.status, 'DISPATCHED');
+  assert.ok(sentStdin.join('').includes(t2.id));
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('adapter filters desktop-only update_focus tool errors and injects one-time CLI hint for imported app sessions', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-focus-'));
+  const desktopDir = path.join(tmpDir, 'desktop');
+  const cliDir = path.join(tmpDir, 'cli');
+  const convId = '12345678-1234-1234-1234-123456789abc';
+  fs.mkdirSync(path.join(desktopDir, 'conversations'), { recursive: true });
+  fs.writeFileSync(path.join(desktopDir, 'conversations', convId + '.db'), Buffer.from('DB'));
+
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: { projects: [{ id: 'PM', name: '项目经理', cwd: tmpDir }] },
+  }));
+
+  const fakeProc = new EventEmitter();
+  fakeProc.stdin = new PassThrough();
+  fakeProc.stdout = new PassThrough();
+  fakeProc.stderr = new PassThrough();
+  fakeProc.killed = false;
+  fakeProc.kill = () => { fakeProc.killed = true; fakeProc.emit('close', 0, null); };
+  const sentLines = [];
+  fakeProc.stdin.on('data', (c) => sentLines.push(c.toString('utf8')));
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    desktopDataDir: desktopDir,
+    cliDataDir: cliDir,
+    disablePersistence: true,
+    spawnFn: () => fakeProc,
+  });
+
+  const s = adapter._internal.createSession({ projectId: 'PM', conversationId: convId, source: 'app' });
+  const u1 = adapter._internal.sendUserMessage(s, '汇报昨晚进度');
+  assert.equal(u1.text, '汇报昨晚进度');
+  const wire1 = JSON.parse(sentLines.join('').trim());
+  assert.ok(wire1.message.content.includes('update_focus'));
+  assert.ok(wire1.message.content.includes('汇报昨晚进度'));
+
+  fakeProc.stdout.write(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      step_index: 1,
+      state: 'DONE',
+      step_type: 'tool',
+      tool_name: 'update_focus',
+      tool_info: { name: 'update_focus', parameters: { focus: 'x' }, error: { type: 'TOOL_ERROR', message: 'unknown tool: "update_focus"' } },
+    },
+  }) + '\n');
+  fakeProc.stdout.write(JSON.stringify({
+    event: 'step_update',
+    step_update: { step_index: 2, state: 'DONE', step_type: 'agent_response', text_delta: '昨晚进展正常' },
+  }) + '\n');
+  fakeProc.stdout.write(JSON.stringify({
+    event: 'result',
+    result: { conversation_id: convId, status: 'SUCCESS', response: '昨晚进展正常', num_turns: 2 },
+  }) + '\n');
+
+  await new Promise((r) => setTimeout(r, 25));
+  const lastA = s.messages.filter((m) => m.role === 'assistant').pop();
+  assert.equal(lastA.tools.length, 0);
+  assert.equal(lastA.text, '昨晚进展正常');
+
+  // 第二轮不再重复附加环境说明
+  sentLines.length = 0;
+  adapter._internal.sendUserMessage(s, '继续');
+  const wire2 = JSON.parse(sentLines.join('').trim());
+  assert.equal(wire2.message.content, '继续');
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
