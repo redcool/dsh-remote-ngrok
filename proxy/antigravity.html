@@ -5,20 +5,27 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<title>Antigravity 远程控制台</title>
+<meta name="theme-color" content="#151a26">
+<link rel="manifest" href="/ag/manifest.webmanifest">
+<link rel="icon" href="/ag/icon.svg" type="image/svg+xml">
+<title>Antigravity 远程工作台</title>
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html,body{margin:0;padding:0;height:100%;height:-webkit-fill-available;background:#0f1219;color:#e6ebf5;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;overflow:hidden}
-.app-shell{display:flex;flex-direction:column;height:100vh;height:-webkit-fill-available;height:100dvh;width:100%;position:relative}
+html,body{margin:0;padding:0;height:100%;height:-webkit-fill-available;background:#0f1219;color:#e6ebf5;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif;overflow:hidden}
+.workbench{display:flex;flex-direction:row;height:100vh;height:-webkit-fill-available;height:100dvh;width:100%;overflow:hidden;position:relative}
+.app-shell{display:flex;flex-direction:column;flex:1 1 auto;min-width:0;height:100%;position:relative;background:#0f1219}
 
 /* 顶栏 */
-.topbar{flex:0 0 auto;display:flex;align-items:center;gap:8px;padding:calc(8px + env(safe-area-inset-top)) 10px 8px;background:#151a26;border-bottom:1px solid #242d40;z-index:10}
+.topbar{flex:0 0 auto;display:flex;align-items:center;gap:8px;padding:calc(8px + env(safe-area-inset-top)) 12px 8px;background:#151a26;border-bottom:1px solid #242d40;z-index:10}
 .btn{appearance:none;border:1px solid #2b354b;background:#1d2436;color:#dce4f5;border-radius:9px;padding:7px 10px;font-size:13px;line-height:1.2;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:4px;white-space:nowrap}
+.btn:hover{background:#252f47}
 .btn:active{background:#29334d}
 .btn.primary{background:#3563eb;border-color:#4472f7;color:#fff;font-weight:600}
+.btn.primary:hover{background:#2c56d4}
 .btn.warn{background:#4b3214;border-color:#8a5a1f;color:#fcd34d}
 .btn.danger{background:#5b1f27;border-color:#8a2c38;color:#ffb4bd}
 .btn.sm{padding:5px 8px;font-size:12px;border-radius:7px}
+.btn.active-btn{border-color:#4b77f5;background:#22345e;color:#fff}
 .title-box{flex:1;min-width:0;display:flex;flex-direction:column}
 .title-main{font-size:14px;font-weight:600;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .title-sub{font-size:11px;color:#8c99b2;display:flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -32,16 +39,17 @@ html,body{margin:0;padding:0;height:100%;height:-webkit-fill-available;backgroun
 .sync-banner.show{display:flex}
 
 /* 配置条 */
-.settings-bar{flex:0 0 auto;background:#131823;border-bottom:1px solid #242d40;padding:8px 10px;display:none;flex-wrap:wrap;gap:8px;align-items:center}
+.settings-bar{flex:0 0 auto;background:#131823;border-bottom:1px solid #242d40;padding:8px 12px;display:none;flex-wrap:wrap;gap:8px;align-items:center}
 .settings-bar.open{display:flex}
 .field{display:flex;align-items:center;gap:5px;font-size:12px;color:#9aa7bd}
-.field select{background:#1b2233;color:#e6ebf5;border:1px solid #2f3b54;border-radius:7px;padding:5px 8px;font-size:16px;max-width:190px}
+.field select{background:#1b2233;color:#e6ebf5;border:1px solid #2f3b54;border-radius:7px;padding:5px 8px;font-size:16px;max-width:220px}
 
 /* 消息区 */
-.chat{flex:1 1 auto;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px 12px 16px;display:flex;flex-direction:column;gap:12px}
-.empty{margin:auto;text-align:center;max-width:340px;color:#8c99b2;padding:20px 10px}
+.chat{flex:1 1 auto;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:14px 12px 20px}
+.chat-stream{max-width:920px;margin:0 auto;width:100%;display:flex;flex-direction:column;gap:12px;min-height:100%}
+.empty{margin:auto;text-align:center;max-width:380px;color:#8c99b2;padding:24px 10px}
 .empty h2{font-size:18px;color:#fff;margin:0 0 8px}
-.empty p{font-size:13px;line-height:1.5;margin:0 0 14px}
+.empty p{font-size:13px;line-height:1.5;margin:0 0 14px;word-break:break-all}
 .chips{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
 .chip{background:#1a2234;border:1px solid #2c3852;color:#b8c8e8;border-radius:99px;padding:7px 12px;font-size:12px;cursor:pointer}
 .chip:active{background:#25314b}
@@ -51,20 +59,28 @@ html,body{margin:0;padding:0;height:100%;height:-webkit-fill-available;backgroun
 .msg.assistant{align-self:flex-start;width:100%}
 .msg.system{align-self:center;max-width:94%}
 
-.bubble{padding:10px 13px;border-radius:14px;font-size:15px;line-height:1.55;word-break:break-word}
+.msg-head{font-size:11px;color:#7886a3;margin:0 4px 4px;display:flex;align-items:center;gap:6px}
+.origin-pill{font-size:10px;padding:1px 6px;border-radius:99px;background:#1f2a42;color:#9bbdff}
+.origin-pill.app{background:#2d2252;color:#c4b5fd}
+.origin-pill.cli{background:#14332a;color:#6ee7b7}
+
+.bubble{padding:10px 13px;border-radius:14px;font-size:15px;line-height:1.58;word-break:break-word}
 .msg.user .bubble{background:#2952cc;color:#fff;border-bottom-right-radius:4px;white-space:pre-wrap}
 .msg.assistant .bubble{background:#181e2c;border:1px solid #253047;color:#e8edf7;border-bottom-left-radius:4px}
 .msg.system .bubble{background:#161c28;border:1px dashed #2c3750;color:#9aa7bd;font-size:12px;padding:6px 11px;border-radius:10px;text-align:center}
 
 .md p{margin:0 0 8px}
 .md p:last-child{margin-bottom:0}
-.md h1,.md h2,.md h3{margin:10px 0 6px;color:#fff;line-height:1.3}
+.md h1,.md h2,.md h3{margin:12px 0 6px;color:#fff;line-height:1.35}
 .md h1{font-size:17px}.md h2{font-size:16px}.md h3{font-size:15px}
 .md ul,.md ol{margin:4px 0 8px;padding-left:20px}
 .md li{margin:2px 0}
 .md code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;background:#0f1420;border:1px solid #263149;padding:1px 5px;border-radius:5px;color:#9cc2ff}
-.md pre{position:relative;margin:8px 0;padding:10px;background:#0b0f18;border:1px solid #253047;border-radius:9px;overflow-x:auto;-webkit-overflow-scrolling:touch}
-.md pre code{background:transparent;border:0;padding:0;color:#dbe7ff;font-size:12px;line-height:1.45;white-space:pre}
+.code-wrap{position:relative;margin:8px 0}
+.code-copy{position:absolute;top:6px;right:6px;padding:3px 7px;font-size:11px;border-radius:6px;border:1px solid #2f3c59;background:#182135;color:#a8c0ec;cursor:pointer;z-index:2}
+.code-copy:hover{background:#23314f;color:#fff}
+.md pre{position:relative;margin:0;padding:10px 10px 10px 12px;padding-top:28px;background:#0b0f18;border:1px solid #253047;border-radius:9px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+.md pre code{background:transparent;border:0;padding:0;color:#dbe7ff;font-size:12.5px;line-height:1.5;white-space:pre}
 .md a{color:#7aa2ff;text-decoration:underline}
 
 /* 工具卡片 */
@@ -80,51 +96,63 @@ details.tool summary::-webkit-details-marker{display:none}
 
 .meta{margin-top:6px;font-size:11px;color:#7886a3;display:flex;flex-wrap:wrap;gap:8px}
 .err-box{margin-top:8px;padding:8px 10px;border-radius:8px;background:#361920;border:1px solid #6b2735;color:#ff9ba6;font-size:12px;white-space:pre-wrap}
+.jump-bottom{position:absolute;right:18px;bottom:calc(74px + env(safe-area-inset-bottom));z-index:15;display:none;box-shadow:0 4px 14px rgba(0,0,0,.45)}
+.jump-bottom.show{display:inline-flex}
 
 /* 底部输入区 */
-.composer{flex:0 0 auto;background:#151a26;border-top:1px solid #242d40;padding:8px 10px calc(8px + env(safe-area-inset-bottom));display:flex;gap:8px;align-items:flex-end}
-.composer textarea{flex:1;min-height:40px;max-height:140px;resize:none;background:#0e121b;color:#f0f4fc;border:1px solid #2d3850;border-radius:11px;padding:9px 11px;font-size:16px;line-height:1.4;font-family:inherit;outline:none}
+.composer-wrap{flex:0 0 auto;background:#151a26;border-top:1px solid #242d40;padding:8px 12px calc(8px + env(safe-area-inset-bottom))}
+.composer{max-width:920px;margin:0 auto;width:100%;display:flex;gap:8px;align-items:flex-end}
+.composer textarea{flex:1;min-height:40px;max-height:160px;resize:none;background:#0e121b;color:#f0f4fc;border:1px solid #2d3850;border-radius:11px;padding:9px 11px;font-size:16px;line-height:1.4;font-family:inherit;outline:none}
 .composer textarea:focus{border-color:#4b77f5}
-.send-btn{flex:0 0 auto;height:40px;min-width:64px;border-radius:11px;font-size:14px}
+.send-btn{flex:0 0 auto;height:40px;min-width:66px;border-radius:11px;font-size:14px}
+.composer-hint{display:none;max-width:920px;margin:5px auto 0;font-size:11px;color:#6f7d99}
 
-/* 抽屉 */
+/* 左侧抽屉（移动端滑出，PC 端常驻） */
 .mask{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:30;display:none}
 .mask.open{display:block}
-.drawer{position:fixed;top:0;bottom:0;left:0;width:88%;max-width:360px;background:#131823;border-right:1px solid #263149;z-index:40;transform:translateX(-102%);transition:transform .2s ease;display:flex;flex-direction:column;padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}
+.drawer{position:fixed;top:0;bottom:0;left:0;width:88%;max-width:340px;background:#131823;border-right:1px solid #263149;z-index:40;transform:translateX(-102%);transition:transform .2s ease;display:flex;flex-direction:column;padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}
 .drawer.open{transform:translateX(0)}
-.drawer-head{display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid #232c40}
+.drawer-head{display:flex;align-items:center;justify-content:space-between;padding:11px 12px;border-bottom:1px solid #232c40;flex:0 0 auto}
 .drawer-head strong{font-size:15px;color:#fff}
-.drawer-body{flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:10px 12px 24px}
-.sec-title{font-size:11px;letter-spacing:.05em;color:#7aa2ff;text-transform:uppercase;margin:14px 0 8px;display:flex;align-items:center;justify-content:space-between}
-.sec-title:first-child{margin-top:4px}
-.item{background:#1a2132;border:1px solid #28334b;border-radius:10px;padding:10px 11px;margin-bottom:8px;cursor:pointer}
+.drawer-search-wrap{padding:8px 10px 4px;flex:0 0 auto}
+.drawer-search{width:100%;background:#0d111a;color:#e6ebf5;border:1px solid #28334b;border-radius:8px;padding:7px 9px;font-size:16px;outline:none}
+.drawer-search:focus{border-color:#4b77f5}
+.drawer-body{flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:6px 10px 24px}
+
+details.sec-group{margin-top:8px}
+details.sec-group summary{list-style:none;cursor:pointer;font-size:11px;letter-spacing:.04em;color:#7aa2ff;text-transform:uppercase;padding:6px 2px;display:flex;align-items:center;justify-content:space-between;user-select:none}
+details.sec-group summary::-webkit-details-marker{display:none}
+.sec-count{color:#6f7e9c;font-size:11px}
+
+.item{background:#1a2132;border:1px solid #28334b;border-radius:10px;padding:9px 10px;margin-bottom:7px;cursor:pointer}
+.item:hover{border-color:#3a4a6e}
 .item.active{border-color:#4b77f5;background:#1e2944}
 .item-row{display:flex;align-items:center;justify-content:space-between;gap:6px}
-.item-name{font-size:14px;font-weight:600;color:#eff3fc;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.item-sub{font-size:11px;color:#8c99b2;margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.item-name{font-size:13.5px;font-weight:600;color:#eff3fc;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.item-sub{font-size:11px;color:#8c99b2;margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .item-preview{font-size:11px;color:#75839e;margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.item-actions{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+.item-actions{display:flex;gap:6px;margin-top:7px;flex-wrap:wrap}
 .tag{font-size:10px;padding:2px 6px;border-radius:99px;background:#23304d;color:#9bbdff;flex:0 0 auto}
 .tag.live{background:#143628;color:#5ce0a0}
 .tag.busy{background:#472c15;color:#fbbf24}
 .tag.origin-app{background:#2d2252;color:#c4b5fd}
 .perm-fix{margin-top:6px;padding:7px 9px;border-radius:8px;background:#2b2112;border:1px solid #6b4e1e;color:#fcd34d;font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 
-/* 文件记忆交接弹窗 */
+/* 弹窗（移动端底部抽屉；PC 宽屏 >=1200px 右侧常驻停靠栏） */
 .modal-mask{position:fixed;inset:0;background:rgba(0,0,0,.62);z-index:45;display:none;align-items:flex-end;justify-content:center}
 .modal-mask.open{display:flex}
 .modal{width:100%;max-width:540px;max-height:86vh;background:#151b29;border:1px solid #2b3752;border-radius:16px 16px 0 0;display:flex;flex-direction:column;padding-bottom:calc(12px + env(safe-area-inset-bottom))}
-.modal-head{display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid #242e44}
-.modal-head strong{font-size:15px;color:#fff}
-.modal-body{padding:12px 14px;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;display:flex;flex-direction:column;gap:10px}
+.modal-head{display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid #242e44;flex:0 0 auto}
+.modal-head strong{font-size:14.5px;color:#fff}
+.modal-body{padding:12px 14px;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;display:flex;flex-direction:column;gap:10px;flex:1}
 .modal-file{background:#101521;border:1px solid #253048;border-radius:10px;padding:9px 11px;font-size:12px;color:#9eb0cc}
 .modal-file b{color:#e8eefc;display:block;margin-bottom:3px;font-size:13px}
 .modal-input{width:100%;background:#0e121b;color:#f0f4fc;border:1px solid #2d3850;border-radius:9px;padding:9px 11px;font-size:16px;font-family:inherit;outline:none}
 .modal-actions{display:flex;flex-wrap:wrap;gap:8px}
-.modal-actions .btn{flex:1 1 46%;padding:10px 10px}
+.modal-actions .btn{flex:1 1 46%;padding:9px 10px}
 .copy-box{display:flex;gap:6px;align-items:center}
 .copy-box input{flex:1;background:#0e121b;color:#a8c4ff;border:1px solid #26324b;border-radius:8px;padding:7px 9px;font-size:13px}
-.doc-preview{display:none;background:#0c1019;border:1px solid #242f46;border-radius:10px;padding:10px;max-height:240px;overflow:auto;font-family:ui-monospace,Menlo,monospace;font-size:11px;line-height:1.5;color:#cbd6ea;white-space:pre-wrap;word-break:break-word}
+.doc-preview{display:none;background:#0c1019;border:1px solid #242f46;border-radius:10px;padding:10px;max-height:360px;overflow:auto;font-family:ui-monospace,Menlo,monospace;font-size:11.5px;line-height:1.5;color:#cbd6ea;white-space:pre-wrap;word-break:break-word}
 .doc-preview.open{display:block}
 .badge{display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 4px;border-radius:99px;background:#d97706;color:#fff;font-size:10px;font-weight:700}
 .bus-tabs{display:flex;gap:6px;flex-wrap:wrap}
@@ -134,153 +162,191 @@ details.tool summary::-webkit-details-marker{display:none}
 .ticket-card.pending{border-color:#78531b}
 .ticket-card.dispatched{border-color:#2b5797}
 .ticket-head{display:flex;align-items:center;justify-content:space-between;gap:6px}
-.ticket-title{font-size:14px;font-weight:600;color:#f0f4fc}
+.ticket-title{font-size:13.5px;font-weight:600;color:#f0f4fc}
 .ticket-meta{font-size:11px;color:#8c99b2}
 .ticket-detail{font-size:12px;color:#cfd9ec;line-height:1.45;white-space:pre-wrap}
 .ticket-reply{font-size:11px;color:#8ec5a8;background:#10221b;border:1px solid #1f4435;border-radius:7px;padding:6px 8px;white-space:pre-wrap}
 .bus-form{display:none;background:#101521;border:1px solid #2a3754;border-radius:11px;padding:10px;flex-direction:column;gap:8px}
 .bus-form.open{display:flex}
 .bus-form select,.bus-form input,.bus-form textarea{width:100%;background:#0c1018;color:#f0f4fc;border:1px solid #2d3850;border-radius:8px;padding:8px 9px;font-size:16px;font-family:inherit}
-.toast{position:fixed;left:50%;bottom:calc(74px + env(safe-area-inset-bottom));transform:translateX(-50%);background:#232d45;border:1px solid #3c4d73;color:#eef3ff;padding:8px 14px;border-radius:10px;font-size:12px;z-index:50;max-width:90%;display:none;box-shadow:0 6px 20px rgba(0,0,0,.45)}
+.toast{position:fixed;left:50%;bottom:calc(74px + env(safe-area-inset-bottom));transform:translateX(-50%);background:#232d45;border:1px solid #3c4d73;color:#eef3ff;padding:8px 14px;border-radius:10px;font-size:12px;z-index:60;max-width:90%;display:none;box-shadow:0 6px 20px rgba(0,0,0,.45)}
 .toast.show{display:block}
+@media (max-width: 430px) {
+  .topbar{gap:5px;padding-left:8px;padding-right:8px}
+  .topbar .btn{padding:5px 7px;font-size:12px}
+}
+
+/* ===== PC 宽屏工作台自适应（路线 A） ===== */
+@media (min-width: 960px) {
+  .mask,.mask.open{display:none!important}
+  .drawer{position:static;transform:none!important;flex:0 0 306px;width:306px;max-width:306px;height:100%;z-index:auto;transition:none}
+  #btnMenu,#btnCloseDrawer{display:none!important}
+  .drawer-search,.field select,.modal-input,.bus-form select,.bus-form input,.bus-form textarea{font-size:13px}
+  .composer textarea{font-size:14.5px}
+  .composer-hint{display:block}
+  .chat{padding:18px 24px 24px}
+  .bubble{font-size:14.5px;padding:12px 15px}
+  .msg.user{max-width:82%}
+}
+@media (min-width: 1200px) {
+  .modal-mask.open{position:static;inset:auto;background:transparent;flex:0 0 380px;width:380px;height:100%;z-index:auto;align-items:stretch;border-left:1px solid #263149}
+  .modal-mask.open .modal{max-width:none;max-height:none;height:100%;border:0;border-radius:0;padding-bottom:10px;background:#131823}
+  .doc-preview{max-height:none;flex:1}
+}
 </style>
 </head>
 <body>
-<div class="app-shell">
-  <div class="topbar">
-    <button class="btn" id="btnMenu" type="button">☰ 会话</button>
-    <div class="title-box">
-      <div class="title-main" id="hdrTitle">Antigravity</div>
-      <div class="title-sub"><span class="dot" id="hdrDot"></span><span id="hdrSub">加载中...</span></div>
-    </div>
-    <button class="btn sm" id="btnBus" type="button">工单 <span class="badge" id="busBadge" style="display:none">0</span></button>
-    <button class="btn sm" id="btnHandoff" type="button" style="display:none">交接</button>
-    <button class="btn sm" id="btnSettings" type="button">⚙</button>
-    <a class="btn sm" href="/">DSH</a>
-  </div>
-
-  <div class="sync-banner" id="syncBanner">
-    <span>检测到桌面端有更新的对话进度</span>
-    <button class="btn sm warn" id="btnSyncBanner" type="button">同步桌面进度</button>
-  </div>
-
-  <div class="settings-bar" id="settingsBar">
-    <label class="field">模型
-      <select id="selModel"><option value="">CLI 默认</option></select>
-    </label>
-    <label class="field">权限
-      <select id="selMode">
-        <option value="bypass">bypass（推荐 · 远程全放行）</option>
-        <option value="auto">auto（受限沙箱）</option>
-        <option value="accept-edits">accept-edits</option>
-        <option value="plan">plan（只规划）</option>
-      </select>
-    </label>
-    <button class="btn sm warn" id="btnSyncDesktop" type="button" style="display:none">同步桌面进度</button>
-    <button class="btn sm" id="btnRelease" type="button" title="释放 agy 常驻进程">释放进程</button>
-    <a class="btn sm" href="/hub">总控台</a>
-  </div>
-
-  <div class="chat" id="chat"></div>
-
-  <div class="composer">
-    <textarea id="input" rows="1" placeholder="输入指令继续对话..."></textarea>
-    <button class="btn primary send-btn" id="btnSend" type="button">发送</button>
-  </div>
-</div>
-
-<div class="mask" id="mask"></div>
-<aside class="drawer" id="drawer">
-  <div class="drawer-head">
-    <strong>项目与历史会话</strong>
-    <div style="display:flex;gap:6px">
-      <button class="btn sm" id="btnRefresh" type="button">刷新</button>
-      <button class="btn sm" id="btnCloseDrawer" type="button">关闭</button>
-    </div>
-  </div>
-  <div class="drawer-body">
-    <div class="sec-title"><span>快速切换入口</span></div>
-    <div style="display:flex;gap:8px;margin-bottom:10px">
-      <a class="btn sm" style="flex:1" href="/">← FeiTuCart (DSH)</a>
-      <a class="btn sm" style="flex:1" href="/hub">总控台 /hub</a>
-    </div>
-
-    <div class="sec-title"><span>Antigravity 项目（点此续接或新建）</span></div>
-    <div id="projList"></div>
-
-    <div class="sec-title"><span>桌面端 Antigravity 历史会话</span></div>
-    <div id="desktopConvList"></div>
-
-    <div class="sec-title"><span>移动端 / 远程会话</span></div>
-    <div id="sessList"></div>
-
-    <div class="sec-title"><span>CLI 本地历史会话</span></div>
-    <div id="cliConvList"></div>
-  </div>
-</aside>
-
-<div class="modal-mask" id="busMask">
-  <div class="modal">
-    <div class="modal-head">
-      <strong>📬 跨 Agent 工单总线</strong>
+<div class="workbench">
+  <div class="mask" id="mask"></div>
+  <aside class="drawer" id="drawer">
+    <div class="drawer-head">
+      <strong>项目与会话</strong>
       <div style="display:flex;gap:6px">
-        <button class="btn sm primary" id="btnToggleNewTicket" type="button">+ 新建</button>
-        <button class="btn sm" id="btnRefreshBus" type="button">刷新</button>
-        <button class="btn sm" id="btnCloseBus" type="button">关闭</button>
+        <button class="btn sm" id="btnRefresh" type="button">刷新</button>
+        <button class="btn sm" id="btnCloseDrawer" type="button">关闭</button>
       </div>
     </div>
-    <div class="modal-body">
-      <div class="bus-form" id="busForm">
+    <div class="drawer-search-wrap">
+      <input class="drawer-search" id="drawerSearch" type="search" placeholder="筛选项目或会话...">
+    </div>
+    <div class="drawer-body">
+      <div style="display:flex;gap:6px;margin-bottom:6px">
+        <a class="btn sm" style="flex:1" href="/">← FeiTuCart (DSH)</a>
+        <a class="btn sm" style="flex:1" href="/hub">总控台 /hub</a>
+      </div>
+
+      <details class="sec-group" open>
+        <summary><span>Antigravity 项目</span><span class="sec-count" id="cntProj"></span></summary>
+        <div id="projList"></div>
+      </details>
+
+      <details class="sec-group" open>
+        <summary><span>移动端 / 远程会话</span><span class="sec-count" id="cntSess"></span></summary>
+        <div id="sessList"></div>
+      </details>
+
+      <details class="sec-group" open>
+        <summary><span>桌面端历史会话</span><span class="sec-count" id="cntDesk"></span></summary>
+        <div id="desktopConvList"></div>
+      </details>
+
+      <details class="sec-group">
+        <summary><span>CLI 本地历史会话</span><span class="sec-count" id="cntCli"></span></summary>
+        <div id="cliConvList"></div>
+      </details>
+    </div>
+  </aside>
+
+  <main class="app-shell">
+    <div class="topbar">
+      <button class="btn" id="btnMenu" type="button">☰ 会话</button>
+      <div class="title-box">
+        <div class="title-main" id="hdrTitle">Antigravity</div>
+        <div class="title-sub"><span class="dot" id="hdrDot"></span><span id="hdrSub">加载中...</span></div>
+      </div>
+      <button class="btn sm" id="btnBus" type="button">工单 <span class="badge" id="busBadge" style="display:none">0</span></button>
+      <button class="btn sm" id="btnHandoff" type="button" style="display:none">交接</button>
+      <button class="btn sm" id="btnSettings" type="button">⚙</button>
+      <a class="btn sm" href="/">DSH</a>
+    </div>
+
+    <div class="sync-banner" id="syncBanner">
+      <span>检测到桌面端有更新的对话进度</span>
+      <button class="btn sm warn" id="btnSyncBanner" type="button">同步桌面进度</button>
+    </div>
+
+    <div class="settings-bar" id="settingsBar">
+      <label class="field">模型
+        <select id="selModel"><option value="">CLI 默认</option></select>
+      </label>
+      <label class="field">权限
+        <select id="selMode">
+          <option value="bypass">bypass（推荐 · 远程全放行）</option>
+          <option value="auto">auto（受限沙箱）</option>
+          <option value="accept-edits">accept-edits</option>
+          <option value="plan">plan（只规划）</option>
+        </select>
+      </label>
+      <button class="btn sm warn" id="btnSyncDesktop" type="button" style="display:none">同步桌面进度</button>
+      <button class="btn sm" id="btnRelease" type="button" title="释放 agy 常驻进程">释放进程</button>
+      <a class="btn sm" href="/hub">总控台</a>
+    </div>
+
+    <div class="chat" id="chat"><div class="chat-stream" id="chatStream"></div></div>
+    <button class="btn sm primary jump-bottom" id="btnJumpBottom" type="button">↓ 回到底部</button>
+
+    <div class="composer-wrap">
+      <div class="composer">
+        <textarea id="input" rows="1" placeholder="输入指令继续对话..."></textarea>
+        <button class="btn primary send-btn" id="btnSend" type="button">发送</button>
+      </div>
+      <div class="composer-hint">PC 快捷键：Enter 发送 · Shift+Enter 换行 · 浏览器地址栏可「安装为独立桌面应用」</div>
+    </div>
+  </main>
+
+  <div class="modal-mask" id="busMask">
+    <div class="modal">
+      <div class="modal-head">
+        <strong>📬 跨 Agent 工单总线</strong>
         <div style="display:flex;gap:6px">
-          <select id="busTo" style="flex:1"></select>
-          <select id="busPriority" style="width:92px">
-            <option value="P1">P1 高</option>
-            <option value="P0">P0 紧急</option>
-            <option value="P2">P2 普通</option>
-          </select>
-        </div>
-        <input id="busTitle" type="text" placeholder="工单标题（例如：请接入 anim-texture v2）">
-        <textarea id="busDetail" rows="3" placeholder="具体说明 / 依赖路径 / 验收要求"></textarea>
-        <div style="display:flex;gap:8px">
-          <button class="btn primary" id="btnCreateTicket" type="button" style="flex:1">投递工单</button>
-          <button class="btn" id="btnCancelNewTicket" type="button">取消</button>
+          <button class="btn sm primary" id="btnToggleNewTicket" type="button">+ 新建</button>
+          <button class="btn sm" id="btnRefreshBus" type="button">刷新</button>
+          <button class="btn sm" id="btnCloseBus" type="button">关闭</button>
         </div>
       </div>
+      <div class="modal-body">
+        <div class="bus-form" id="busForm">
+          <div style="display:flex;gap:6px">
+            <select id="busTo" style="flex:1"></select>
+            <select id="busPriority" style="width:92px">
+              <option value="P1">P1 高</option>
+              <option value="P0">P0 紧急</option>
+              <option value="P2">P2 普通</option>
+            </select>
+          </div>
+          <input id="busTitle" type="text" placeholder="工单标题（例如：请接入 anim-texture v2）">
+          <textarea id="busDetail" rows="3" placeholder="具体说明 / 依赖路径 / 验收要求"></textarea>
+          <div style="display:flex;gap:8px">
+            <button class="btn primary" id="btnCreateTicket" type="button" style="flex:1">投递工单</button>
+            <button class="btn" id="btnCancelNewTicket" type="button">取消</button>
+          </div>
+        </div>
 
-      <div class="bus-tabs" id="busTabs">
-        <button class="bus-tab active" type="button" data-bus-filter="OPEN">待审批/执行中</button>
-        <button class="bus-tab" type="button" data-bus-filter="PENDING">待审批</button>
-        <button class="bus-tab" type="button" data-bus-filter="DONE">已完成</button>
-        <button class="bus-tab" type="button" data-bus-filter="ALL">全部</button>
+        <div class="bus-tabs" id="busTabs">
+          <button class="bus-tab active" type="button" data-bus-filter="OPEN">待审批/执行中</button>
+          <button class="bus-tab" type="button" data-bus-filter="PENDING">待审批</button>
+          <button class="bus-tab" type="button" data-bus-filter="DONE">已完成</button>
+          <button class="bus-tab" type="button" data-bus-filter="ALL">全部</button>
+        </div>
+
+        <div id="busTicketList" style="display:flex;flex-direction:column;gap:8px"></div>
       </div>
-
-      <div id="busTicketList" style="display:flex;flex-direction:column;gap:8px"></div>
     </div>
   </div>
-</div>
 
-<div class="modal-mask" id="handoffMask">
-  <div class="modal">
-    <div class="modal-head">
-      <strong>文件记忆交接（SimpleFileBrain）</strong>
-      <button class="btn sm" id="btnCloseHandoff" type="button">关闭</button>
-    </div>
-    <div class="modal-body">
-      <div class="modal-file" id="handoffFileInfo">正在读取项目同步文档信息...</div>
-      <input class="modal-input" id="handoffNote" type="text" placeholder="可选：补充本次交接重点备注">
-      <div class="modal-actions">
-        <button class="btn primary" id="btnHandoffAgent" type="button">让 Agent 整理写入（推荐）</button>
-        <button class="btn" id="btnHandoffQuick" type="button">秒级直写近期对话</button>
+  <div class="modal-mask" id="handoffMask">
+    <div class="modal">
+      <div class="modal-head">
+        <strong>📋 文件记忆交接（SimpleFileBrain）</strong>
+        <button class="btn sm" id="btnCloseHandoff" type="button">关闭</button>
       </div>
-      <div class="copy-box">
-        <input id="handoffPromptInput" type="text" readonly value="">
-        <button class="btn sm" id="btnCopyPrompt" type="button">复制口令</button>
+      <div class="modal-body">
+        <div class="modal-file" id="handoffFileInfo">正在读取项目同步文档信息...</div>
+        <input class="modal-input" id="handoffNote" type="text" placeholder="可选：补充本次交接重点备注">
+        <div class="modal-actions">
+          <button class="btn primary" id="btnHandoffAgent" type="button">让 Agent 整理写入（推荐）</button>
+          <button class="btn" id="btnHandoffQuick" type="button">秒级直写近期对话</button>
+        </div>
+        <div class="copy-box">
+          <input id="handoffPromptInput" type="text" readonly value="">
+          <button class="btn sm" id="btnCopyPrompt" type="button">复制口令</button>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <span style="font-size:12px;color:#8c99b2">桌面端原会话粘贴上方口令即可秒对齐</span>
+          <button class="btn sm" id="btnToggleDoc" type="button">展开/收起文档</button>
+        </div>
+        <pre class="doc-preview" id="handoffDocPreview"></pre>
       </div>
-      <div style="display:flex;justify-content:space-between;align-items:center">
-        <span style="font-size:12px;color:#8c99b2">桌面端原会话粘贴上方口令即可秒对齐</span>
-        <button class="btn sm" id="btnToggleDoc" type="button">查看文档</button>
-      </div>
-      <pre class="doc-preview" id="handoffDocPreview"></pre>
     </div>
   </div>
 </div>
@@ -299,6 +365,7 @@ details.tool summary::-webkit-details-marker{display:none}
     busTickets: [],
     busRoles: [],
     busFilter: 'OPEN',
+    drawerQuery: '',
     activeId: null,
     activeSession: null,
     es: null,
@@ -306,12 +373,15 @@ details.tool summary::-webkit-details-marker{display:none}
   };
 
   var elChat = document.getElementById('chat');
+  var elChatStream = document.getElementById('chatStream');
+  var elBtnJumpBottom = document.getElementById('btnJumpBottom');
   var elInput = document.getElementById('input');
   var elBtnSend = document.getElementById('btnSend');
   var elHdrTitle = document.getElementById('hdrTitle');
   var elHdrSub = document.getElementById('hdrSub');
   var elHdrDot = document.getElementById('hdrDot');
   var elDrawer = document.getElementById('drawer');
+  var elDrawerSearch = document.getElementById('drawerSearch');
   var elMask = document.getElementById('mask');
   var elSettings = document.getElementById('settingsBar');
   var elSyncBanner = document.getElementById('syncBanner');
@@ -338,6 +408,10 @@ details.tool summary::-webkit-details-marker{display:none}
   var elDesktopConvList = document.getElementById('desktopConvList');
   var elSessList = document.getElementById('sessList');
   var elCliConvList = document.getElementById('cliConvList');
+  var elCntProj = document.getElementById('cntProj');
+  var elCntSess = document.getElementById('cntSess');
+  var elCntDesk = document.getElementById('cntDesk');
+  var elCntCli = document.getElementById('cntCli');
   var elToast = document.getElementById('toast');
   var toastTimer = null;
 
@@ -356,7 +430,41 @@ details.tool summary::-webkit-details-marker{display:none}
       .replace(/"/g, '&quot;');
   }
 
-  // 轻量级安全 Markdown 渲染器（兼容 iOS 16.4，无 lookbehind）
+  function formatMsgTime(ts) {
+    if (!ts) return '';
+    var d = new Date(Number(ts));
+    if (isNaN(d.getTime())) return '';
+    var pad = function(n) { return n < 10 ? ('0' + n) : String(n); };
+    return pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
+  function copyText(text, okMsg) {
+    var val = String(text || '');
+    if (!val) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(val).then(function() {
+        showToast(okMsg || '已复制');
+      }).catch(function() {
+        fallbackCopy(val, okMsg);
+      });
+    } else {
+      fallbackCopy(val, okMsg);
+    }
+  }
+
+  function fallbackCopy(val, okMsg) {
+    var ta = document.createElement('textarea');
+    ta.value = val;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    try { document.execCommand('copy'); showToast(okMsg || '已复制'); } catch (e) { showToast('复制失败，请手动选中复制'); }
+    document.body.removeChild(ta);
+  }
+
+  // 轻量级安全 Markdown 渲染器（兼容 iOS 16.4，无 lookbehind，带代码块复制按钮）
   function renderMd(src) {
     var text = String(src || '').replace(/\r\n/g, '\n');
     if (!text) return '';
@@ -367,7 +475,7 @@ details.tool summary::-webkit-details-marker{display:none}
         var block = parts[i];
         var nl = block.indexOf('\n');
         var code = nl >= 0 ? block.slice(nl + 1) : block;
-        out += '<pre><code>' + escHtml(code) + '</code></pre>';
+        out += '<div class="code-wrap"><button class="code-copy" type="button">复制</button><pre><code>' + escHtml(code) + '</code></pre></div>';
       } else {
         out += renderInlineBlock(parts[i]);
       }
@@ -433,6 +541,7 @@ details.tool summary::-webkit-details-marker{display:none}
   }
 
   function openDrawer(open) {
+    if (window.innerWidth >= 960) return;
     elDrawer.className = open ? 'drawer open' : 'drawer';
     elMask.className = open ? 'mask open' : 'mask';
     if (open) refreshLists();
@@ -484,13 +593,19 @@ details.tool summary::-webkit-details-marker{display:none}
   }
 
   function isNearBottom() {
-    return elChat.scrollHeight - elChat.scrollTop - elChat.clientHeight < 120;
+    return elChat.scrollHeight - elChat.scrollTop - elChat.clientHeight < 140;
+  }
+
+  function updateJumpBtn() {
+    var far = (elChat.scrollHeight - elChat.scrollTop - elChat.clientHeight) > 260;
+    elBtnJumpBottom.className = far ? 'btn sm primary jump-bottom show' : 'btn sm primary jump-bottom';
   }
 
   function scrollToBottom(force) {
     if (force || isNearBottom()) {
       elChat.scrollTop = elChat.scrollHeight;
     }
+    updateJumpBtn();
   }
 
   function renderToolHtml(t) {
@@ -510,21 +625,30 @@ details.tool summary::-webkit-details-marker{display:none}
     return '<details class="tool"><summary><span class="tool-name">⚙ ' + escHtml(t.name) + '</span><span class="tool-state ' + cls + '">' + escHtml(label + dur) + '</span></summary><div class="tool-body">' + escHtml(bodyParts.join('\n\n') || '(历史工具调用记录)') + '</div></details>' + permHint;
   }
 
+  function renderMsgHead(m) {
+    var timeStr = formatMsgTime(m.ts);
+    var originHtml = '';
+    if (m.origin === 'app') originHtml = '<span class="origin-pill app">桌面端</span>';
+    else if (m.origin === 'cli') originHtml = '<span class="origin-pill cli">远程/CLI</span>';
+    if (!timeStr && !originHtml) return '';
+    return '<div class="msg-head">' + originHtml + (timeStr ? ('<span>' + escHtml(timeStr) + '</span>') : '') + '</div>';
+  }
+
   function renderChat(forceScroll) {
     var s = state.activeSession;
     if (!s) {
-      elChat.innerHTML = '<div class="empty"><h2>Antigravity 远程控制台</h2><p>点击左上角 <b>☰ 会话</b> 选择项目对应的桌面历史会话继续对话，或新建会话。</p></div>';
+      elChatStream.innerHTML = '<div class="empty"><h2>Antigravity 远程工作台</h2><p>在左侧栏选择项目继续会话或新建对话；PC 与手机共享同一套实时会话。</p></div>';
       return;
     }
     if (!s.messages || s.messages.length === 0) {
-      elChat.innerHTML =
+      elChatStream.innerHTML =
         '<div class="empty"><h2>' + escHtml(s.projectName) + '</h2>' +
         '<p>' + escHtml(s.cwd) + '</p>' +
         '<div class="chips">' +
         '<button class="chip" type="button" data-q="请简要汇报当前项目的目录结构、git 状态和最近改动。">项目状态 & git</button>' +
         '<button class="chip" type="button" data-q="检查当前工作区是否有未提交改动或编译问题，只读分析不要修改文件。">只读体检</button>' +
         '</div></div>';
-      var chips = elChat.querySelectorAll('.chip');
+      var chips = elChatStream.querySelectorAll('.chip');
       for (var ci = 0; ci < chips.length; ci++) {
         chips[ci].addEventListener('click', function(){
           elInput.value = this.getAttribute('data-q');
@@ -539,7 +663,7 @@ details.tool summary::-webkit-details-marker{display:none}
     for (var i = 0; i < s.messages.length; i++) {
       var m = s.messages[i];
       if (m.role === 'user') {
-        html += '<div class="msg user"><div class="bubble">' + escHtml(m.text) + '</div></div>';
+        html += '<div class="msg user">' + renderMsgHead(m) + '<div class="bubble">' + escHtml(m.text) + '</div></div>';
       } else if (m.role === 'system') {
         html += '<div class="msg system"><div class="bubble">' + escHtml(m.text) + '</div></div>';
       } else {
@@ -552,17 +676,16 @@ details.tool summary::-webkit-details-marker{display:none}
         var bodyHtml = m.text ? ('<div class="md">' + renderMd(m.text) + '</div>') : (m.status === 'RUNNING' ? '<div style="color:#8c99b2;font-size:13px">正在思考与调用工具...</div>' : '');
         var errHtml = m.error ? ('<div class="err-box">' + escHtml(m.error) + '</div>') : '';
         var metaItems = [];
-        if (m.fromHistory) metaItems.push('历史');
         if (m.status && m.status !== 'SUCCESS' && m.status !== 'RUNNING' && m.status !== 'DONE') metaItems.push(m.status);
         if (typeof m.durationSeconds === 'number' && m.durationSeconds > 0) metaItems.push(m.durationSeconds.toFixed(1) + 's');
         if (m.usage && m.usage.total_tokens) {
           metaItems.push('tokens ' + m.usage.total_tokens + (m.usage.cache_read_tokens ? (' (cache ' + m.usage.cache_read_tokens + ')') : ''));
         }
         var metaHtml = metaItems.length ? ('<div class="meta">' + escHtml(metaItems.join(' · ')) + '</div>') : '';
-        html += '<div class="msg assistant" data-mid="' + escHtml(m.id) + '"><div class="bubble">' + toolsHtml + bodyHtml + errHtml + metaHtml + '</div></div>';
+        html += '<div class="msg assistant" data-mid="' + escHtml(m.id) + '">' + renderMsgHead(m) + '<div class="bubble">' + toolsHtml + bodyHtml + errHtml + metaHtml + '</div></div>';
       }
     }
-    elChat.innerHTML = html;
+    elChatStream.innerHTML = html;
     scrollToBottom(forceScroll || near);
   }
 
@@ -573,31 +696,65 @@ details.tool summary::-webkit-details-marker{display:none}
     return null;
   }
 
+  function matchesFilter(text) {
+    var q = (state.drawerQuery || '').trim().toLowerCase();
+    if (!q) return true;
+    return String(text || '').toLowerCase().indexOf(q) >= 0;
+  }
+
   function renderDrawerLists() {
-    // 1. 项目列表（带对应桌面端历史会话快捷续接）
+    // 1. 项目列表
     var pHtml = '';
+    var pCnt = 0;
     for (var i = 0; i < state.projects.length; i++) {
       var p = state.projects[i];
       var latestDesktop = findLatestDesktopForProject(p.id);
+      if (!matchesFilter(p.name + ' ' + p.id + ' ' + (latestDesktop ? latestDesktop.title : ''))) continue;
+      pCnt++;
       pHtml +=
         '<div class="item">' +
           '<div class="item-row"><span class="item-name">' + escHtml(p.name) + '</span>' +
           '<span class="tag ' + (p.exists ? 'live' : '') + '">' + (p.exists ? p.id : '缺失') + '</span></div>' +
-          '<div class="item-sub">' + escHtml(latestDesktop ? ('最近桌面会话：' + latestDesktop.title + ' · ' + latestDesktop.modified) : p.cwd) + '</div>' +
+          '<div class="item-sub">' + escHtml(latestDesktop ? ('最近会话：' + latestDesktop.title + ' · ' + latestDesktop.modified) : p.cwd) + '</div>' +
           '<div class="item-actions">' +
             (latestDesktop
-              ? '<button class="btn sm primary" type="button" data-open-desktop="' + escHtml(latestDesktop.id) + '" data-proj="' + escHtml(p.id) + '" data-title="' + escHtml(latestDesktop.title) + '">继续桌面会话</button>'
+              ? '<button class="btn sm primary" type="button" data-open-desktop="' + escHtml(latestDesktop.id) + '" data-proj="' + escHtml(p.id) + '" data-title="' + escHtml(latestDesktop.title) + '">继续会话</button>'
               : '') +
-            '<button class="btn sm ' + (latestDesktop ? '' : 'primary') + '" type="button" data-new-proj="' + escHtml(p.id) + '">新建对话</button>' +
+            '<button class="btn sm ' + (latestDesktop ? '' : 'primary') + '" type="button" data-new-proj="' + escHtml(p.id) + '">新建</button>' +
           '</div>' +
         '</div>';
     }
-    elProjList.innerHTML = pHtml || '<div class="item-sub">未配置项目（检查 config.json）</div>';
+    elCntProj.textContent = String(pCnt);
+    elProjList.innerHTML = pHtml || '<div class="item-sub">无匹配项目</div>';
 
-    // 2. 桌面端 Antigravity 全部历史会话
+    // 2. 移动端/远程会话列表
+    var sHtml = '';
+    var sCnt = 0;
+    for (var j = 0; j < state.sessions.length; j++) {
+      var s = state.sessions[j];
+      if (!matchesFilter((s.title || '') + ' ' + (s.projectName || '') + ' ' + (s.projectId || ''))) continue;
+      sCnt++;
+      var isAct = s.id === state.activeId;
+      var stTag = s.status === 'running' ? '<span class="tag busy">运行中</span>' : (s.processActive ? '<span class="tag live">常驻</span>' : '<span class="tag">待机</span>');
+      sHtml +=
+        '<div class="item ' + (isAct ? 'active' : '') + '" data-open-sess="' + escHtml(s.id) + '">' +
+          '<div class="item-row"><span class="item-name">' + escHtml(s.title || s.projectName) + '</span>' + stTag + '</div>' +
+          '<div class="item-sub">' + escHtml((s.projectName ? s.projectName + ' · ' : '') + (s.conversationId ? s.conversationId.slice(0, 8) + ' · ' : '') + s.messageCount + ' 条消息') + '</div>' +
+          '<div class="item-actions">' +
+            '<button class="btn sm danger" type="button" data-del-sess="' + escHtml(s.id) + '">移除</button>' +
+          '</div>' +
+        '</div>';
+    }
+    elCntSess.textContent = String(sCnt);
+    elSessList.innerHTML = sHtml || '<div class="item-sub">暂无远程会话</div>';
+
+    // 3. 桌面端历史会话
     var dHtml = '';
+    var dCnt = 0;
     for (var d = 0; d < state.desktopConversations.length; d++) {
       var dc = state.desktopConversations[d];
+      if (!matchesFilter(dc.title + ' ' + (dc.projectName || '') + ' ' + (dc.preview || ''))) continue;
+      dCnt++;
       var isCurrent = state.activeSession && state.activeSession.conversationId === dc.id;
       var statusTag = dc.desktopNewer
         ? '<span class="tag busy">桌面有更新</span>'
@@ -613,29 +770,16 @@ details.tool summary::-webkit-details-marker{display:none}
           '</div>' +
         '</div>';
     }
-    elDesktopConvList.innerHTML = dHtml || '<div class="item-sub">未扫描到桌面端历史会话</div>';
-
-    // 3. 移动端/远程会话列表
-    var sHtml = '';
-    for (var j = 0; j < state.sessions.length; j++) {
-      var s = state.sessions[j];
-      var isAct = s.id === state.activeId;
-      var stTag = s.status === 'running' ? '<span class="tag busy">运行中</span>' : (s.processActive ? '<span class="tag live">常驻</span>' : '<span class="tag">待机</span>');
-      sHtml +=
-        '<div class="item ' + (isAct ? 'active' : '') + '" data-open-sess="' + escHtml(s.id) + '">' +
-          '<div class="item-row"><span class="item-name">' + escHtml(s.title || s.projectName) + '</span>' + stTag + '</div>' +
-          '<div class="item-sub">' + escHtml((s.projectName ? s.projectName + ' · ' : '') + (s.conversationId ? s.conversationId.slice(0, 8) + ' · ' : '') + s.messageCount + ' 条消息') + '</div>' +
-          '<div class="item-actions">' +
-            '<button class="btn sm danger" type="button" data-del-sess="' + escHtml(s.id) + '">移除</button>' +
-          '</div>' +
-        '</div>';
-    }
-    elSessList.innerHTML = sHtml || '<div class="item-sub">暂无远程会话</div>';
+    elCntDesk.textContent = String(dCnt);
+    elDesktopConvList.innerHTML = dHtml || '<div class="item-sub">无匹配桌面会话</div>';
 
     // 4. CLI 本地历史会话
     var cHtml = '';
+    var cCnt = 0;
     for (var k = 0; k < state.cliConversations.length; k++) {
       var c = state.cliConversations[k];
+      if (!matchesFilter(c.title + ' ' + (c.preview || ''))) continue;
+      cCnt++;
       var busy = c.status === 'active';
       cHtml +=
         '<div class="item" data-open-cli="' + escHtml(c.id) + '" data-proj="' + escHtml(c.projectId || '') + '" data-title="' + escHtml(c.title) + '">' +
@@ -644,6 +788,7 @@ details.tool summary::-webkit-details-marker{display:none}
           '<div class="item-sub">' + escHtml(c.id.slice(0, 8) + ' · ' + c.modified + ' · ' + c.size) + '</div>' +
         '</div>';
     }
+    elCntCli.textContent = String(cCnt);
     elCliConvList.innerHTML = cHtml || '<div class="item-sub">暂无 CLI 历史会话</div>';
   }
 
@@ -685,7 +830,9 @@ details.tool summary::-webkit-details-marker{display:none}
         state.activeSession = JSON.parse(e.data);
         state.sseConnected = true;
         updateHeader();
+        renderDrawerLists();
         renderChat(true);
+        if (elHandoffMask.className.indexOf('open') >= 0) loadHandoffDoc();
       } catch (err) {}
     });
 
@@ -720,7 +867,7 @@ details.tool summary::-webkit-details-marker{display:none}
         if (!state.activeSession) return;
         var m = findMsg(d.messageId);
         if (!m) {
-          m = { id: d.messageId, role: 'assistant', text: '', tools: [], subagents: [], status: 'RUNNING', error: '', durationSeconds: 0, usage: null };
+          m = { id: d.messageId, role: 'assistant', text: '', tools: [], subagents: [], status: 'RUNNING', error: '', durationSeconds: 0, usage: null, ts: Date.now(), origin: 'cli' };
           state.activeSession.messages.push(m);
         }
         if (d.textDelta) m.text += d.textDelta;
@@ -736,7 +883,7 @@ details.tool summary::-webkit-details-marker{display:none}
         if (!state.activeSession) return;
         var m = findMsg(d.messageId);
         if (!m) {
-          m = { id: d.messageId, role: 'assistant', text: '', tools: [], subagents: [], status: 'RUNNING', error: '', durationSeconds: 0, usage: null };
+          m = { id: d.messageId, role: 'assistant', text: '', tools: [], subagents: [], status: 'RUNNING', error: '', durationSeconds: 0, usage: null, ts: Date.now(), origin: 'cli' };
           state.activeSession.messages.push(m);
         }
         var found = false;
@@ -840,7 +987,7 @@ details.tool summary::-webkit-details-marker{display:none}
     if (!text) return;
     if (!state.activeId) {
       var defProj = state.projects[0] ? state.projects[0].id : '';
-      if (!defProj) { showToast('请先在菜单中选择项目'); openDrawer(true); return; }
+      if (!defProj) { showToast('请先选择项目'); openDrawer(true); return; }
       elInput.value = '';
       autoResize();
       createAndOpenSession({ projectId: defProj, initialPrompt: text });
@@ -881,7 +1028,7 @@ details.tool summary::-webkit-details-marker{display:none}
 
   function autoResize() {
     elInput.style.height = '40px';
-    elInput.style.height = Math.min(elInput.scrollHeight, 140) + 'px';
+    elInput.style.height = Math.min(elInput.scrollHeight, 160) + 'px';
   }
 
   function updateBusBadge(counts) {
@@ -955,15 +1102,22 @@ details.tool summary::-webkit-details-marker{display:none}
     });
   }
 
+  function updatePanelButtons() {
+    var busOpen = elBusMask.className.indexOf('open') >= 0;
+    var handOpen = elHandoffMask.className.indexOf('open') >= 0;
+    elBtnBus.className = busOpen ? 'btn sm active-btn' : 'btn sm';
+    elBtnHandoff.className = handOpen ? 'btn sm active-btn' : 'btn sm';
+  }
+
   function openBusModal(open) {
+    if (open) elHandoffMask.className = 'modal-mask';
     elBusMask.className = open ? 'modal-mask open' : 'modal-mask';
+    updatePanelButtons();
     if (open) loadBusTickets();
   }
 
-  function openHandoffModal(open) {
-    elHandoffMask.className = open ? 'modal-mask open' : 'modal-mask';
-    if (!open || !state.activeId) return;
-    elHandoffDocPreview.className = 'doc-preview';
+  function loadHandoffDoc() {
+    if (!state.activeId) return;
     elHandoffFileInfo.innerHTML = '正在读取项目同步文档信息...';
     api('GET', '/ag/api/sessions/' + encodeURIComponent(state.activeId) + '/sync-doc').then(function(d) {
       if (!d.path) {
@@ -978,9 +1132,19 @@ details.tool summary::-webkit-details-marker{display:none}
         (d.exists ? (' · 更新于 ' + escHtml(d.updatedAt)) : ' · （尚未创建，写入时将自动生成）');
       elHandoffPromptInput.value = d.desktopPrompt || '';
       elHandoffDocPreview.textContent = d.content || '(文档为空)';
+      if (window.innerWidth >= 1200) elHandoffDocPreview.className = 'doc-preview open';
     }).catch(function(err) {
       elHandoffFileInfo.textContent = '读取失败：' + err.message;
     });
+  }
+
+  function openHandoffModal(open) {
+    if (open) elBusMask.className = 'modal-mask';
+    elHandoffMask.className = open ? 'modal-mask open' : 'modal-mask';
+    updatePanelButtons();
+    if (!open || !state.activeId) return;
+    elHandoffDocPreview.className = window.innerWidth >= 1200 ? 'doc-preview open' : 'doc-preview';
+    loadHandoffDoc();
   }
 
   function runHandoff(mode) {
@@ -993,42 +1157,32 @@ details.tool summary::-webkit-details-marker{display:none}
       elHandoffNote.value = '';
       if (d.desktopPrompt) elHandoffPromptInput.value = d.desktopPrompt;
       if (mode === 'agent') {
-        openHandoffModal(false);
+        if (window.innerWidth < 1200) openHandoffModal(false);
         showToast('已让 Agent 整理并写入 ' + d.name, 3200);
       } else {
         showToast('已直写到 ' + d.name + '（可复制口令给桌面端）', 3200);
-        openHandoffModal(true);
+        loadHandoffDoc();
       }
     }).catch(function(err) {
       showToast('交接失败：' + err.message, 3500);
     });
   }
 
-  function copyDesktopPrompt() {
-    var val = elHandoffPromptInput.value;
-    if (!val) return;
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(val).then(function() {
-        showToast('已复制桌面端接力口令');
-      }).catch(function() {
-        elHandoffPromptInput.focus();
-        elHandoffPromptInput.select();
-        try { document.execCommand('copy'); showToast('已复制桌面端接力口令'); } catch (e) { showToast('请长按输入框手动复制'); }
-      });
-    } else {
-      elHandoffPromptInput.focus();
-      elHandoffPromptInput.select();
-      try { document.execCommand('copy'); showToast('已复制桌面端接力口令'); } catch (e) { showToast('请长按输入框手动复制'); }
-    }
-  }
-
   // 事件绑定
   document.getElementById('btnMenu').addEventListener('click', function(){ openDrawer(true); });
   document.getElementById('btnCloseDrawer').addEventListener('click', function(){ openDrawer(false); });
   elMask.addEventListener('click', function(){ openDrawer(false); });
-  elBtnBus.addEventListener('click', function(){ openBusModal(true); });
+  elDrawerSearch.addEventListener('input', function(){
+    state.drawerQuery = elDrawerSearch.value || '';
+    renderDrawerLists();
+  });
+
+  elBtnBus.addEventListener('click', function(){
+    var isOpen = elBusMask.className.indexOf('open') >= 0;
+    openBusModal(!isOpen);
+  });
   document.getElementById('btnCloseBus').addEventListener('click', function(){ openBusModal(false); });
-  elBusMask.addEventListener('click', function(e){ if (e.target === elBusMask) openBusModal(false); });
+  elBusMask.addEventListener('click', function(e){ if (e.target === elBusMask && window.innerWidth < 1200) openBusModal(false); });
   document.getElementById('btnRefreshBus').addEventListener('click', function(){ loadBusTickets(); showToast('已刷新工单'); });
   document.getElementById('btnToggleNewTicket').addEventListener('click', function(){
     var open = elBusForm.className.indexOf('open') < 0;
@@ -1073,14 +1227,11 @@ details.tool summary::-webkit-details-marker{display:none}
           api('POST', '/ag/api/bus/tickets/' + encodeURIComponent(dispId) + '/dispatch', {}).then(function(d){
             loadBusTickets();
             if (d.platform === 'dsh') {
-              if (navigator.clipboard && navigator.clipboard.writeText && d.dispatchPrompt) {
-                navigator.clipboard.writeText(d.dispatchPrompt).catch(function(){});
-              }
-              showToast('DSH 工单已标记派发并复制指令，请切到 DSH (/) 粘贴执行', 4500);
+              if (d.dispatchPrompt) copyText(d.dispatchPrompt, 'DSH 工单已标记派发并复制指令，请切到 DSH (/) 粘贴执行');
               return;
             }
             if (d.targetSessionId) {
-              openBusModal(false);
+              if (window.innerWidth < 1200) openBusModal(false);
               connectSession(d.targetSessionId);
               refreshLists();
               showToast('已派发并切换到 ' + (d.targetSession ? d.targetSession.projectName : '目标会话') + ' 实时监控', 3200);
@@ -1109,18 +1260,30 @@ details.tool summary::-webkit-details-marker{display:none}
     }
   });
 
-  elBtnHandoff.addEventListener('click', function(){ openHandoffModal(true); });
+  elBtnHandoff.addEventListener('click', function(){
+    var isOpen = elHandoffMask.className.indexOf('open') >= 0;
+    openHandoffModal(!isOpen);
+  });
   document.getElementById('btnCloseHandoff').addEventListener('click', function(){ openHandoffModal(false); });
-  elHandoffMask.addEventListener('click', function(e){ if (e.target === elHandoffMask) openHandoffModal(false); });
+  elHandoffMask.addEventListener('click', function(e){ if (e.target === elHandoffMask && window.innerWidth < 1200) openHandoffModal(false); });
   document.getElementById('btnHandoffAgent').addEventListener('click', function(){ runHandoff('agent'); });
   document.getElementById('btnHandoffQuick').addEventListener('click', function(){ runHandoff('quick'); });
-  document.getElementById('btnCopyPrompt').addEventListener('click', copyDesktopPrompt);
+  document.getElementById('btnCopyPrompt').addEventListener('click', function(){ copyText(elHandoffPromptInput.value, '已复制桌面端接力口令'); });
   document.getElementById('btnToggleDoc').addEventListener('click', function(){
     var open = elHandoffDocPreview.className.indexOf('open') < 0;
     elHandoffDocPreview.className = open ? 'doc-preview open' : 'doc-preview';
   });
+
+  elChat.addEventListener('scroll', updateJumpBtn);
+  elBtnJumpBottom.addEventListener('click', function(){ scrollToBottom(true); });
   elChat.addEventListener('click', function(e) {
     var t = e.target;
+    if (t && t.className && String(t.className).indexOf('code-copy') >= 0) {
+      var wrap = t.parentNode;
+      var codeEl = wrap ? wrap.querySelector('code') : null;
+      if (codeEl) copyText(codeEl.textContent, '已复制代码块');
+      return;
+    }
     while (t && t !== elChat) {
       if (t.getAttribute && t.getAttribute('data-switch-bypass')) {
         elSelMode.value = 'bypass';
@@ -1130,6 +1293,7 @@ details.tool summary::-webkit-details-marker{display:none}
       t = t.parentNode;
     }
   });
+
   document.getElementById('btnRefresh').addEventListener('click', function(){ refreshLists(); showToast('已刷新'); });
   document.getElementById('btnSettings').addEventListener('click', function(){
     var open = elSettings.className.indexOf('open') < 0;
@@ -1159,7 +1323,7 @@ details.tool summary::-webkit-details-marker{display:none}
   elBtnSend.addEventListener('click', sendCurrent);
   elInput.addEventListener('input', autoResize);
   elInput.addEventListener('keydown', function(e) {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && window.innerWidth >= 768) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && (window.innerWidth >= 768 || e.ctrlKey || e.metaKey)) {
       e.preventDefault();
       sendCurrent();
     }

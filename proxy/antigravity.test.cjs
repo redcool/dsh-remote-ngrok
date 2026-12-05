@@ -502,3 +502,56 @@ test('adapter merges desktop and CLI transcripts chronologically and never wipes
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('loadTranscriptMessages sorts interleaved desktop and CLI turns strictly by timestamp and serves PWA assets', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-sort-'));
+  const desktopDir = path.join(tmpDir, 'desktop');
+  const cliDir = path.join(tmpDir, 'cli');
+  const projDir = path.join(tmpDir, 'proj');
+  const convId = '12345678-1234-1234-1234-1234567890ab';
+
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.mkdirSync(path.join(desktopDir, 'brain', convId, '.system_generated', 'logs'), { recursive: true });
+  fs.mkdirSync(path.join(cliDir, 'brain', convId, '.system_generated', 'logs'), { recursive: true });
+
+  fs.writeFileSync(
+    path.join(desktopDir, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl'),
+    [
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-04T10:00:00Z', content: '<USER_REQUEST>\nT1_桌面\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-05T03:00:00Z', content: '<USER_REQUEST>\nT3_桌面新增\n</USER_REQUEST>' }),
+    ].join('\n')
+  );
+  fs.writeFileSync(
+    path.join(cliDir, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl'),
+    [
+      JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-05T01:00:00Z', content: '<USER_REQUEST>\nT2_手机早上\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-05T05:00:00Z', content: '<USER_REQUEST>\nT4_手机下午\n</USER_REQUEST>' }),
+    ].join('\n')
+  );
+
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({ antigravity: { projects: [{ id: 'PM', name: 'PM', cwd: projDir }] } }));
+  const adapter = createAntigravityAdapter({ configFile: cfgFile, desktopDataDir: desktopDir, cliDataDir: cliDir, disablePersistence: true });
+
+  const merged = adapter._internal.loadTranscriptMessages(convId, 'merged', 50);
+  assert.deepEqual(
+    merged.messages.map((m) => [m.text, m.origin]),
+    [['T1_桌面', 'app'], ['T2_手机早上', 'cli'], ['T3_桌面新增', 'app'], ['T4_手机下午', 'cli']]
+  );
+
+  // 验证 PWA manifest & icon 接口
+  let code = 0, body = '';
+  await adapter.handleRequest({ url: '/ag/manifest.webmanifest', method: 'GET' }, { writeHead(c) { code = c; }, end(s) { body += s || ''; } });
+  assert.equal(code, 200);
+  const mf = JSON.parse(body);
+  assert.equal(mf.start_url, '/ag');
+  assert.equal(mf.display, 'standalone');
+
+  let iconCode = 0, iconBody = '';
+  await adapter.handleRequest({ url: '/ag/icon.svg', method: 'GET' }, { writeHead(c) { iconCode = c; }, end(s) { iconBody += s || ''; } });
+  assert.equal(iconCode, 200);
+  assert.ok(iconBody.includes('<svg'));
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

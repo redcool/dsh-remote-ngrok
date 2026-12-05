@@ -216,6 +216,7 @@ function parseTranscriptJsonl(jsonlText, fullJsonlLines, limit) {
           role: 'user',
           text,
           ts,
+          stepIndex: Number(obj.step_index) || 0,
           fromHistory: true,
         });
       }
@@ -236,6 +237,7 @@ function parseTranscriptJsonl(jsonlText, fullJsonlLines, limit) {
           usage: null,
           model: obj.model || '',
           ts,
+          stepIndex: Number(obj.step_index) || 0,
           fromHistory: true,
         };
       }
@@ -596,48 +598,66 @@ function createAntigravityAdapter(options) {
       return parsed;
     }
 
-    // 默认合并桌面端（较早基础轮次）与 CLI/移动端（续接后的新增轮次），绝不因打开桌面入口而丢掉手机端聊过的内容
+    // 默认合并桌面端与 CLI/移动端两份 transcript，并严格按时间戳 ts 升序排列（允许两端穿插对话）
     if (appExists && cliExists) {
       const appParsed = readSingleTranscript(appTp, 500);
       const cliParsed = readSingleTranscript(cliTp, 500);
       const seen = new Set();
       const merged = [];
-      const pushUnique = (list, originTag) => {
+      let seq = 0;
+      const pushUnique = (list, originTag, originOrder) => {
         for (const m of list) {
           const sig = m.role + '|' + Math.floor((m.ts || 0) / 1000) + '|' + String(m.text || '').slice(0, 80);
           if (seen.has(sig)) continue;
           seen.add(sig);
-          merged.push(Object.assign({}, m, { id: originTag + '_' + m.id, origin: originTag }));
+          merged.push(Object.assign({}, m, {
+            id: originTag + '_' + m.id,
+            origin: originTag,
+            _originOrder: originOrder,
+            _seq: seq++,
+          }));
         }
       };
-      pushUnique(appParsed.messages, 'app');
-      if (appParsed.messages.length > 0 && cliParsed.messages.length > 0) {
-        merged.push({
-          id: 'hist_sep_app_cli',
-          role: 'system',
-          text: '以上为 Antigravity 桌面端历史 · 以下为远程 / CLI 续接记录',
-          ts: cliParsed.messages[0].ts || Date.now(),
-          fromHistory: true,
-        });
-      }
-      pushUnique(cliParsed.messages, 'cli');
-      const totalMessages = appParsed.totalMessages + cliParsed.totalMessages;
-      const sliced = merged.length > maxMsgs ? merged.slice(merged.length - maxMsgs) : merged;
+      pushUnique(appParsed.messages, 'app', 0);
+      pushUnique(cliParsed.messages, 'cli', 1);
+
+      merged.sort((a, b) => {
+        const ta = Number(a.ts) || 0;
+        const tb = Number(b.ts) || 0;
+        if (ta !== tb) return ta - tb;
+        if (a._originOrder !== b._originOrder) return a._originOrder - b._originOrder;
+        const sa = Number(a.stepIndex) || 0;
+        const sb = Number(b.stepIndex) || 0;
+        if (sa !== sb) return sa - sb;
+        return a._seq - b._seq;
+      });
+
+      const cleaned = merged.map((m) => {
+        const copy = Object.assign({}, m);
+        delete copy._originOrder;
+        delete copy._seq;
+        return copy;
+      });
+
+      const totalMessages = cleaned.length;
+      const sliced = totalMessages > maxMsgs ? cleaned.slice(totalMessages - maxMsgs) : cleaned;
       return {
         messages: sliced,
         totalMessages,
-        truncatedCount: Math.max(0, totalMessages - sliced.filter((x) => x.role !== 'system').length),
+        truncatedCount: Math.max(0, totalMessages - sliced.length),
         source: 'merged',
       };
     }
 
     if (cliExists) {
       const parsed = readSingleTranscript(cliTp, maxMsgs);
+      parsed.messages = parsed.messages.map((m) => Object.assign({}, m, { origin: 'cli' }));
       parsed.source = 'cli';
       return parsed;
     }
     if (appExists) {
       const parsed = readSingleTranscript(appTp, maxMsgs);
+      parsed.messages = parsed.messages.map((m) => Object.assign({}, m, { origin: 'app' }));
       parsed.source = 'app';
       return parsed;
     }
@@ -793,9 +813,17 @@ function createAntigravityAdapter(options) {
   function ensureLatestHistoryLoaded(s) {
     if (!s || !s.conversationId || !UUID_RE.test(s.conversationId) || s.status === 'running') return false;
     const loaded = loadTranscriptMessages(s.conversationId, 'merged', DEFAULT_HISTORY_LIMIT);
-    const diskCount = loaded.messages.filter((m) => m.role !== 'system').length;
-    const memCount = (s.messages || []).filter((m) => m.role !== 'system').length;
-    if (diskCount > memCount) {
+    const diskMsgs = loaded.messages.filter((m) => m.role !== 'system');
+    const memMsgs = (s.messages || []).filter((m) => m.role !== 'system');
+    // 若磁盘消息更多，或内存消息尚未按时间有序排列（旧版拼接顺序），自动按时间戳重排恢复
+    let outOfOrder = false;
+    for (let i = 1; i < memMsgs.length; i++) {
+      if ((Number(memMsgs[i].ts) || 0) + 1000 < (Number(memMsgs[i - 1].ts) || 0)) {
+        outOfOrder = true;
+        break;
+      }
+    }
+    if (diskMsgs.length > memMsgs.length || (outOfOrder && diskMsgs.length >= memMsgs.length)) {
       hydrateSessionFromTranscript(s, 'merged');
       persistSessions();
       return true;
@@ -1552,6 +1580,43 @@ ${cards}
           'Cache-Control': 'no-store',
         });
         res.end(readUiHtml());
+        return true;
+      }
+
+      if (p === '/ag/manifest.webmanifest' && req.method === 'GET') {
+        res.__tag = 'ag-pwa';
+        res.writeHead(200, {
+          'Content-Type': 'application/manifest+json; charset=utf-8',
+          'Cache-Control': 'public, max-age=3600',
+        });
+        res.end(JSON.stringify({
+          name: 'Antigravity 远程工作台',
+          short_name: 'AG 工作台',
+          start_url: '/ag',
+          scope: '/',
+          display: 'standalone',
+          background_color: '#0f1219',
+          theme_color: '#151a26',
+          icons: [
+            { src: '/ag/icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any maskable' },
+          ],
+        }));
+        return true;
+      }
+
+      if (p === '/ag/icon.svg' && req.method === 'GET') {
+        res.__tag = 'ag-pwa';
+        res.writeHead(200, {
+          'Content-Type': 'image/svg+xml; charset=utf-8',
+          'Cache-Control': 'public, max-age=86400',
+        });
+        res.end(
+          '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">' +
+          '<rect width="128" height="128" rx="28" fill="#151a26"/>' +
+          '<rect x="8" y="8" width="112" height="112" rx="22" fill="none" stroke="#3563eb" stroke-width="4"/>' +
+          '<path d="M64 26 L98 98 H82 L75 82 H53 L46 98 H30 Z M64 52 L57 69 H71 Z" fill="#7aa2ff"/>' +
+          '</svg>'
+        );
         return true;
       }
 
