@@ -990,3 +990,63 @@ test('T-025: auto-driver converges via dispatch -> worker DONE -> PM GOAL_SATISF
   driver.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('T-025 wave notify API maps roles, skips busy sessions, and handles DSH gracefully', async () => {
+  const { Readable } = require('node:stream');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-notify-'));
+  const projDir = path.join(tmpDir, 'proj');
+  fs.mkdirSync(projDir, { recursive: true });
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      projects: [{ id: 'QA', name: '测试与发行高手', cwd: projDir }],
+    },
+  }));
+
+  const fakeProc = new EventEmitter();
+  fakeProc.stdin = new PassThrough();
+  fakeProc.stdout = new PassThrough();
+  fakeProc.stderr = new PassThrough();
+  fakeProc.killed = false;
+  fakeProc.kill = () => { fakeProc.killed = true; fakeProc.emit('close', 0, null); };
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    disablePersistence: true,
+    disableAutoDriverTimer: true,
+    spawnFn: () => fakeProc,
+  });
+
+  async function callApi(method, url, body) {
+    const req = body !== undefined ? Readable.from([JSON.stringify(body)]) : Readable.from([]);
+    req.method = method;
+    req.url = url;
+    let status = 0;
+    let raw = '';
+    await adapter.handleRequest(req, { writeHead(c) { status = c; }, end(s) { raw += s || ''; } });
+    return { status, json: JSON.parse(raw) };
+  }
+
+  const mapRes = await callApi('GET', '/ag/api/roles/map');
+  assert.equal(mapRes.status, 200);
+  assert.ok(mapRes.json.roles.some((r) => r.roleId === 'QA'));
+  assert.ok(mapRes.json.roles.some((r) => r.roleId === 'FeiTuCart' && r.platform === 'dsh'));
+
+  // 首次波浪唤醒成功
+  const n1 = await callApi('POST', '/ag/api/roles/QA/notify', { ticketId: 'T-20261205-099' });
+  assert.equal(n1.status, 200);
+  assert.equal(n1.json.status, 'notified');
+
+  // 目标仍在运行中，再次唤醒自动跳过防并发冲突
+  const n2 = await callApi('POST', '/ag/api/roles/QA/notify', { ticketId: 'T-20261205-099' });
+  assert.equal(n2.status, 200);
+  assert.equal(n2.json.status, 'skipped-busy');
+
+  // DSH 角色优雅返回手动/Web 提示
+  const nDsh = await callApi('POST', '/ag/api/roles/FeiTuCart/notify', { ticketId: 'T-20261205-024' });
+  assert.equal(nDsh.status, 200);
+  assert.equal(nDsh.json.status, 'dsh-manual-required');
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

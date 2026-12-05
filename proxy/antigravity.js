@@ -2231,6 +2231,99 @@ ${cards}
         return true;
       }
 
+      // 12 角色 -> 会话映射表 & 波浪式唤醒接口（供 notify-role.mjs / 上游 Agent 写完 .md 后调用）
+      if (p === '/ag/api/roles/map' && req.method === 'GET') {
+        res.__tag = 'ag-api';
+        const desktopConvs = listDesktopConversations();
+        const cliConvs = listCliDiskConversations();
+        const projects = getProjects().filter((x) => x.id.toLowerCase() !== 'opengameprj');
+        const map = projects.map((proj) => {
+          let activeSess = null;
+          for (const s of sessions.values()) {
+            if (s.projectId === proj.id && (!activeSess || s.updatedAt > activeSess.updatedAt)) activeSess = s;
+          }
+          const matched = findBestConversationForProject(proj.id, desktopConvs, cliConvs);
+          return {
+            roleId: proj.id,
+            name: proj.name,
+            platform: 'antigravity',
+            cwd: proj.cwd,
+            syncFile: proj.syncFile || '',
+            inboxFile: getInboxDir() ? path.join(getInboxDir(), 'inbox-' + proj.id + '.md') : '',
+            conversationId: (activeSess && activeSess.conversationId) || (matched && matched.id) || proj.defaultConversationId || '',
+            source: (matched && matched.source) || (activeSess && activeSess.originSource) || 'cli',
+            sessionId: activeSess ? activeSess.id : '',
+            busy: Boolean(activeSess && activeSess.status === 'running'),
+          };
+        });
+        if (!map.some((r) => r.roleId === 'FeiTuCart')) {
+          map.push({
+            roleId: 'FeiTuCart',
+            name: '废土狂飙 (DSH)',
+            platform: 'dsh',
+            cwd: '',
+            syncFile: '',
+            inboxFile: getInboxDir() ? path.join(getInboxDir(), 'inbox-FeiTuCart.md') : '',
+            conversationId: '',
+            source: 'dsh',
+            sessionId: '',
+            busy: false,
+          });
+        }
+        sendJson(res, 200, { roles: map, total: map.length });
+        return true;
+      }
+
+      const roleNotifyMatch = /^\/ag\/api\/roles\/([A-Za-z0-9_-]+)\/notify$/.exec(p);
+      if (roleNotifyMatch && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const roleId = roleNotifyMatch[1];
+        const body = await readJsonBody(req);
+        const targetMd = String((body && body.targetMd) || ('SimpleFileBrain/Agent_Inbox/inbox-' + roleId + '.md')).trim();
+        const ticketHint = body && body.ticketId ? ('（重点工单：' + String(body.ticketId).trim() + '）') : '';
+        const wakePrompt = String((body && body.prompt) || '').trim() ||
+          ('【波浪协作唤醒】请你立刻阅读 `' + targetMd + '`' + ticketHint + '，按其中最新 [DISPATCHED] 工单优先级顺序开工；完成后更新你的 Human_AI_Sync_Info 同步档案、回写收件箱为 [DONE] 并通知 inbox-PM.md。');
+
+        if (roleId === 'FeiTuCart') {
+          sendJson(res, 200, {
+            ok: true,
+            status: 'dsh-manual-required',
+            platform: 'dsh',
+            roleId,
+            targetMd,
+            wakePrompt,
+          });
+          return true;
+        }
+
+        const { targetProj, targetSession } = resolveOrCreateRoleSession(roleId);
+        if (targetSession.status === 'running') {
+          sendJson(res, 200, {
+            ok: true,
+            status: 'skipped-busy',
+            roleId,
+            name: targetProj.name,
+            sessionId: targetSession.id,
+            conversationId: targetSession.conversationId || '',
+            reason: '目标角色正在执行中，已跳过重复唤醒以防并发冲突',
+          });
+          return true;
+        }
+
+        sendUserMessage(targetSession, wakePrompt);
+        sendJson(res, 200, {
+          ok: true,
+          status: 'notified',
+          platform: 'antigravity',
+          roleId,
+          name: targetProj.name,
+          sessionId: targetSession.id,
+          conversationId: targetSession.conversationId || '',
+          targetMd,
+        });
+        return true;
+      }
+
       // 跨 Agent 文件消息总线 API
       if (p === '/ag/api/bus/tickets' && req.method === 'GET') {
         res.__tag = 'ag-api';
