@@ -3,9 +3,14 @@
 /**
  * notify-role.mjs — 标准化波浪协作通知脚本（写 .md → 唤醒目标 Agent 读 .md，支持 12 角色与 AG/DSH）。
  *
+ * v0.0.4.2 增强：
+ * - 自动检测桌面端（source: "app"）会话是否已同步进 antigravity-cli，未同步时自动只读导入 .db（不触碰桌面原库）；
+ * - 自动附带 config.json 中配置的 --add-dir（如 openGamePrj / F:\Assets），确保跨仓读取零阻碍；
+ * - --dry-run 完整输出 needsDesktopImport 与 --add-dir 参数，不做任何磁盘写入。
+ *
  * 用法：
  *   node proxy/notify-role.mjs --map
- *   node proxy/notify-role.mjs --to PM --ticket T-20261205-026 [--md SimpleFileBrain/Agent_Inbox/inbox-PM.md] [--async] [--dry-run]
+ *   node proxy/notify-role.mjs --to PM --ticket T-20261205-028 [--md SimpleFileBrain/Agent_Inbox/inbox-PM.md] [--async] [--dry-run]
  */
 
 import { spawn } from 'node:child_process';
@@ -37,7 +42,11 @@ function parseArgs(argv) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const adapter = createAntigravityAdapter({ disablePersistence: true, disableAutoDriverTimer: true });
+  const adapter = createAntigravityAdapter({
+    disablePersistence: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+  });
 
   try {
     let mapJson = '';
@@ -117,9 +126,23 @@ async function main() {
       } catch (e) {}
     }
 
+    const cliDbPath = path.join(adapter._internal.cliDataDir, 'conversations', role.conversationId + '.db');
+    const desktopDbPath = path.join(adapter._internal.desktopDataDir, 'conversations', role.conversationId + '.db');
+    const needsDesktopImport = !fs.existsSync(cliDbPath) && fs.existsSync(desktopDbPath);
+
+    const cwd = role.cwd && fs.existsSync(role.cwd) ? role.cwd : process.cwd();
+    const cwdNorm = path.resolve(cwd).toLowerCase();
+    const extraDirs = adapter._internal.getExtraDirs ? adapter._internal.getExtraDirs() : [];
+
     const agyArgs = ['--resume', role.conversationId];
     if (args.mode === 'bypass') agyArgs.push('--dangerously-skip-permissions');
     else agyArgs.push('--mode', args.mode || 'auto');
+    for (const d of extraDirs) {
+      if (!d) continue;
+      const resolved = path.resolve(String(d));
+      if (resolved.toLowerCase() === cwdNorm) continue;
+      agyArgs.push('--add-dir', resolved);
+    }
     agyArgs.push('-p', wakePrompt);
 
     if (args.dryRun) {
@@ -128,6 +151,8 @@ async function main() {
         roleId: role.roleId,
         conversationId: role.conversationId,
         source: role.source,
+        needsDesktopImport,
+        cwd,
         targetMd,
         command: 'agy',
         args: agyArgs,
@@ -135,9 +160,13 @@ async function main() {
       return;
     }
 
-    const cleanEnv = buildCleanAgyEnv(process.env);
-    const cwd = role.cwd && fs.existsSync(role.cwd) ? role.cwd : process.cwd();
+    let desktopImported = false;
+    if (needsDesktopImport) {
+      const imp = adapter._internal.importDesktopConversationToCli(role.conversationId, false);
+      desktopImported = Boolean(imp && imp.imported);
+    }
 
+    const cleanEnv = buildCleanAgyEnv(process.env);
     if (args.asyncMode) {
       const child = spawn('agy', agyArgs, { cwd, env: cleanEnv, detached: true, stdio: 'ignore', windowsHide: true });
       child.unref();
@@ -145,6 +174,7 @@ async function main() {
         status: 'notified-async',
         roleId: role.roleId,
         conversationId: role.conversationId,
+        desktopImported,
         pid: child.pid,
         targetMd,
       }, null, 2) + '\n');
@@ -160,6 +190,7 @@ async function main() {
       status: 'notified-completed',
       roleId: role.roleId,
       conversationId: role.conversationId,
+      desktopImported,
       targetMd,
     }, null, 2) + '\n');
   } finally {

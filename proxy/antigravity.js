@@ -1831,6 +1831,8 @@ function createAntigravityAdapter(options) {
     rootDir: opts.rootDir || ROOT_DIR,
     logFile: opts.autoDriverLogFile,
     disableTimer: Boolean(opts.disableAutoDriverTimer),
+    disableCommandWatcher: Boolean(opts.disableAutoDriverCmdWatcher),
+    cmdPollMs: opts.autoDriverCmdPollMs,
     deferFirstTick: Boolean(opts.deferAutoDriverFirstTick),
   });
 
@@ -1935,6 +1937,16 @@ h2{font-size:13px;letter-spacing:.04em;color:#7aa2ff;margin:20px 0 10px;text-tra
           <option value="night">🌙 夜班托管（PM 自主拍板写日志）</option>
         </select>
       </label>
+      <label>优先级作用域
+        <select class="driver-sel" id="adPriorityFilter">
+          <option value="ALL">ALL（全部优先级）</option>
+          <option value="P0_ONLY">P0_ONLY（仅跑 P0 紧急）</option>
+          <option value="P0_P1">P0_P1（仅跑 P0 + P1）</option>
+        </select>
+      </label>
+      <label>限定工单白名单（可选）
+        <input class="driver-input" id="adTicketIds" type="text" placeholder="如 T-20261205-021">
+      </label>
       <label>总唤醒上限
         <input class="driver-input" id="adMaxTotal" type="number" min="1" max="20" value="8">
       </label>
@@ -1980,6 +1992,8 @@ ${cards}
   var elLogs = document.getElementById('adLogs');
   var elMission = document.getElementById('adMission');
   var elMode = document.getElementById('adMode');
+  var elPriorityFilter = document.getElementById('adPriorityFilter');
+  var elTicketIds = document.getElementById('adTicketIds');
   var elMaxTotal = document.getElementById('adMaxTotal');
   var elMaxRetry = document.getElementById('adMaxRetry');
   var elMaxConc = document.getElementById('adMaxConc');
@@ -2023,7 +2037,10 @@ ${cards}
     }
 
     var activeNames = (st.activeDispatches || []).map(function(a){return a.roleId + (a.ticketId ? '('+a.ticketId+')' : '');}).join(', ');
-    elMeta.textContent = '唤醒 ' + (cnt.totalDispatches || 0) + '/' + (lim.maxTotalDispatches || 8) +
+    var sc = st.scope || {};
+    var scopeDesc = (sc.ticketIds && sc.ticketIds.length) ? ('白名单[' + sc.ticketIds.join(',') + ']') : ('范围=' + (sc.priorityFilter || 'ALL'));
+    elMeta.textContent = (st.runId ? ('[' + st.runId + ' · ' + (st.initiator || 'HUMAN') + '] ') : '') +
+      scopeDesc + ' · 唤醒 ' + (cnt.totalDispatches || 0) + '/' + (lim.maxTotalDispatches || 8) +
       ' · 连续异常 ' + (cnt.consecutiveFailures || 0) + '/' + (lim.maxConsecutiveFailures || 2) +
       (activeNames ? (' · 运行中: ' + activeNames) : '') +
       (st.mission ? (' · 目标: ' + st.mission) : '');
@@ -2053,9 +2070,13 @@ ${cards}
   }
   elStart.addEventListener('click',function(){
     elStart.disabled = true;
+    var rawIds = (elTicketIds.value || '').trim();
     api('POST','/ag/api/auto-driver/start',{
+      initiator: 'HUMAN',
       mission: elMission.value.trim(),
       mode: elMode.value,
+      priorityFilter: elPriorityFilter.value || 'ALL',
+      ticketIds: rawIds ? rawIds.split(/[\s,]+/).filter(Boolean) : [],
       maxTotalDispatches: Number(elMaxTotal.value)||8,
       maxRetriesPerTicket: Number(elMaxRetry.value)||2,
       maxConcurrency: Number(elMaxConc.value)||1
@@ -2214,6 +2235,12 @@ ${cards}
         res.__tag = 'ag-api';
         const body = await readJsonBody(req);
         sendJson(res, 200, autoDriver.applySignal(body || {}));
+        return true;
+      }
+      if (p === '/ag/api/auto-driver/add-tickets' && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const body = await readJsonBody(req);
+        sendJson(res, 200, autoDriver.addTicketsToScope(body || {}));
         return true;
       }
       if (p === '/ag/api/auto-driver/tick' && req.method === 'POST') {
@@ -2867,6 +2894,9 @@ ${cards}
     _internal: {
       sessions,
       autoDriver,
+      cliDataDir,
+      desktopDataDir,
+      getExtraDirs,
       handleStreamEvent,
       createSession,
       sendUserMessage,

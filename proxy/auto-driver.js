@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const bus = require('./bus');
 
 const DEFAULT_POLL_MS = 12000;
+const DEFAULT_CMD_POLL_MS = 2500;
 const DEFAULT_MAX_RETRIES_PER_TICKET = 2;
 const DEFAULT_MAX_TOTAL_DISPATCHES = 8;
 const DEFAULT_MAX_CONCURRENCY = 1;
@@ -13,6 +14,11 @@ const DEFAULT_MAX_CONSECUTIVE_FAILURES = 2;
 
 const ACTIVE_STATES = new Set(['RUNNING']);
 const TERMINAL_STATES = new Set(['IDLE', 'GOAL_SATISFIED', 'PAUSED_WAITING_HUMAN', 'STOPPED_BY_HUMAN', 'FUSE_TRIPPED', 'REDLINE_STOP']);
+const VALID_PRIORITY_FILTERS = new Set(['ALL', 'P0_ONLY', 'P0_P1']);
+
+function escapeRegExp(s) {
+  return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 function formatDateYmd(ms) {
   const d = new Date(ms || Date.now());
@@ -104,6 +110,48 @@ function clampInt(val, defVal, minVal, maxVal) {
   return Math.max(minVal, Math.min(maxVal, n));
 }
 
+function normalizeStringList(input) {
+  if (!input) return [];
+  const rawList = Array.isArray(input) ? input : String(input).split(/[,\s]+/);
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    const clean = String(item || '').trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+function normalizePriorityFilter(val) {
+  const up = String(val || 'ALL').trim().toUpperCase();
+  return VALID_PRIORITY_FILTERS.has(up) ? up : 'ALL';
+}
+
+function ticketMatchesScope(ticket, scope) {
+  const sc = scope || {};
+  const ticketIds = Array.isArray(sc.ticketIds) ? sc.ticketIds : [];
+  const roles = Array.isArray(sc.roles) ? sc.roles : [];
+  const priFilter = normalizePriorityFilter(sc.priorityFilter);
+
+  if (ticketIds.length > 0) {
+    return ticketIds.includes(ticket.id);
+  }
+  const roleId = ticket.to || ticket.inboxRole;
+  if (roles.length > 0 && !roles.includes(roleId)) {
+    return false;
+  }
+  if (priFilter === 'P0_ONLY' && ticket.priority !== 'P0') {
+    return false;
+  }
+  if (priFilter === 'P0_P1' && ticket.priority !== 'P0' && ticket.priority !== 'P1') {
+    return false;
+  }
+  return true;
+}
+
 function createAutoDriver(deps) {
   const getInboxDir = deps.getInboxDir;
   const getProjects = deps.getProjects;
@@ -114,16 +162,27 @@ function createAutoDriver(deps) {
   const log = deps.log || (() => {});
   const rootDir = deps.rootDir || path.resolve(__dirname, '..');
   const logFile = deps.logFile || path.join(rootDir, 'tmp', 'auto-driver-log.jsonl');
+  const cmdPollMs = clampInt(deps.cmdPollMs, DEFAULT_CMD_POLL_MS, 500, 15000);
 
   let pollTimer = null;
+  let cmdTimer = null;
   let ticking = false;
+  let processingCmd = false;
   let needsPmReview = false;
   let lastReviewHint = '';
+  let lastDispatchKind = '';
+  let dispatchedWorkerRoles = new Set();
 
   function getStateFile() {
     const inboxDir = getInboxDir();
     if (!inboxDir) return path.join(rootDir, 'tmp', 'auto-driver-state.json');
     return path.join(inboxDir, 'auto-driver-state.json');
+  }
+
+  function getCommandFile() {
+    const inboxDir = getInboxDir();
+    if (!inboxDir) return path.join(rootDir, 'tmp', 'auto-driver-command.json');
+    return path.join(inboxDir, 'auto-driver-command.json');
   }
 
   function makeInitialState() {
@@ -132,9 +191,15 @@ function createAutoDriver(deps) {
     return {
       runId: '',
       status: 'IDLE',
+      initiator: 'HUMAN',
       mission: '',
       mode: 'auto',
       effectiveMode: resolveEffectiveMode('auto', now),
+      scope: {
+        priorityFilter: 'ALL',
+        ticketIds: [],
+        roles: [],
+      },
       startedAt: 0,
       updatedAt: now,
       stoppedAt: 0,
@@ -166,16 +231,17 @@ function createAutoDriver(deps) {
   function loadPersistedState() {
     const disk = readJsonFileSafe(getStateFile());
     if (!disk || typeof disk !== 'object') return;
-    // 服务重启时，之前若处于 RUNNING 则自动落为 STOPPED_BY_HUMAN（需人类重新启动，避免重启误跑）
     const prevStatus = String(disk.status || 'IDLE');
-    state = Object.assign(makeInitialState(), disk, {
-      limits: Object.assign(makeInitialState().limits, disk.limits || {}),
-      counters: Object.assign(makeInitialState().counters, disk.counters || {}),
+    const base = makeInitialState();
+    state = Object.assign(base, disk, {
+      scope: Object.assign(base.scope, disk.scope || {}),
+      limits: Object.assign(base.limits, disk.limits || {}),
+      counters: Object.assign(base.counters, disk.counters || {}),
       activeDispatches: [],
     });
     if (prevStatus === 'RUNNING') {
       state.status = 'STOPPED_BY_HUMAN';
-      state.stopReason = '服务重启，已自动安全暂停，等待人类按需重新启动';
+      state.stopReason = '服务重启，已自动安全暂停，等待 PM 或人类按需重新启动';
       state.stoppedAt = nowFn();
       persistState();
     }
@@ -226,6 +292,7 @@ function createAutoDriver(deps) {
     if (pmSummary) state.pmSummary = pmSummary;
     state.humanNotice = notice || reason || '';
     needsPmReview = false;
+    lastReviewHint = '';
     persistState();
     appendAudit('STOP', { status: newStatus, reason: state.stopReason });
     log('[auto-driver] stopped -> ' + newStatus + ': ' + state.stopReason);
@@ -237,7 +304,7 @@ function createAutoDriver(deps) {
         '【当前模式：🌙 夜班托管模式（22:00 - 10:00 / 手动夜班）】',
         '- 遇到非红线需求歧义或方案二选一时，由 PM 自主权衡拍板并直接置 `[DISPATCHED]` 继续推进。',
         '- 每次自主拍板必须追加写入 `' + nightLogPath + '`（严格三段格式：`问题描述` / `分析过程` / `决定`），供晨间人类复核。',
-        '- 绝不可越过的红线（触发即在 `SimpleFileBrain/Agent_Inbox/auto-driver-state.json` 写入 `"status": "REDLINE_STOP"` 并说明原因）：1）`git push --force` 或改写公开仓库历史；2）物理硬删文件（仅可移入 `.trash/`）；3）引入未授权付费凭据、改动敏感 `.env` 或放行商业/GPL 合规违禁内容。',
+        '- 绝不可越过的红线（触发即执行 `node H:\\Works\\dsh-remote\\proxy\\auto-driver-cli.mjs signal --run ' + state.runId + ' --status REDLINE_STOP --summary "<原因>"`）：1）`git push --force` 或改写公开仓库历史；2）物理硬删文件（仅可移入 `.trash/`）；3）引入未授权付费凭据、改动敏感 `.env` 或放行商业/GPL 合规违禁内容。',
       ].join('\n');
     }
     return [
@@ -248,10 +315,23 @@ function createAutoDriver(deps) {
 
   function buildPmStopProtocolBlock() {
     return [
-      '【有界自治停机协议】',
-      '- 若你评估本轮目标已基本达标满意、全部验收闭环，请立即在 `SimpleFileBrain/Agent_Inbox/auto-driver-state.json` 中将 `"status"` 设为 `"GOAL_SATISFIED"` 并填写 `"pmSummary"` 一页纸总结（或在 `inbox-PM.md` 写明 `STOP: GOAL_SATISFIED`），调度器将立即优雅停机并通知人类查看，绝不空转。',
+      '【有界自治闭环与停机协议（强绑定本轮 runId：`' + state.runId + '`）】',
+      '- **追加下一波子单（如派 QA 复测或退修）**：先写好对应 `inbox-*.md` 为 `[DISPATCHED]`，再执行：',
+      '  `node H:\\Works\\dsh-remote\\proxy\\auto-driver-cli.mjs add --run ' + state.runId + ' --tickets <新工单ID>`',
+      '- **满意收口停机**：若评估本轮目标已达标满意、全部验收闭环，请执行：',
+      '  `node H:\\Works\\dsh-remote\\proxy\\auto-driver-cli.mjs signal --run ' + state.runId + ' --status GOAL_SATISFIED --summary "<一页纸总结>"`',
+      '  （或在对应工单 `reply` 中写入 `STOP[' + state.runId + ']: GOAL_SATISFIED`），调度器将立即优雅停机并通知人类查看。',
       '- Git 提交/推送仍由 PM 单口统一把关，执行角色只管开发与自测。',
     ].join('\n');
+  }
+
+  function formatScopeSummary() {
+    const sc = state.scope || {};
+    const parts = [];
+    if (sc.ticketIds && sc.ticketIds.length) parts.push('限定工单=[' + sc.ticketIds.join(', ') + ']');
+    if (sc.roles && sc.roles.length) parts.push('限定角色=[' + sc.roles.join(', ') + ']');
+    parts.push('优先级过滤=' + (sc.priorityFilter || 'ALL'));
+    return parts.join(' · ');
   }
 
   function buildMissionInitPrompt() {
@@ -260,15 +340,16 @@ function createAutoDriver(deps) {
     return [
       '【有界自治驱动启动 — PM 首轮统筹】',
       '- **本轮驱动 ID**：`' + state.runId + '`',
-      '- **人类目标（Mission）**：' + (state.mission || '巡检当前所有已派发工单并推进闭环验收'),
+      '- **发起方**：' + state.initiator + ' · **作用域**：' + formatScopeSummary(),
+      '- **目标（Mission）**：' + (state.mission || '巡检当前作用域内已派发工单并推进闭环验收'),
       '- **安全上限**：单单最多自动返工 `' + state.limits.maxRetriesPerTicket + '` 轮；整轮总唤醒上限 `' + state.limits.maxTotalDispatches + '` 次。',
       '',
       buildNightPolicyBlock(eff, nightRel),
       '',
       '请你作为 PM 立即评估该目标：',
       '1. 检查 `SimpleFileBrain/Agent_Inbox/` 现有工单与各角色同步档案；',
-      '2. 若需执行角色开工/修复/测试，直接往对应 `inbox-<RoleId>.md` 写入或更新 `[DISPATCHED]` 工单，调度器将在下个轮询周期自动唤醒空闲角色执行；',
-      '3. 若目标已经达成、无需继续派单，按下方停机协议标记 `GOAL_SATISFIED`。',
+      '2. 若需执行角色开工/修复/测试，直接往对应 `inbox-<RoleId>.md` 写入 `[DISPATCHED]`（若作用域限定了 `ticketIds`，同时执行 `auto-driver-cli.mjs add` 纳入本轮作用域）；',
+      '3. 若目标已经达成、无需继续派单，按下方停机协议发送 `GOAL_SATISFIED`。',
       '',
       buildPmStopProtocolBlock(),
     ].join('\n');
@@ -281,18 +362,19 @@ function createAutoDriver(deps) {
     const otherLines = (pendingOtherTickets || []).map((t) => '  - `' + t.id + '`（to ' + t.to + '）: ' + t.title).join('\n');
     return [
       '【有界自治驱动 — PM 阶段验收与下轮决策】',
-      '- **本轮目标（Mission）**：' + (state.mission || '推进既有工单验收闭环'),
+      '- **本轮驱动 ID**：`' + state.runId + '` · **作用域**：' + formatScopeSummary(),
+      '- **本轮目标（Mission）**：' + (state.mission || '推进作用域内工单验收闭环'),
       '- **触发原因**：' + (reasonHint || '执行角色已回报完工或存在待裁决工单'),
       pmLines ? ('- **inbox-PM.md 待验收工单**：\n' + pmLines) : '',
-      otherLines ? ('- **待拍板 [PENDING] 工单**：\n' + otherLines) : '',
+      otherLines ? ('- **作用域内待拍板 [PENDING] 工单**：\n' + otherLines) : '',
       '',
       buildNightPolicyBlock(eff, nightRel),
       '',
       '请执行以下评估动作：',
-      '1. 复核刚完工角色的输出、测试与同步档案（必要时派发 `QA` 做独立复测）；',
-      '2. 若未达标或仍有下一环，直接更新对应收件箱为 `[DISPATCHED]` 进入下一轮；',
+      '1. 复核刚完工角色的输出、测试与同步档案（必要时派发 `QA` 做独立复测，并用 `auto-driver-cli.mjs add` 将新工单加入本轮作用域）；',
+      '2. 若未达标或仍有下一环，更新对应收件箱为 `[DISPATCHED]` 进入下一波；',
       '3. 统一把关需提交的仓库 Git commit/push；',
-      '4. 若本轮目标已达标满意且队列清空，按下方停机协议标记 `GOAL_SATISFIED` 优雅停机并输出一页纸战报。',
+      '4. 若本轮目标已达标满意且队列清空，按下方协议发送 `GOAL_SATISFIED` 优雅停机并输出一页纸战报。',
       '',
       buildPmStopProtocolBlock(),
     ].filter(Boolean).join('\n');
@@ -304,22 +386,24 @@ function createAutoDriver(deps) {
       bus.buildDispatchPrompt(ticket, inboxDisplay),
       '',
       '【有界自治模式附加约束】',
-      '- 本任务由「有界自治驱动器」自动唤醒（轮次 ID：`' + state.runId + '`）。',
+      '- 本任务由「有界自治驱动器」自动唤醒（驱动 ID：`' + state.runId + '`）。',
       '- 专注完成本工单开发/测试与自检；**不要直接执行跨仓 git commit/push**（由 PM 单口统一提交把关，避免 `.git/index.lock` 竞争）。',
-      '- 完工后请务必将本工单改为 `[DONE]` 并填好 `reply`，如有验收汇报请投递一条 `[PENDING]` 至 `SimpleFileBrain/Agent_Inbox/inbox-PM.md` 供 PM/QA 复核。',
+      '- 完工后请务必将本工单改为 `[DONE]` 并填好 `reply`，并向 `SimpleFileBrain/Agent_Inbox/inbox-PM.md` 投递一条 `[PENDING]` 验收汇报单，驱动器会立即优先回唤 PM 验收。',
     ].join('\n');
   }
 
+  // 停机信号强绑定当前 state.runId，绝不扫描历史工单 detail 说明文本，彻底根除 2ms 历史文本误停 Bug
   function checkExternalStopSignal(allTickets) {
+    if (!state.runId) return false;
     const disk = readJsonFileSafe(getStateFile());
-    if (disk && typeof disk === 'object') {
+    if (disk && typeof disk === 'object' && String(disk.runId || '') === state.runId) {
       const diskStatus = String(disk.status || '').toUpperCase();
       const diskSignal = String(disk.signal || '').toUpperCase();
       const pmSummary = typeof disk.pmSummary === 'string' ? disk.pmSummary.trim() : '';
       if (diskStatus === 'GOAL_SATISFIED' || diskSignal === 'GOAL_SATISFIED') {
         transitionStop(
           'GOAL_SATISFIED',
-          'PM 已标记 GOAL_SATISFIED（本轮目标达标满意）',
+          'PM 已标记 GOAL_SATISFIED（runId=' + state.runId + '）',
           '🎉 PM 判定本轮目标已达标满意并优雅停机，请查看战报并验收！',
           pmSummary || state.pmSummary
         );
@@ -336,21 +420,59 @@ function createAutoDriver(deps) {
       }
     }
 
-    // 也兼容 PM 在 inbox-PM.md 中写入 STOP: GOAL_SATISFIED 标记
+    // 仅扫描 inbox-PM.md 工单的 reply 字段，且必须精确携带当前 runId：STOP[<runId>]: GOAL_SATISFIED|REDLINE_STOP
+    const scopedStopRe = new RegExp('STOP\\[' + escapeRegExp(state.runId) + '\\]\\s*:\\s*(GOAL_SATISFIED|REDLINE_STOP)', 'i');
     const pmTickets = (allTickets || []).filter((t) => (t.to === 'PM' || t.inboxRole === 'PM'));
     for (const t of pmTickets) {
-      const text = (t.reply || '') + '\n' + (t.detail || '');
-      if (/\bSTOP\s*:\s*GOAL_SATISFIED\b/i.test(text) && t.status === 'DONE') {
+      const replyOnly = String(t.reply || '');
+      const m = scopedStopRe.exec(replyOnly);
+      if (m) {
+        const sig = m[1].toUpperCase();
+        if (sig === 'REDLINE_STOP') {
+          transitionStop(
+            'REDLINE_STOP',
+            'PM 在工单 ' + t.id + ' 回执触发红线强停（' + state.runId + '）',
+            '🚨 红线强停（' + t.id + '）：' + replyOnly,
+            replyOnly
+          );
+          return true;
+        }
         transitionStop(
           'GOAL_SATISFIED',
-          'PM 在工单 ' + t.id + ' 中写入 STOP: GOAL_SATISFIED',
+          'PM 在工单 ' + t.id + ' 回执写入 STOP[' + state.runId + ']: GOAL_SATISFIED',
           '🎉 PM 判定目标已达标（' + t.id + '），自治驱动已温和停机，请人类验收！',
-          t.reply || t.title
+          replyOnly
         );
         return true;
       }
     }
     return false;
+  }
+
+  function isMissionRelevantPmTicket(t) {
+    if (!t || (t.status !== 'PENDING' && t.status !== 'DISPATCHED')) return false;
+    if (t.to !== 'PM' && t.inboxRole !== 'PM') return false;
+
+    const sc = state.scope || {};
+    const scopedIds = Array.isArray(sc.ticketIds) ? sc.ticketIds : [];
+    const scopedRoles = Array.isArray(sc.roles) ? sc.roles : [];
+    const priFilter = normalizePriorityFilter(sc.priorityFilter);
+
+    // 只要是本轮我们派过活的角色发来的验收单，一定相关
+    if (t.from && dispatchedWorkerRoles.has(t.from)) return true;
+
+    if (scopedIds.length > 0) {
+      if (scopedIds.includes(t.id)) return true;
+      const hay = (t.title || '') + ' ' + (t.detail || '') + ' ' + (t.ref || '');
+      if (scopedIds.some((id) => hay.includes(id))) return true;
+      return false;
+    }
+    if (scopedRoles.length > 0 && t.from && !scopedRoles.includes(t.from)) {
+      return false;
+    }
+    if (priFilter === 'P0_ONLY' && t.priority !== 'P0') return false;
+    if (priFilter === 'P0_P1' && t.priority !== 'P0' && t.priority !== 'P1') return false;
+    return true;
   }
 
   function reconcileActiveDispatches(allTickets) {
@@ -375,7 +497,7 @@ function createAutoDriver(deps) {
         if (done) {
           state.counters.consecutiveFailures = 0;
           needsPmReview = true;
-          lastReviewHint = '角色 ' + item.roleId + ' 已完成工单 ' + item.ticketId + '（[DONE]），请验收评估';
+          lastReviewHint = '角色 ' + item.roleId + ' 已完成工单 ' + item.ticketId + '（[DONE]），请立刻验收并决定下一波动作';
           appendAudit('WORKER_DONE', {
             role: item.roleId,
             ticketId: item.ticketId,
@@ -393,7 +515,6 @@ function createAutoDriver(deps) {
           });
         }
       } else {
-        // PM 轮次结束
         if (sessError) {
           state.counters.consecutiveFailures = (state.counters.consecutiveFailures || 0) + 1;
           appendAudit('PM_ERROR', { role: 'PM', durationMs, status: 'ERROR' });
@@ -410,9 +531,13 @@ function createAutoDriver(deps) {
     const res = dispatchRolePrompt({ roleId, prompt, ticketId: ticketId || '' });
     state.counters.totalDispatches = (state.counters.totalDispatches || 0) + 1;
     state.counters.round = (state.counters.round || 0) + 1;
-    if (kind === 'worker' && ticketId) {
-      state.counters.ticketAttempts[ticketId] = (state.counters.ticketAttempts[ticketId] || 0) + 1;
-    } else if (kind === 'pm_review') {
+    lastDispatchKind = kind;
+    if (kind === 'worker') {
+      dispatchedWorkerRoles.add(roleId);
+      if (ticketId) {
+        state.counters.ticketAttempts[ticketId] = (state.counters.ticketAttempts[ticketId] || 0) + 1;
+      }
+    } else if (kind === 'pm_review' || kind === 'pm_final') {
       state.counters.pmReviewDispatches = (state.counters.pmReviewDispatches || 0) + 1;
     }
     state.activeDispatches.push({
@@ -432,6 +557,41 @@ function createAutoDriver(deps) {
     persistState();
   }
 
+  function addTicketsToScope(params) {
+    const p = params || {};
+    if (!ACTIVE_STATES.has(state.status)) {
+      const err = new Error('当前无运行中的自治驱动（状态=' + state.status + '），无法追加作用域工单');
+      err.statusCode = 409;
+      throw err;
+    }
+    if (p.runId && String(p.runId) !== state.runId) {
+      const err = new Error('runId 不匹配（期望 ' + state.runId + '，收到 ' + p.runId + '）');
+      err.statusCode = 409;
+      throw err;
+    }
+    const newTickets = normalizeStringList(p.ticketIds || p.tickets);
+    const newRoles = normalizeStringList(p.roles);
+    if (!newTickets.length && !newRoles.length) {
+      throw new Error('请提供至少一个 ticketIds 或 roles');
+    }
+    for (const tid of newTickets) {
+      if (!state.scope.ticketIds.includes(tid)) state.scope.ticketIds.push(tid);
+    }
+    for (const r of newRoles) {
+      if (!state.scope.roles.includes(r)) state.scope.roles.push(r);
+    }
+    if (p.priorityFilter) {
+      state.scope.priorityFilter = normalizePriorityFilter(p.priorityFilter);
+    }
+    appendAudit('ADD_TICKETS', {
+      addedTickets: newTickets,
+      addedRoles: newRoles,
+      scope: state.scope,
+    });
+    persistState();
+    return getStatus();
+  }
+
   function tick() {
     if (ticking || !ACTIVE_STATES.has(state.status)) return state;
     ticking = true;
@@ -444,7 +604,7 @@ function createAutoDriver(deps) {
       const listed = bus.listAllTickets(inboxDir);
       const allTickets = listed.tickets || [];
 
-      // 1. 先检查 PM 外部停机信号（GOAL_SATISFIED / REDLINE_STOP）
+      // 1. 检查强绑定 runId 的外部停机信号（GOAL_SATISFIED / REDLINE_STOP）
       if (checkExternalStopSignal(allTickets)) {
         return state;
       }
@@ -452,7 +612,7 @@ function createAutoDriver(deps) {
       // 2. 结算已结束的运行中会话
       reconcileActiveDispatches(allTickets);
 
-      // 结算后再复查一次停机信号（可能刚结束的正是 PM 写入了 GOAL_SATISFIED）
+      // 结算后再复查一次停机信号
       if (checkExternalStopSignal(allTickets)) {
         return state;
       }
@@ -488,8 +648,9 @@ function createAutoDriver(deps) {
       const activeRoles = new Set(state.activeDispatches.map((d) => d.roleId));
       const activeCwds = new Set(state.activeDispatches.map((d) => String(d.cwd || '').toLowerCase()).filter(Boolean));
 
-      // 5. 若有明确 Mission 且首轮尚未唤醒 PM，先唤醒 PM 拆解/校准任务
-      if (state.counters.totalDispatches === 0 && state.mission) {
+      // 5. 若由人类发起且有明确 Mission 且首轮尚未唤醒 PM，先唤醒 PM 拆解任务；
+      //    若由 PM 自己发起（initiator === 'PM'），跳过首轮自我回唤，第 1 轮直接唤醒目标工人开工！
+      if (state.counters.totalDispatches === 0 && state.mission && state.initiator !== 'PM') {
         try {
           dispatchNow('PM', buildMissionInitPrompt(), 'pm_init', '');
         } catch (e) {
@@ -500,22 +661,54 @@ function createAutoDriver(deps) {
         return state;
       }
 
-      // 6. 优先派发执行角色（非 PM、非 DSH FeiTuCart）的 [DISPATCHED] 工单
+      const pendingPm = allTickets.filter(isMissionRelevantPmTicket);
+      const pendingOther = allTickets.filter((t) => {
+        if (t.status !== 'PENDING') return false;
+        const r = t.to || t.inboxRole;
+        if (!r || r === 'PM') return false;
+        return ticketMatchesScope(t, state.scope);
+      });
+
+      // 6. 【反转高优闭环】只要有工人刚完工（needsPmReview）或 inbox-PM.md 存在当前 Mission 相关待验收单，
+      //    在无活跃子任务时立刻优先回唤 PM 验收，绝不跳过 PM 跑无关工单！
+      if (
+        state.activeDispatches.length === 0 &&
+        (needsPmReview || pendingPm.length > 0) &&
+        state.counters.totalDispatches < state.limits.maxTotalDispatches
+      ) {
+        const hint = lastReviewHint || ('发现 ' + pendingPm.length + ' 条与本轮目标相关的 PM 待验收工单');
+        needsPmReview = false;
+        lastReviewHint = '';
+        try {
+          dispatchNow(
+            'PM',
+            buildPmReviewPrompt(pendingPm, state.effectiveMode === 'night' ? pendingOther : [], hint),
+            'pm_review',
+            pendingPm[0] ? pendingPm[0].id : ''
+          );
+        } catch (e) {
+          state.counters.consecutiveFailures++;
+          appendAudit('DISPATCH_ERROR', { role: 'PM', reason: e.message });
+          persistState();
+        }
+        return state;
+      }
+
+      // 7. 派发作用域内的 [DISPATCHED] 执行角色工单（非 PM、非 DSH FeiTuCart）
       const workerTickets = allTickets.filter((t) => {
         if (t.status !== 'DISPATCHED') return false;
         const roleId = t.to || t.inboxRole;
         if (!roleId || roleId === 'PM' || roleId === 'FeiTuCart') return false;
         if (!projMap.has(roleId)) return false;
+        if (!ticketMatchesScope(t, state.scope)) return false;
         if (activeRoles.has(roleId)) return false;
         const attempts = state.counters.ticketAttempts[t.id] || 0;
         if (attempts >= state.limits.maxRetriesPerTicket) return false;
         const cwdLow = String(projMap.get(roleId).cwd || '').toLowerCase();
-        // 同一独立业务代码仓绝不并发双写（根目录中台角色已通过 activeRoles 互斥，且默认 maxConcurrency=1）
         if (cwdLow && activeCwds.has(cwdLow)) return false;
         return true;
       });
 
-      // 按优先级 P0 > P1 > P2 > P3 排序
       const priRank = { P0: 0, P1: 1, P2: 2, P3: 3 };
       workerTickets.sort((a, b) => (priRank[a.priority] ?? 9) - (priRank[b.priority] ?? 9));
 
@@ -532,11 +725,12 @@ function createAutoDriver(deps) {
         return state;
       }
 
-      // 检查是否仍有超重试上限卡住的 [DISPATCHED] 工单
+      // 8. 检查作用域内是否有超重试上限卡住的 [DISPATCHED] 工单
       const stuckWorkerTickets = allTickets.filter((t) => {
         if (t.status !== 'DISPATCHED') return false;
         const roleId = t.to || t.inboxRole;
         if (!roleId || roleId === 'PM' || roleId === 'FeiTuCart' || !projMap.has(roleId)) return false;
+        if (!ticketMatchesScope(t, state.scope)) return false;
         return (state.counters.ticketAttempts[t.id] || 0) >= state.limits.maxRetriesPerTicket;
       });
       if (stuckWorkerTickets.length > 0 && state.activeDispatches.length === 0) {
@@ -549,37 +743,19 @@ function createAutoDriver(deps) {
         return state;
       }
 
-      // 7. 若当前仍有活跃子任务在跑，不抢跑 PM
+      // 9. 若仍有活跃子任务在跑，等待下一拍
       if (state.activeDispatches.length > 0) {
         persistState();
         return state;
       }
 
-      // 8. 检查 inbox-PM.md 待验收工单 或 刚有角色完工
-      const pendingPm = allTickets.filter((t) => (t.status === 'PENDING' || t.status === 'DISPATCHED') && (t.to === 'PM' || t.inboxRole === 'PM'));
-      const pendingOther = allTickets.filter((t) => t.status === 'PENDING' && t.to !== 'PM' && t.inboxRole !== 'PM');
-
-      if ((pendingPm.length > 0 || needsPmReview) && state.counters.totalDispatches < state.limits.maxTotalDispatches) {
-        const hint = lastReviewHint || ('发现 ' + pendingPm.length + ' 条 PM 收件箱待处理工单');
-        needsPmReview = false;
-        lastReviewHint = '';
-        try {
-          dispatchNow('PM', buildPmReviewPrompt(pendingPm, state.effectiveMode === 'night' ? pendingOther : [], hint), 'pm_review', pendingPm[0] ? pendingPm[0].id : '');
-        } catch (e) {
-          state.counters.consecutiveFailures++;
-          appendAudit('DISPATCH_ERROR', { role: 'PM', reason: e.message });
-          persistState();
-        }
-        return state;
-      }
-
-      // 9. 处理其他角色的 [PENDING] 工单（白班暂停等人类；夜班交 PM 自主拍板并留痕）
+      // 10. 处理作用域内其他角色的 [PENDING] 工单（白班暂停等人类；夜班交 PM 自主拍板并留痕）
       if (pendingOther.length > 0) {
         if (state.effectiveMode === 'night' && state.counters.totalDispatches < state.limits.maxTotalDispatches) {
           try {
             dispatchNow(
               'PM',
-              buildPmReviewPrompt([], pendingOther, '夜班模式发现 ' + pendingOther.length + ' 条 [PENDING] 待拍板工单，请权衡后自主决策并写入夜班日志'),
+              buildPmReviewPrompt([], pendingOther, '夜班模式发现作用域内 ' + pendingOther.length + ' 条 [PENDING] 待拍板工单，请权衡后自主决策并写入夜班日志'),
               'pm_night_decide',
               pendingOther[0].id
             );
@@ -599,11 +775,33 @@ function createAutoDriver(deps) {
         return state;
       }
 
-      // 10. 队列彻底清空且无活跃任务 → 温和停机通知人类
+      // 11. 作用域内已无可执行工单：若已做过末轮 PM 验收且 PM 未追加新工单，或本来为空队列，优雅停机
+      if (
+        state.counters.totalDispatches > 0 &&
+        lastDispatchKind !== 'pm_review' &&
+        lastDispatchKind !== 'pm_final' &&
+        lastDispatchKind !== 'pm_init' &&
+        state.counters.totalDispatches < state.limits.maxTotalDispatches
+      ) {
+        try {
+          dispatchNow(
+            'PM',
+            buildPmReviewPrompt([], [], '作用域内所有可执行工单已处理完毕，请决定是否追加下一波子单或发送 GOAL_SATISFIED 停机'),
+            'pm_final',
+            ''
+          );
+        } catch (e) {
+          state.counters.consecutiveFailures++;
+          appendAudit('DISPATCH_ERROR', { role: 'PM', reason: e.message });
+          persistState();
+        }
+        return state;
+      }
+
       transitionStop(
         'GOAL_SATISFIED',
-        '所有可执行 [DISPATCHED] 队列已清空且验收闭环，自动温和停机',
-        '🎉 本轮有界自治队列已全部清空，请人类验收成果！'
+        '作用域内所有可执行 [DISPATCHED] 队列已清空且完成末轮 PM 复核，自动温和停机',
+        '🎉 本轮有界自治目标队列已全部收口，请人类验收成果！'
       );
       return state;
     } finally {
@@ -614,7 +812,7 @@ function createAutoDriver(deps) {
   function start(params) {
     const p = params || {};
     if (ACTIVE_STATES.has(state.status)) {
-      const err = new Error('有界自治驱动器已在运行中，请先停止后再启动新一轮');
+      const err = new Error('有界自治驱动器已在运行中（runId=' + state.runId + '），请先停止后再启动新一轮');
       err.statusCode = 409;
       throw err;
     }
@@ -626,13 +824,20 @@ function createAutoDriver(deps) {
     const mode = ['day', 'night', 'auto'].includes(String(p.mode || '').toLowerCase())
       ? String(p.mode).toLowerCase()
       : 'auto';
+    const initiator = String(p.initiator || 'HUMAN').trim().toUpperCase() === 'PM' ? 'PM' : 'HUMAN';
 
     state = makeInitialState();
     state.runId = 'ad_' + crypto.randomBytes(4).toString('hex');
     state.status = 'RUNNING';
+    state.initiator = initiator;
     state.mission = String(p.mission || '').trim().slice(0, 600);
     state.mode = mode;
     state.effectiveMode = resolveEffectiveMode(mode, now);
+    state.scope = {
+      priorityFilter: normalizePriorityFilter(p.priorityFilter || p.priority),
+      ticketIds: normalizeStringList(p.ticketIds || p.tickets),
+      roles: normalizeStringList(p.roles),
+    };
     state.startedAt = now;
     state.updatedAt = now;
     state.nightLogFile = resolveNightLogFile(inboxDir, now);
@@ -645,12 +850,16 @@ function createAutoDriver(deps) {
     };
     needsPmReview = false;
     lastReviewHint = '';
+    lastDispatchKind = '';
+    dispatchedWorkerRoles = new Set();
 
     persistState();
     appendAudit('START', {
+      initiator: state.initiator,
       mission: state.mission,
       mode: state.mode,
       effectiveMode: state.effectiveMode,
+      scope: state.scope,
       limits: state.limits,
     });
 
@@ -662,7 +871,6 @@ function createAutoDriver(deps) {
       if (typeof pollTimer.unref === 'function') pollTimer.unref();
     }
 
-    // 启动后立即执行首轮检查
     if (!deps.deferFirstTick) {
       tick();
     }
@@ -683,8 +891,14 @@ function createAutoDriver(deps) {
   }
 
   function applySignal(params) {
-    const sig = String((params && (params.status || params.signal)) || '').toUpperCase().trim();
-    const summary = String((params && (params.summary || params.pmSummary || params.reason)) || '').trim();
+    const p = params || {};
+    const sig = String(p.status || p.signal || '').toUpperCase().trim();
+    const summary = String(p.summary || p.pmSummary || p.reason || '').trim();
+    if (p.runId && state.runId && String(p.runId) !== state.runId) {
+      const err = new Error('停机信号 runId 不匹配（当前 ' + state.runId + '，收到 ' + p.runId + '）');
+      err.statusCode = 409;
+      throw err;
+    }
     if (sig === 'GOAL_SATISFIED') {
       transitionStop(
         'GOAL_SATISFIED',
@@ -706,10 +920,66 @@ function createAutoDriver(deps) {
     throw new Error('不支持的停机信号：' + sig);
   }
 
+  // 文件指令总线消费器：每 2~3 秒轮询 SimpleFileBrain/Agent_Inbox/auto-driver-command.json
+  function processCommandFile() {
+    if (processingCmd) return null;
+    const cmdFile = getCommandFile();
+    if (!cmdFile || !fs.existsSync(cmdFile)) return null;
+    const cmd = readJsonFileSafe(cmdFile);
+    if (!cmd || typeof cmd !== 'object' || !cmd.cmdId || cmd.consumedAt) return null;
+
+    processingCmd = true;
+    try {
+      const action = String(cmd.action || cmd.type || '').trim().toUpperCase();
+      let resultPayload = {};
+      try {
+        if (action === 'START') {
+          const st = start(cmd);
+          resultPayload = { ok: true, action, runId: st.state.runId, status: st.state.status, scope: st.state.scope };
+        } else if (action === 'ADD_TICKETS') {
+          const st = addTicketsToScope(cmd);
+          resultPayload = { ok: true, action, runId: st.state.runId, status: st.state.status, scope: st.state.scope };
+        } else if (action === 'SIGNAL') {
+          if (!cmd.runId) throw new Error('SIGNAL 指令必须提供匹配的 runId');
+          const st = applySignal(cmd);
+          resultPayload = { ok: true, action, runId: st.state.runId, status: st.state.status };
+        } else if (action === 'STOP') {
+          const st = emergencyStop(cmd.reason || '指令总线触发急停');
+          resultPayload = { ok: true, action, runId: st.state.runId, status: st.state.status };
+        } else {
+          throw new Error('未知指令类型：' + action);
+        }
+      } catch (err) {
+        resultPayload = { ok: false, action, error: err.message };
+        appendAudit('CMD_ERROR', { cmdId: cmd.cmdId, action, reason: err.message });
+      }
+
+      const updatedCmd = Object.assign({}, cmd, {
+        consumedAt: nowFn(),
+        result: resultPayload,
+      });
+      try {
+        fs.writeFileSync(cmdFile, JSON.stringify(updatedCmd, null, 2), 'utf8');
+      } catch (e) {
+        log('[auto-driver] write consumed command failed: ' + e.message);
+      }
+      return updatedCmd;
+    } finally {
+      processingCmd = false;
+    }
+  }
+
+  function startCommandWatcher() {
+    if (deps.disableCommandWatcher || cmdTimer) return;
+    cmdTimer = setInterval(() => {
+      try { processCommandFile(); } catch (e) { log('[auto-driver] cmd watcher error: ' + e.message); }
+    }, cmdPollMs);
+    if (typeof cmdTimer.unref === 'function') cmdTimer.unref();
+  }
+
   function getStatus() {
     const now = nowFn();
     const inboxDir = getInboxDir();
-    // 若非运行中，同步读一次磁盘上的 PM 摘要以免遗漏
     if (ACTIVE_STATES.has(state.status)) {
       state.effectiveMode = resolveEffectiveMode(state.mode, now);
     }
@@ -733,20 +1003,28 @@ function createAutoDriver(deps) {
       nightLogExists,
       nightLogPreview,
       stateFile: getStateFile(),
+      commandFile: getCommandFile(),
       logFile,
     };
   }
 
   function shutdown() {
     clearTimer();
+    if (cmdTimer) {
+      clearInterval(cmdTimer);
+      cmdTimer = null;
+    }
   }
 
   loadPersistedState();
+  startCommandWatcher();
 
   return {
     start,
+    addTicketsToScope,
     emergencyStop,
     applySignal,
+    processCommandFile,
     tick,
     getStatus,
     shutdown,
@@ -758,6 +1036,7 @@ module.exports = {
   resolveEffectiveMode,
   resolveNightLogFile,
   appendNightDecisionRecord,
+  ticketMatchesScope,
   formatDateYmd,
   TERMINAL_STATES,
 };

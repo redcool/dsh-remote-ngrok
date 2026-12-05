@@ -1050,3 +1050,231 @@ test('T-025 wave notify API maps roles, skips busy sessions, and handles DSH gra
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('T-028: ignores historical detail STOP: GOAL_SATISFIED text and enforces runId-bound stop signals', () => {
+  const bus = require('./bus');
+  const autoDriverMod = require('./auto-driver');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-t028-bug-'));
+  const inboxDir = path.join(tmpDir, 'SimpleFileBrain', 'Agent_Inbox');
+  const teamDir = path.join(tmpDir, 'FeiTuTeamPrj');
+  fs.mkdirSync(inboxDir, { recursive: true });
+  fs.mkdirSync(teamDir, { recursive: true });
+
+  // 复现 23:44 线上 2ms 误停现场：历史 [DONE] 工单 detail 中包含 STOP: GOAL_SATISFIED 说明文字
+  const hist = bus.createTicket(inboxDir, {
+    from: 'ToolsDev',
+    to: 'PM',
+    priority: 'P0',
+    title: '历史交付说明',
+    detail: '支持 PM 通过写入 auto-driver-state.json 或 STOP: GOAL_SATISFIED 温和停机',
+  });
+  bus.updateTicketStatus(inboxDir, hist.id, { status: 'DONE', reply: '历史验收 PASS' });
+
+  const work = bus.createTicket(inboxDir, {
+    from: 'PM',
+    to: 'FeiTuTeamPrj',
+    priority: 'P0',
+    title: '商业资产紧急止血',
+    detail: '修复商业资产泄漏',
+  });
+  bus.updateTicketStatus(inboxDir, work.id, { status: 'DISPATCHED' });
+
+  const mockSessions = new Map();
+  const dispatched = [];
+  let seq = 1;
+  const driver = autoDriverMod.createAutoDriver({
+    getInboxDir: () => inboxDir,
+    getProjects: () => [
+      { id: 'PM', name: '项目经理', cwd: tmpDir },
+      { id: 'FeiTuTeamPrj', name: '废土小队', cwd: teamDir },
+    ],
+    dispatchRolePrompt: ({ roleId, prompt, ticketId }) => {
+      const sid = 's_' + (seq++);
+      const sess = { id: sid, roleId, status: 'running' };
+      mockSessions.set(sid, sess);
+      dispatched.push({ sid, roleId, ticketId, prompt });
+      return { sessionId: sid, cwd: teamDir, session: sess };
+    },
+    getSessionById: (sid) => mockSessions.get(sid) || null,
+    cancelSession: (sid) => { const s = mockSessions.get(sid); if (s) s.status = 'idle'; },
+    rootDir: tmpDir,
+    disableTimer: true,
+    disableCommandWatcher: true,
+  });
+
+  // 启动后绝不能被历史 detail 2ms 误停，必须真正派发 work
+  const st = driver.start({ initiator: 'PM', mode: 'night', ticketIds: [work.id] });
+  assert.equal(st.state.status, 'RUNNING');
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0].roleId, 'FeiTuTeamPrj');
+  assert.equal(dispatched[0].ticketId, work.id);
+
+  // 错误 runId 的外部 signal 必须被拒绝（409）
+  assert.throws(
+    () => driver.applySignal({ runId: 'ad_wrong999', status: 'GOAL_SATISFIED' }),
+    (err) => err && err.statusCode === 409
+  );
+  assert.equal(driver.getStatus().state.status, 'RUNNING');
+
+  // 错误 runId 的 reply 标记也必须忽略
+  bus.updateTicketStatus(inboxDir, hist.id, { reply: 'STOP[ad_old00000]: GOAL_SATISFIED' });
+  driver.tick();
+  assert.equal(driver.getStatus().state.status, 'RUNNING');
+
+  // 精确匹配当前 runId 的 reply 标记 STOP[<runId>]: GOAL_SATISFIED 才合法停机
+  bus.updateTicketStatus(inboxDir, hist.id, { reply: 'STOP[' + st.state.runId + ']: GOAL_SATISFIED' });
+  driver.tick();
+  assert.equal(driver.getStatus().state.status, 'GOAL_SATISFIED');
+
+  driver.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('T-028: PM-initiated command bus (START -> worker DONE -> immediate PM preemption -> ADD_TICKETS QA -> SIGNAL) and scope isolation', () => {
+  const bus = require('./bus');
+  const autoDriverMod = require('./auto-driver');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-t028-cmd-'));
+  const inboxDir = path.join(tmpDir, 'SimpleFileBrain', 'Agent_Inbox');
+  const teamDir = path.join(tmpDir, 'FeiTuTeamPrj');
+  const worldDir = path.join(tmpDir, 'FeiTuGameWorld');
+  fs.mkdirSync(inboxDir, { recursive: true });
+  fs.mkdirSync(teamDir, { recursive: true });
+  fs.mkdirSync(worldDir, { recursive: true });
+
+  // 造一张目标 P0 单 + 一张无关 P1 单（测试作用域隔离与抢占回唤 PM）
+  const p0Ticket = bus.createTicket(inboxDir, { from: 'PM', to: 'FeiTuTeamPrj', priority: 'P0', title: 'P0 止血', detail: '止血' });
+  bus.updateTicketStatus(inboxDir, p0Ticket.id, { status: 'DISPATCHED' });
+  const p1Unrelated = bus.createTicket(inboxDir, { from: 'PM', to: 'FeiTuGameWorld', priority: 'P1', title: '无关 P1 任务', detail: '不要跑我' });
+  bus.updateTicketStatus(inboxDir, p1Unrelated.id, { status: 'DISPATCHED' });
+
+  const mockSessions = new Map();
+  const dispatched = [];
+  let seq = 1;
+  const driver = autoDriverMod.createAutoDriver({
+    getInboxDir: () => inboxDir,
+    getProjects: () => [
+      { id: 'PM', name: '项目经理', cwd: tmpDir },
+      { id: 'QA', name: '测试与发行高手', cwd: tmpDir },
+      { id: 'FeiTuTeamPrj', name: '废土小队', cwd: teamDir },
+      { id: 'FeiTuGameWorld', name: '废土中的正义', cwd: worldDir },
+    ],
+    dispatchRolePrompt: ({ roleId, prompt, ticketId }) => {
+      const sid = 's_' + (seq++);
+      const sess = { id: sid, roleId, status: 'running' };
+      mockSessions.set(sid, sess);
+      dispatched.push({ sid, roleId, ticketId, prompt });
+      return { sessionId: sid, cwd: roleId === 'FeiTuTeamPrj' ? teamDir : (roleId === 'FeiTuGameWorld' ? worldDir : tmpDir), session: sess };
+    },
+    getSessionById: (sid) => mockSessions.get(sid) || null,
+    cancelSession: (sid) => { const s = mockSessions.get(sid); if (s) s.status = 'idle'; },
+    rootDir: tmpDir,
+    disableTimer: true,
+    disableCommandWatcher: true,
+  });
+
+  const cmdFile = path.join(inboxDir, 'auto-driver-command.json');
+  // 1. PM 通过 auto-driver-command.json 发起 START（带 mission + initiator: "PM" + priorityFilter: "P0_ONLY" + ticketIds）
+  fs.writeFileSync(cmdFile, JSON.stringify({
+    cmdId: 'cmd_start_1',
+    action: 'START',
+    initiator: 'PM',
+    mission: '完成 FeiTuTeamPrj P0 商业资产止血并经 QA 复测',
+    mode: 'night',
+    priorityFilter: 'P0_ONLY',
+    ticketIds: [p0Ticket.id],
+    maxTotalDispatches: 8,
+    maxConcurrency: 1,
+  }, null, 2));
+
+  const c1 = driver.processCommandFile();
+  assert.equal(c1.result.ok, true);
+  const runId = c1.result.runId;
+  assert.ok(runId);
+  // 重复调用不得二次消费
+  assert.equal(driver.processCommandFile(), null);
+
+  // initiator === 'PM' 跳过首轮自我回唤，第 1 轮直接派发 FeiTuTeamPrj（不碰无关 P1）
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0].roleId, 'FeiTuTeamPrj');
+  assert.equal(dispatched[0].ticketId, p0Ticket.id);
+
+  // 2. 工人完工 [DONE] -> 即使仓库里还有其他工单，下一拍立即抢占回唤 PM 验收！
+  bus.updateTicketStatus(inboxDir, p0Ticket.id, { status: 'DONE', reply: '已清除 38 份商业媒体' });
+  mockSessions.get(dispatched[0].sid).status = 'idle';
+  driver.tick();
+  assert.equal(dispatched.length, 2);
+  assert.equal(dispatched[1].roleId, 'PM');
+
+  // 3. PM 验收轮写新 QA 复测单并通过 ADD_TICKETS 动态纳入作用域
+  const qaTicket = bus.createTicket(inboxDir, { from: 'PM', to: 'QA', priority: 'P0', title: '复测 FeiTuTeamPrj 止血', detail: '复测' });
+  bus.updateTicketStatus(inboxDir, qaTicket.id, { status: 'DISPATCHED' });
+  fs.writeFileSync(cmdFile, JSON.stringify({
+    cmdId: 'cmd_add_2',
+    action: 'ADD_TICKETS',
+    runId,
+    ticketIds: [qaTicket.id],
+  }, null, 2));
+  const c2 = driver.processCommandFile();
+  assert.equal(c2.result.ok, true);
+  assert.ok(c2.result.scope.ticketIds.includes(qaTicket.id));
+
+  // PM 本轮结束 -> 下一拍立刻派发 QA 复测！
+  mockSessions.get(dispatched[1].sid).status = 'idle';
+  driver.tick();
+  assert.equal(dispatched.length, 3);
+  assert.equal(dispatched[2].roleId, 'QA');
+  assert.equal(dispatched[2].ticketId, qaTicket.id);
+
+  // 4. QA 复测完工 -> 立刻再次抢占回唤 PM！
+  bus.updateTicketStatus(inboxDir, qaTicket.id, { status: 'DONE', reply: 'QA 复测 PASS' });
+  mockSessions.get(dispatched[2].sid).status = 'idle';
+  driver.tick();
+  assert.equal(dispatched.length, 4);
+  assert.equal(dispatched[3].roleId, 'PM');
+
+  // 5. PM 发送 SIGNAL (GOAL_SATISFIED) 收口停机
+  fs.writeFileSync(cmdFile, JSON.stringify({
+    cmdId: 'cmd_sig_3',
+    action: 'SIGNAL',
+    runId,
+    status: 'GOAL_SATISFIED',
+    summary: 'P0 商业止血开发与 QA 独立复测全部 PASS',
+  }, null, 2));
+  const c3 = driver.processCommandFile();
+  assert.equal(c3.result.ok, true);
+  assert.equal(driver.getStatus().state.status, 'GOAL_SATISFIED');
+  // 全程未触碰无关的 P1 工单
+  assert.equal(dispatched.some((d) => d.roleId === 'FeiTuGameWorld'), false);
+
+  driver.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('T-028: notify-role.mjs detects desktop-only conversation needing read-only import and passes --add-dir', async () => {
+  const { execFileSync } = require('node:child_process');
+  // 使用真实仓库脚本运行 --dry-run 检查（零磁盘写入），验证输出字段完整
+  const out = execFileSync(process.execPath, [
+    path.join(__dirname, 'notify-role.mjs'),
+    '--to', 'FeiTuTeamPrj',
+    '--ticket', 'T-20261205-021',
+    '--dry-run',
+  ], { encoding: 'utf8', timeout: 10000 });
+  const parsed = JSON.parse(out);
+  assert.equal(parsed.status, 'planned-notify');
+  assert.equal(parsed.roleId, 'FeiTuTeamPrj');
+  assert.equal(typeof parsed.needsDesktopImport, 'boolean');
+  assert.ok(Array.isArray(parsed.args));
+  assert.ok(parsed.args.includes('--add-dir'));
+
+  // 同时验证 auto-driver-cli.mjs status 在临时 inbox 下可用
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cli-test-'));
+  const cliOut = execFileSync(process.execPath, [
+    path.join(__dirname, 'auto-driver-cli.mjs'),
+    'status',
+    '--inbox', tmpDir,
+  ], { encoding: 'utf8', timeout: 10000 });
+  const cliJson = JSON.parse(cliOut);
+  assert.equal(cliJson.ok, true);
+  assert.equal(cliJson.inboxDir, tmpDir);
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
