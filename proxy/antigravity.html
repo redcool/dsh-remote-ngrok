@@ -39,14 +39,37 @@ html,body{margin:0;padding:0;height:100%;height:-webkit-fill-available;backgroun
 .sync-banner.show{display:flex}
 
 /* 配置条 */
-.settings-bar{flex:0 0 auto;background:#131823;border-bottom:1px solid #242d40;padding:8px 12px;display:none;flex-wrap:wrap;gap:8px;align-items:center}
+.settings-bar{flex:0 0 auto;background:#131823;border-bottom:1px solid #242d40;padding:8px 12px;display:none;flex-wrap:wrap;gap:10px;align-items:center}
 .settings-bar.open{display:flex}
 .field{display:flex;align-items:center;gap:5px;font-size:12px;color:#9aa7bd}
 .field select{background:#1b2233;color:#e6ebf5;border:1px solid #2f3b54;border-radius:7px;padding:5px 8px;font-size:16px;max-width:220px}
+.width-field input[type="range"]{width:110px;accent-color:#3a6cf4;cursor:pointer}
+.width-val{min-width:34px;font-family:ui-monospace,Menlo,monospace;color:#cfe0ff;font-size:12px}
 
-/* 消息区 */
+/* 会话内搜索条 */
+.chat-search-bar{flex:0 0 auto;background:#121826;border-bottom:1px solid #273552;padding:7px 12px;display:none;flex-direction:column;gap:6px}
+.chat-search-bar.open{display:flex}
+.chat-search-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.chat-search-input{flex:1 1 180px;min-width:140px;background:#0c1019;color:#eef3ff;border:1px solid #2f3f61;border-radius:8px;padding:6px 9px;font-size:15px;outline:none}
+.chat-search-input:focus{border-color:#4b77f5}
+.search-chk{display:inline-flex;align-items:center;gap:4px;font-size:12px;color:#9eb0cc;cursor:pointer;white-space:nowrap}
+.search-count{font-size:12px;color:#8ea4c9;min-width:52px;text-align:center;font-family:ui-monospace,Menlo,monospace}
+.chat-search-results{display:none;max-height:210px;overflow-y:auto;border:1px solid #24314a;border-radius:9px;background:#0d121d;padding:4px}
+.chat-search-results.open{display:block}
+.search-hit{padding:6px 8px;border-radius:7px;cursor:pointer;font-size:12px;color:#d6e1f7;border-bottom:1px solid #182135}
+.search-hit:last-child{border-bottom:0}
+.search-hit:hover,.search-hit.active{background:#1c2944}
+.search-hit-meta{display:flex;align-items:center;gap:6px;font-size:11px;color:#8092b3;margin-bottom:2px}
+.search-hit-snip{color:#dce6fa;line-height:1.4;word-break:break-word}
+mark.hl{background:#f59e0b;color:#111827;padding:0 2px;border-radius:3px}
+mark.hl.current{background:#fde047;color:#0f172a;box-shadow:0 0 0 1px #f59e0b}
+
+/* 消息区（PC 默认 85%，可通过设置滑块调节；手机窄屏强制 100%） */
 .chat{flex:1 1 auto;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:14px 12px 20px}
-.chat-stream{max-width:920px;margin:0 auto;width:100%;display:flex;flex-direction:column;gap:12px;min-height:100%}
+.chat-stream{width:var(--chat-width, 85%);max-width:none;margin:0 auto;display:flex;flex-direction:column;gap:12px;min-height:100%}
+.win-sentinel{align-self:center;display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border-radius:99px;background:#161e2e;border:1px dashed #2e3e5e;color:#95add6;font-size:12px;cursor:pointer;user-select:none}
+.win-sentinel:hover{background:#1e2940;color:#fff}
+.msg.search-focus .bubble{box-shadow:0 0 0 2px #f59e0b,0 0 18px rgba(245,158,11,.28);transition:box-shadow .25s ease}
 .empty{margin:auto;text-align:center;max-width:380px;color:#8c99b2;padding:24px 10px}
 .empty h2{font-size:18px;color:#fff;margin:0 0 8px}
 .empty p{font-size:13px;line-height:1.5;margin:0 0 14px;word-break:break-all}
@@ -83,9 +106,25 @@ html,body{margin:0;padding:0;height:100%;height:-webkit-fill-available;backgroun
 .md pre code{background:transparent;border:0;padding:0;color:#dbe7ff;font-size:12.5px;line-height:1.5;white-space:pre}
 .md a{color:#7aa2ff;text-decoration:underline}
 
-/* 工具卡片 */
-.tools{display:flex;flex-direction:column;gap:6px;margin-bottom:8px}
+/* 工具调用折叠组与单条卡片 */
+details.tools-group{margin-bottom:8px;background:#111622;border:1px solid #242f47;border-radius:10px;overflow:hidden}
+details.tools-group.has-err{border-color:#6e2a37;background:#1c1217}
+details.tools-group>summary{list-style:none;cursor:pointer;padding:6px 10px;font-size:12px;color:#93a5c6;display:flex;align-items:center;justify-content:space-between;gap:8px;user-select:none}
+details.tools-group>summary::-webkit-details-marker{display:none}
+details.tools-group>summary:hover{background:#171f31}
+details.tools-group.has-err>summary{color:#ffb3bc}
+details.tools-group.has-err>summary:hover{background:#281720}
+.tg-left{display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden}
+.tg-caret{font-size:10px;opacity:.75;transition:transform .15s ease;flex:0 0 auto}
+details.tools-group[open]>summary .tg-caret{transform:rotate(90deg)}
+.tg-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tg-badges{display:flex;align-items:center;gap:5px;flex:0 0 auto}
+.tg-badge{font-size:11px;padding:1px 7px;border-radius:99px;background:#1b263d;color:#8eb3f0}
+.tg-badge.run{background:#18304d;color:#7cc4ff}
+.tg-badge.err{background:#4c1d27;color:#ff9aa6;font-weight:600}
+.tools{display:flex;flex-direction:column;gap:6px;padding:7px 8px;border-top:1px solid #1e283d}
 details.tool{background:#121723;border:1px solid #263149;border-radius:9px;overflow:hidden}
+details.tool.is-err{border-color:#6b2735}
 details.tool summary{list-style:none;cursor:pointer;padding:7px 10px;font-size:12px;color:#a8b8d6;display:flex;align-items:center;justify-content:space-between;gap:8px}
 details.tool summary::-webkit-details-marker{display:none}
 .tool-name{font-family:ui-monospace,Menlo,monospace;color:#7fb0ff;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -101,11 +140,14 @@ details.tool summary::-webkit-details-marker{display:none}
 
 /* 底部输入区 */
 .composer-wrap{flex:0 0 auto;background:#151a26;border-top:1px solid #242d40;padding:8px 12px calc(8px + env(safe-area-inset-bottom))}
-.composer{max-width:920px;margin:0 auto;width:100%;display:flex;gap:8px;align-items:flex-end}
+.composer{width:var(--chat-width, 85%);max-width:none;margin:0 auto;display:flex;gap:8px;align-items:flex-end}
 .composer textarea{flex:1;min-height:40px;max-height:160px;resize:none;background:#0e121b;color:#f0f4fc;border:1px solid #2d3850;border-radius:11px;padding:9px 11px;font-size:16px;line-height:1.4;font-family:inherit;outline:none}
 .composer textarea:focus{border-color:#4b77f5}
 .send-btn{flex:0 0 auto;height:40px;min-width:66px;border-radius:11px;font-size:14px}
-.composer-hint{display:none;max-width:920px;margin:5px auto 0;font-size:11px;color:#6f7d99}
+.interrupt-btn{display:none;flex:0 0 auto;height:40px;min-width:66px;border-radius:11px;font-size:14px;background:#b45309;border-color:#d97706;color:#fff}
+.interrupt-btn.show{display:inline-flex}
+.interrupt-btn:disabled{opacity:.45;cursor:not-allowed}
+.composer-hint{display:none;width:var(--chat-width, 85%);max-width:none;margin:5px auto 0;font-size:11px;color:#6f7d99}
 
 /* 左侧抽屉（移动端滑出，PC 端常驻） */
 .mask{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:30;display:none}
@@ -197,6 +239,10 @@ details.sec-group summary::-webkit-details-marker{display:none}
 .dock-resizer{display:none}
 .toast{position:fixed;left:50%;bottom:calc(74px + env(safe-area-inset-bottom));transform:translateX(-50%);background:#232d45;border:1px solid #3c4d73;color:#eef3ff;padding:8px 14px;border-radius:10px;font-size:12px;z-index:60;max-width:90%;display:none;box-shadow:0 6px 20px rgba(0,0,0,.45)}
 .toast.show{display:block}
+@media (max-width: 640px) {
+  .chat-stream,.composer,.composer-hint{width:100%!important}
+  .width-field{display:none}
+}
 @media (max-width: 430px) {
   .topbar{gap:5px;padding-left:8px;padding-right:8px}
   .topbar .btn{padding:5px 7px;font-size:12px}
@@ -281,6 +327,7 @@ details.sec-group summary::-webkit-details-marker{display:none}
         <div class="title-main" id="hdrTitle">Antigravity</div>
         <div class="title-sub"><span class="dot" id="hdrDot"></span><span id="hdrSub">加载中...</span></div>
       </div>
+      <button class="btn sm" id="btnChatSearch" type="button" title="搜索当前会话 (Ctrl+Shift+F)">🔍</button>
       <button class="btn sm" id="btnFiles" type="button">文件</button>
       <button class="btn sm" id="btnBus" type="button">工单 <span class="badge" id="busBadge" style="display:none">0</span></button>
       <button class="btn sm" id="btnHandoff" type="button" style="display:none">交接</button>
@@ -313,9 +360,26 @@ details.sec-group summary::-webkit-details-marker{display:none}
           <option value="plan">plan（只规划）</option>
         </select>
       </label>
+      <label class="field width-field" title="PC/平板端会话内容区宽度（手机端固定 100%）">内容宽度
+        <input id="rngChatWidth" type="range" min="60" max="100" step="5" value="85">
+        <span class="width-val" id="valChatWidth">85%</span>
+      </label>
       <button class="btn sm warn" id="btnSyncDesktop" type="button" style="display:none">同步桌面进度</button>
       <button class="btn sm" id="btnRelease" type="button" title="释放 agy 常驻进程">释放进程</button>
       <a class="btn sm" href="/hub">总控台</a>
+    </div>
+
+    <div class="chat-search-bar" id="chatSearchBar">
+      <div class="chat-search-row">
+        <input class="chat-search-input" id="chatSearchInput" type="search" placeholder="搜索当前会话关键字（Enter 下一条 · Shift+Enter 上一条）...">
+        <label class="search-chk"><input id="chkSearchTools" type="checkbox"> 含工具输出</label>
+        <span class="search-count" id="chatSearchCount"></span>
+        <button class="btn sm" id="btnSearchPrev" type="button" title="上一条匹配">↑</button>
+        <button class="btn sm" id="btnSearchNext" type="button" title="下一条匹配">↓</button>
+        <button class="btn sm" id="btnSearchList" type="button" title="展开/收起匹配列表">列表</button>
+        <button class="btn sm" id="btnSearchClose" type="button" title="关闭搜索 (Esc)">✕</button>
+      </div>
+      <div class="chat-search-results" id="chatSearchResults"></div>
     </div>
 
     <div class="chat" id="chat"><div class="chat-stream" id="chatStream"></div></div>
@@ -324,9 +388,10 @@ details.sec-group summary::-webkit-details-marker{display:none}
     <div class="composer-wrap">
       <div class="composer">
         <textarea id="input" rows="1" placeholder="输入指令继续对话..."></textarea>
+        <button class="btn interrupt-btn" id="btnInterruptSend" type="button" title="停止当前回合并立即发送新内容 (Ctrl+Enter)">插话</button>
         <button class="btn primary send-btn" id="btnSend" type="button">发送</button>
       </div>
-      <div class="composer-hint">PC 快捷键：Enter 发送 · Shift+Enter 换行 · 浏览器地址栏可「安装为独立桌面应用」</div>
+      <div class="composer-hint">PC 快捷键：Enter 发送 · Shift+Enter 换行 · 执行中按 Ctrl+Enter 插话 · Ctrl+Shift+F 会话内搜索</div>
     </div>
   </main>
 
@@ -497,6 +562,28 @@ details.sec-group summary::-webkit-details-marker{display:none}
       editMode: false,
       mdPreview: false,
       dirty: false
+    },
+    win: {
+      windowSize: 30,
+      maxRendered: 45,
+      step: 15,
+      windowStart: 0,
+      windowEnd: 0,
+      totalMessages: 0,
+      loading: false,
+      hasUnreadBelow: false,
+      lastSlideAt: 0
+    },
+    search: {
+      open: false,
+      query: '',
+      includeTools: false,
+      matches: [],
+      activeIdx: -1,
+      focusMsgId: '',
+      listOpen: false,
+      timer: null,
+      reqSeq: 0
     }
   };
 
@@ -505,6 +592,7 @@ details.sec-group summary::-webkit-details-marker{display:none}
   var elBtnJumpBottom = document.getElementById('btnJumpBottom');
   var elInput = document.getElementById('input');
   var elBtnSend = document.getElementById('btnSend');
+  var elBtnInterruptSend = document.getElementById('btnInterruptSend');
   var elHdrTitle = document.getElementById('hdrTitle');
   var elHdrSub = document.getElementById('hdrSub');
   var elHdrDot = document.getElementById('hdrDot');
@@ -512,6 +600,18 @@ details.sec-group summary::-webkit-details-marker{display:none}
   var elDrawerSearch = document.getElementById('drawerSearch');
   var elMask = document.getElementById('mask');
   var elSettings = document.getElementById('settingsBar');
+  var elRngChatWidth = document.getElementById('rngChatWidth');
+  var elValChatWidth = document.getElementById('valChatWidth');
+  var elBtnChatSearch = document.getElementById('btnChatSearch');
+  var elChatSearchBar = document.getElementById('chatSearchBar');
+  var elChatSearchInput = document.getElementById('chatSearchInput');
+  var elChkSearchTools = document.getElementById('chkSearchTools');
+  var elChatSearchCount = document.getElementById('chatSearchCount');
+  var elBtnSearchPrev = document.getElementById('btnSearchPrev');
+  var elBtnSearchNext = document.getElementById('btnSearchNext');
+  var elBtnSearchList = document.getElementById('btnSearchList');
+  var elBtnSearchClose = document.getElementById('btnSearchClose');
+  var elChatSearchResults = document.getElementById('chatSearchResults');
   var elSyncBanner = document.getElementById('syncBanner');
   var elAdBanner = document.getElementById('adBanner');
   var elAdBannerText = document.getElementById('adBannerText');
@@ -699,6 +799,22 @@ details.sec-group summary::-webkit-details-marker{display:none}
     if (open) refreshLists();
   }
 
+  function updateComposerButtons() {
+    var s = state.activeSession;
+    var isRunning = Boolean(s && s.status === 'running');
+    if (isRunning) {
+      elBtnSend.textContent = '停止';
+      elBtnSend.className = 'btn danger send-btn';
+      elBtnInterruptSend.className = 'btn interrupt-btn show';
+      elBtnInterruptSend.disabled = !(elInput.value || '').trim();
+    } else {
+      elBtnSend.textContent = '发送';
+      elBtnSend.className = 'btn primary send-btn';
+      elBtnInterruptSend.className = 'btn interrupt-btn';
+      elBtnInterruptSend.disabled = true;
+    }
+  }
+
   function updateHeader() {
     var s = state.activeSession;
     if (!s) {
@@ -706,8 +822,7 @@ details.sec-group summary::-webkit-details-marker{display:none}
       var v = state.status && state.status.agyVersion ? ('agy ' + state.status.agyVersion) : '未选择会话';
       elHdrSub.textContent = v;
       elHdrDot.className = state.status && state.status.ok ? 'dot ok' : 'dot err';
-      elBtnSend.textContent = '发送';
-      elBtnSend.className = 'btn primary send-btn';
+      updateComposerButtons();
       elSyncBanner.className = 'sync-banner';
       elBtnSyncDesktop.style.display = 'none';
       elBtnHandoff.style.display = 'none';
@@ -729,13 +844,7 @@ details.sec-group summary::-webkit-details-marker{display:none}
     else if (s.processActive) elHdrDot.className = 'dot ok';
     else elHdrDot.className = 'dot';
 
-    if (s.status === 'running') {
-      elBtnSend.textContent = '停止';
-      elBtnSend.className = 'btn danger send-btn';
-    } else {
-      elBtnSend.textContent = '发送';
-      elBtnSend.className = 'btn primary send-btn';
-    }
+    updateComposerButtons();
 
     elSelModel.value = s.model || '';
     elSelMode.value = s.mode || 'bypass';
@@ -744,12 +853,17 @@ details.sec-group summary::-webkit-details-marker{display:none}
     elSyncBanner.className = (s.hasDesktopOrigin && s.desktopNewer) ? 'sync-banner show' : 'sync-banner';
   }
 
+  function isAtWindowTail() {
+    return state.win.windowEnd >= state.win.totalMessages;
+  }
+
   function isNearBottom() {
-    return elChat.scrollHeight - elChat.scrollTop - elChat.clientHeight < 140;
+    return isAtWindowTail() && (elChat.scrollHeight - elChat.scrollTop - elChat.clientHeight < 140);
   }
 
   function updateJumpBtn() {
-    var far = (elChat.scrollHeight - elChat.scrollTop - elChat.clientHeight) > 260;
+    var far = !isAtWindowTail() || (elChat.scrollHeight - elChat.scrollTop - elChat.clientHeight) > 260;
+    elBtnJumpBottom.textContent = state.win.hasUnreadBelow ? '↓ 有新消息 · 回到底部' : '↓ 回到底部';
     elBtnJumpBottom.className = far ? 'btn sm primary jump-bottom show' : 'btn sm primary jump-bottom';
   }
 
@@ -758,6 +872,24 @@ details.sec-group summary::-webkit-details-marker{display:none}
       elChat.scrollTop = elChat.scrollHeight;
     }
     updateJumpBtn();
+  }
+
+  function applyChatWidthPct(rawPct, persist) {
+    var pct = parseInt(rawPct, 10);
+    if (!pct || pct < 60) pct = 85;
+    if (pct > 100) pct = 100;
+    document.documentElement.style.setProperty('--chat-width', pct + '%');
+    if (elRngChatWidth) elRngChatWidth.value = String(pct);
+    if (elValChatWidth) elValChatWidth.textContent = pct + '%';
+    if (persist) {
+      try { localStorage.setItem('ag_chat_width_pct', String(pct)); } catch (e) {}
+    }
+  }
+
+  function initChatWidthSetting() {
+    var saved = '85';
+    try { saved = localStorage.getItem('ag_chat_width_pct') || '85'; } catch (e) {}
+    applyChatWidthPct(saved, false);
   }
 
   function renderToolHtml(t) {
@@ -774,7 +906,35 @@ details.sec-group summary::-webkit-details-marker{display:none}
     if (errStr && errStr.indexOf('permission check failed') >= 0 && state.activeSession && state.activeSession.mode !== 'bypass') {
       permHint = '<div class="perm-fix"><span>非沙箱命令在当前权限模式被拦截</span><button class="btn sm warn" type="button" data-switch-bypass="1">切到 bypass 全放行</button></div>';
     }
-    return '<details class="tool"><summary><span class="tool-name">⚙ ' + escHtml(t.name) + '</span><span class="tool-state ' + cls + '">' + escHtml(label + dur) + '</span></summary><div class="tool-body">' + escHtml(bodyParts.join('\n\n') || '(历史工具调用记录)') + '</div></details>' + permHint;
+    var detailCls = t.error ? 'tool is-err' : 'tool';
+    return '<details class="' + detailCls + '"><summary><span class="tool-name">⚙ ' + escHtml(t.name) + '</span><span class="tool-state ' + cls + '">' + escHtml(label + dur) + '</span></summary><div class="tool-body">' + escHtml(bodyParts.join('\n\n') || '(历史工具调用记录)') + '</div></details>' + permHint;
+  }
+
+  function renderToolsGroupHtml(tools, msgStatus) {
+    if (!tools || !tools.length) return '';
+    var errCount = 0;
+    var runningName = '';
+    var innerHtml = '';
+    for (var j = 0; j < tools.length; j++) {
+      var t = tools[j];
+      if (t && t.error) errCount++;
+      var st = String((t && t.state) || '').toUpperCase();
+      if (st && st !== 'DONE' && !(t && t.error)) runningName = t.name || '';
+      innerHtml += renderToolHtml(t);
+    }
+    var groupCls = errCount > 0 ? 'tools-group has-err' : 'tools-group';
+    var titleTxt = (msgStatus === 'RUNNING' && runningName)
+      ? ('正在调用工具（' + tools.length + ' 次 · 当前：' + runningName + '）')
+      : ('工具调用（共 ' + tools.length + ' 次）');
+    var badges = '';
+    if (errCount > 0) {
+      badges += '<span class="tg-badge err">⚠ ' + errCount + ' 个报错</span>';
+    } else if (msgStatus === 'RUNNING') {
+      badges += '<span class="tg-badge run">执行中</span>';
+    } else {
+      badges += '<span class="tg-badge">全部完成</span>';
+    }
+    return '<details class="' + groupCls + '"><summary><span class="tg-left"><span class="tg-caret">▶</span><span class="tg-title">⚙ ' + escHtml(titleTxt) + '</span></span><span class="tg-badges">' + badges + '</span></summary><div class="tools">' + innerHtml + '</div></details>';
   }
 
   function renderMsgHead(m) {
@@ -786,10 +946,160 @@ details.sec-group summary::-webkit-details-marker{display:none}
     return '<div class="msg-head">' + originHtml + (timeStr ? ('<span>' + escHtml(timeStr) + '</span>') : '') + '</div>';
   }
 
-  function renderChat(forceScroll) {
+  function renderSingleMsgHtml(m, globalIdx) {
+    var midAttr = ' data-mid="' + escHtml(m.id || ('idx_' + globalIdx)) + '" data-idx="' + globalIdx + '"';
+    if (m.role === 'user') {
+      return '<div class="msg user"' + midAttr + '>' + renderMsgHead(m) + '<div class="bubble">' + escHtml(m.text) + '</div></div>';
+    }
+    if (m.role === 'system') {
+      return '<div class="msg system"' + midAttr + '><div class="bubble">' + escHtml(m.text) + '</div></div>';
+    }
+    var toolsHtml = renderToolsGroupHtml(m.tools, m.status);
+    var bodyHtml = m.text ? ('<div class="md">' + renderMd(m.text) + '</div>') : (m.status === 'RUNNING' ? '<div style="color:#8c99b2;font-size:13px">正在思考与调用工具...</div>' : '');
+    var errHtml = m.error ? ('<div class="err-box">' + escHtml(m.error) + '</div>') : '';
+    var metaItems = [];
+    if (m.status && m.status !== 'SUCCESS' && m.status !== 'RUNNING' && m.status !== 'DONE') metaItems.push(m.status);
+    if (typeof m.durationSeconds === 'number' && m.durationSeconds > 0) metaItems.push(m.durationSeconds.toFixed(1) + 's');
+    if (m.usage && m.usage.total_tokens) {
+      metaItems.push('tokens ' + m.usage.total_tokens + (m.usage.cache_read_tokens ? (' (cache ' + m.usage.cache_read_tokens + ')') : ''));
+    }
+    var metaHtml = metaItems.length ? ('<div class="meta">' + escHtml(metaItems.join(' · ')) + '</div>') : '';
+    return '<div class="msg assistant"' + midAttr + '>' + renderMsgHead(m) + '<div class="bubble">' + toolsHtml + bodyHtml + errHtml + metaHtml + '</div></div>';
+  }
+
+  function findMsgElementById(mid) {
+    if (!mid) return null;
+    var nodes = elChatStream.querySelectorAll('.msg[data-mid]');
+    for (var i = 0; i < nodes.length; i++) {
+      if (nodes[i].getAttribute('data-mid') === mid) return nodes[i];
+    }
+    return null;
+  }
+
+  function captureVisibleAnchor(preferBottom) {
+    var nodes = elChatStream.querySelectorAll('.msg[data-mid]');
+    if (!nodes.length) return null;
+    var chatRect = elChat.getBoundingClientRect();
+    if (preferBottom) {
+      for (var i = nodes.length - 1; i >= 0; i--) {
+        var r = nodes[i].getBoundingClientRect();
+        if (r.top < chatRect.bottom && r.bottom > chatRect.top) {
+          return { mid: nodes[i].getAttribute('data-mid'), prevTop: r.top };
+        }
+      }
+      var last = nodes[nodes.length - 1];
+      return { mid: last.getAttribute('data-mid'), prevTop: last.getBoundingClientRect().top };
+    }
+    for (var j = 0; j < nodes.length; j++) {
+      var r2 = nodes[j].getBoundingClientRect();
+      if (r2.bottom > chatRect.top && r2.top < chatRect.bottom) {
+        return { mid: nodes[j].getAttribute('data-mid'), prevTop: r2.top };
+      }
+    }
+    return { mid: nodes[0].getAttribute('data-mid'), prevTop: nodes[0].getBoundingClientRect().top };
+  }
+
+  function restoreAnchor(anchor) {
+    if (!anchor || !anchor.mid) return;
+    var target = findMsgElementById(anchor.mid);
+    if (!target) return;
+    var delta = target.getBoundingClientRect().top - anchor.prevTop;
+    if (Math.abs(delta) > 0.5) {
+      elChat.scrollTop += delta;
+    }
+  }
+
+  function clearSearchMarks(rootEl) {
+    var scope = rootEl || elChatStream;
+    var marks = scope.querySelectorAll('mark.hl');
+    for (var i = 0; i < marks.length; i++) {
+      var mk = marks[i];
+      var parent = mk.parentNode;
+      if (parent) {
+        parent.replaceChild(document.createTextNode(mk.textContent || ''), mk);
+        parent.normalize();
+      }
+    }
+    var focused = scope.querySelectorAll('.msg.search-focus');
+    for (var j = 0; j < focused.length; j++) {
+      focused[j].className = focused[j].className.replace(/\s*\bsearch-focus\b/g, '');
+    }
+  }
+
+  function highlightTextNodesInContainer(container, qLower, isCurrentMsg, includeTools) {
+    if (!container || !qLower) return;
+    var walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, null, false);
+    var textNodes = [];
+    var node;
+    while ((node = walker.nextNode())) {
+      if (!node.nodeValue || node.nodeValue.toLowerCase().indexOf(qLower) < 0) continue;
+      var p = node.parentNode;
+      var skip = false;
+      while (p && p !== container) {
+        var tag = p.tagName ? p.tagName.toLowerCase() : '';
+        if (tag === 'button' || tag === 'mark' || tag === 'script' || tag === 'style') { skip = true; break; }
+        if (!includeTools && p.className && String(p.className).indexOf('tools') >= 0) { skip = true; break; }
+        p = p.parentNode;
+      }
+      if (!skip) textNodes.push(node);
+    }
+    var qLen = qLower.length;
+    for (var i = 0; i < textNodes.length; i++) {
+      var tn = textNodes[i];
+      var val = tn.nodeValue;
+      var low = val.toLowerCase();
+      var frag = document.createDocumentFragment();
+      var lastPos = 0;
+      var hitPos;
+      while ((hitPos = low.indexOf(qLower, lastPos)) >= 0) {
+        if (hitPos > lastPos) frag.appendChild(document.createTextNode(val.slice(lastPos, hitPos)));
+        var mk = document.createElement('mark');
+        mk.className = isCurrentMsg ? 'hl current' : 'hl';
+        mk.textContent = val.slice(hitPos, hitPos + qLen);
+        frag.appendChild(mk);
+        lastPos = hitPos + qLen;
+      }
+      if (lastPos < val.length) frag.appendChild(document.createTextNode(val.slice(lastPos)));
+      if (tn.parentNode) tn.parentNode.replaceChild(frag, tn);
+    }
+  }
+
+  function applySearchHighlights(singleMsgEl) {
+    clearSearchMarks(singleMsgEl || elChatStream);
+    if (!state.search.open || !state.search.query) return;
+    var qLower = state.search.query.toLowerCase();
+    var msgEls = singleMsgEl ? [singleMsgEl] : elChatStream.querySelectorAll('.msg[data-mid]');
+    for (var i = 0; i < msgEls.length; i++) {
+      var el = msgEls[i];
+      var mid = el.getAttribute('data-mid');
+      var isCur = Boolean(state.search.focusMsgId && mid === state.search.focusMsgId);
+      if (isCur && el.className.indexOf('search-focus') < 0) {
+        el.className += ' search-focus';
+      }
+      var bubble = el.querySelector('.bubble');
+      if (bubble) {
+        highlightTextNodesInContainer(bubble, qLower, isCur, state.search.includeTools);
+        if (isCur && state.search.includeTools) {
+          var toolGroup = bubble.querySelector('details.tools-group');
+          var toolDetails = bubble.querySelectorAll('details.tool');
+          var anyToolHit = false;
+          for (var ti = 0; ti < toolDetails.length; ti++) {
+            if (toolDetails[ti].querySelector('mark.hl')) {
+              toolDetails[ti].open = true;
+              anyToolHit = true;
+            }
+          }
+          if (anyToolHit && toolGroup) toolGroup.open = true;
+        }
+      }
+    }
+  }
+
+  function renderChat(forceScroll, anchorOpts) {
     var s = state.activeSession;
     if (!s) {
       elChatStream.innerHTML = '<div class="empty"><h2>Antigravity 远程工作台</h2><p>在左侧栏选择项目继续会话或新建对话；PC 与手机共享同一套实时会话。</p></div>';
+      updateJumpBtn();
       return;
     }
     if (!s.messages || s.messages.length === 0) {
@@ -807,38 +1117,296 @@ details.sec-group summary::-webkit-details-marker{display:none}
           sendCurrent();
         });
       }
+      updateJumpBtn();
       return;
     }
 
     var near = isNearBottom();
     var html = '';
+    if (state.win.windowStart > 0) {
+      html += '<button class="win-sentinel" type="button" data-win-load="up">↑ 还有 ' + state.win.windowStart + ' 条更早历史（上滑自动载入 · 点击加载）</button>';
+    }
     for (var i = 0; i < s.messages.length; i++) {
-      var m = s.messages[i];
-      if (m.role === 'user') {
-        html += '<div class="msg user">' + renderMsgHead(m) + '<div class="bubble">' + escHtml(m.text) + '</div></div>';
-      } else if (m.role === 'system') {
-        html += '<div class="msg system"><div class="bubble">' + escHtml(m.text) + '</div></div>';
-      } else {
-        var toolsHtml = '';
-        if (m.tools && m.tools.length) {
-          toolsHtml = '<div class="tools">';
-          for (var j = 0; j < m.tools.length; j++) toolsHtml += renderToolHtml(m.tools[j]);
-          toolsHtml += '</div>';
-        }
-        var bodyHtml = m.text ? ('<div class="md">' + renderMd(m.text) + '</div>') : (m.status === 'RUNNING' ? '<div style="color:#8c99b2;font-size:13px">正在思考与调用工具...</div>' : '');
-        var errHtml = m.error ? ('<div class="err-box">' + escHtml(m.error) + '</div>') : '';
-        var metaItems = [];
-        if (m.status && m.status !== 'SUCCESS' && m.status !== 'RUNNING' && m.status !== 'DONE') metaItems.push(m.status);
-        if (typeof m.durationSeconds === 'number' && m.durationSeconds > 0) metaItems.push(m.durationSeconds.toFixed(1) + 's');
-        if (m.usage && m.usage.total_tokens) {
-          metaItems.push('tokens ' + m.usage.total_tokens + (m.usage.cache_read_tokens ? (' (cache ' + m.usage.cache_read_tokens + ')') : ''));
-        }
-        var metaHtml = metaItems.length ? ('<div class="meta">' + escHtml(metaItems.join(' · ')) + '</div>') : '';
-        html += '<div class="msg assistant" data-mid="' + escHtml(m.id) + '">' + renderMsgHead(m) + '<div class="bubble">' + toolsHtml + bodyHtml + errHtml + metaHtml + '</div></div>';
-      }
+      html += renderSingleMsgHtml(s.messages[i], state.win.windowStart + i);
+    }
+    var remainingBelow = Math.max(0, state.win.totalMessages - state.win.windowEnd);
+    if (remainingBelow > 0) {
+      html += '<button class="win-sentinel" type="button" data-win-load="down">↓ 还有 ' + remainingBelow + ' 条更新消息（下滑自动载入 · 点击加载）</button>';
     }
     elChatStream.innerHTML = html;
-    scrollToBottom(forceScroll || near);
+    applySearchHighlights();
+    if (anchorOpts) {
+      restoreAnchor(anchorOpts);
+      updateJumpBtn();
+    } else if (isAtWindowTail()) {
+      scrollToBottom(forceScroll || near);
+    } else {
+      updateJumpBtn();
+    }
+  }
+
+  function updateSingleMessageDom(m, globalIdx, forceScroll) {
+    if (!m || !m.id) {
+      renderChat(forceScroll);
+      return;
+    }
+    var near = isNearBottom();
+    var existing = findMsgElementById(m.id);
+    if (existing) {
+      var prevGroup = existing.querySelector('details.tools-group');
+      var prevGroupOpen = Boolean(prevGroup && prevGroup.open);
+      var prevOpenTools = {};
+      var oldTools = existing.querySelectorAll('details.tool');
+      for (var oi = 0; oi < oldTools.length; oi++) {
+        if (oldTools[oi].open) prevOpenTools[oi] = true;
+      }
+      var wrap = document.createElement('div');
+      wrap.innerHTML = renderSingleMsgHtml(m, globalIdx);
+      var nextEl = wrap.firstChild;
+      if (nextEl && existing.parentNode) {
+        if (prevGroupOpen) {
+          var nextGroup = nextEl.querySelector('details.tools-group');
+          if (nextGroup) nextGroup.open = true;
+        }
+        var nextTools = nextEl.querySelectorAll('details.tool');
+        for (var ni = 0; ni < nextTools.length; ni++) {
+          if (prevOpenTools[ni]) nextTools[ni].open = true;
+        }
+        existing.parentNode.replaceChild(nextEl, existing);
+        if (state.search.open && state.search.query) applySearchHighlights(nextEl);
+        scrollToBottom(forceScroll || near);
+        return;
+      }
+    }
+    renderChat(forceScroll);
+  }
+
+  function syncWindowMetaFromPayload(data) {
+    var msgs = (data && Array.isArray(data.messages)) ? data.messages : [];
+    var total = typeof data.totalMessages === 'number' ? data.totalMessages : msgs.length;
+    var start = typeof data.windowStart === 'number' ? data.windowStart : Math.max(0, total - msgs.length);
+    var end = typeof data.windowEnd === 'number' ? data.windowEnd : (start + msgs.length);
+    state.win.totalMessages = total;
+    state.win.windowStart = start;
+    state.win.windowEnd = end;
+    state.win.hasUnreadBelow = false;
+  }
+
+  function trimExcessTailForSliding() {
+    var s = state.activeSession;
+    if (!s || !s.messages) return;
+    if (s.messages.length > state.win.maxRendered) {
+      var excess = s.messages.length - state.win.maxRendered;
+      s.messages.splice(s.messages.length - excess, excess);
+      state.win.windowEnd -= excess;
+    }
+  }
+
+  function trimExcessHeadForSliding() {
+    var s = state.activeSession;
+    if (!s || !s.messages) return;
+    if (s.messages.length > state.win.maxRendered) {
+      var excess = s.messages.length - state.win.maxRendered;
+      s.messages.splice(0, excess);
+      state.win.windowStart += excess;
+    }
+  }
+
+  function slideWindowUp() {
+    if (!state.activeId || !state.activeSession || state.win.loading || state.win.windowStart <= 0) return;
+    state.win.loading = true;
+    state.win.lastSlideAt = Date.now();
+    var beforeIdx = state.win.windowStart;
+    var anchor = captureVisibleAnchor(false);
+    api('GET', '/ag/api/sessions/' + encodeURIComponent(state.activeId) + '/messages?before=' + beforeIdx + '&limit=' + state.win.step)
+      .then(function(d) {
+        state.win.loading = false;
+        if (!state.activeSession || !d || !Array.isArray(d.messages) || d.messages.length === 0) return;
+        state.win.totalMessages = typeof d.totalMessages === 'number' ? d.totalMessages : state.win.totalMessages;
+        state.activeSession.messages = d.messages.concat(state.activeSession.messages);
+        state.win.windowStart = d.windowStart;
+        trimExcessTailForSliding();
+        renderChat(false, anchor);
+      })
+      .catch(function() { state.win.loading = false; });
+  }
+
+  function slideWindowDown() {
+    if (!state.activeId || !state.activeSession || state.win.loading || state.win.windowEnd >= state.win.totalMessages) return;
+    state.win.loading = true;
+    state.win.lastSlideAt = Date.now();
+    var afterIdx = state.win.windowEnd;
+    var anchor = captureVisibleAnchor(true);
+    api('GET', '/ag/api/sessions/' + encodeURIComponent(state.activeId) + '/messages?after=' + afterIdx + '&limit=' + state.win.step)
+      .then(function(d) {
+        state.win.loading = false;
+        if (!state.activeSession || !d || !Array.isArray(d.messages) || d.messages.length === 0) return;
+        state.win.totalMessages = typeof d.totalMessages === 'number' ? d.totalMessages : state.win.totalMessages;
+        state.activeSession.messages = state.activeSession.messages.concat(d.messages);
+        state.win.windowEnd = d.windowEnd;
+        if (state.win.windowEnd >= state.win.totalMessages) state.win.hasUnreadBelow = false;
+        trimExcessHeadForSliding();
+        renderChat(false, anchor);
+      })
+      .catch(function() { state.win.loading = false; });
+  }
+
+  function jumpToLatestTail() {
+    if (!state.activeId || !state.activeSession) return;
+    if (isAtWindowTail() && !state.win.hasUnreadBelow) {
+      scrollToBottom(true);
+      return;
+    }
+    if (state.win.loading) return;
+    state.win.loading = true;
+    api('GET', '/ag/api/sessions/' + encodeURIComponent(state.activeId) + '/messages?limit=' + state.win.windowSize)
+      .then(function(d) {
+        state.win.loading = false;
+        if (!state.activeSession || !d || !Array.isArray(d.messages)) return;
+        state.activeSession.messages = d.messages;
+        syncWindowMetaFromPayload(d);
+        renderChat(true);
+      })
+      .catch(function() { state.win.loading = false; });
+  }
+
+  function onChatScroll() {
+    updateJumpBtn();
+    if (!state.activeSession || state.win.loading) return;
+    var now = Date.now();
+    if (now - state.win.lastSlideAt < 140) return;
+    if (elChat.scrollTop < 200 && state.win.windowStart > 0) {
+      slideWindowUp();
+      return;
+    }
+    var distBottom = elChat.scrollHeight - elChat.scrollTop - elChat.clientHeight;
+    if (distBottom < 200 && state.win.windowEnd < state.win.totalMessages) {
+      slideWindowDown();
+    }
+  }
+
+  function openChatSearch(open) {
+    state.search.open = Boolean(open);
+    elChatSearchBar.className = state.search.open ? 'chat-search-bar open' : 'chat-search-bar';
+    if (state.search.open) {
+      elChatSearchInput.focus();
+      elChatSearchInput.select();
+      if (state.search.query) runChatSearch();
+    } else {
+      state.search.focusMsgId = '';
+      state.search.listOpen = false;
+      elChatSearchResults.className = 'chat-search-results';
+      clearSearchMarks(elChatStream);
+    }
+  }
+
+  function renderSearchResultsList() {
+    var list = state.search.matches || [];
+    if (!state.search.query) {
+      elChatSearchCount.textContent = '';
+      elChatSearchResults.innerHTML = '';
+      elChatSearchResults.className = 'chat-search-results';
+      return;
+    }
+    if (!list.length) {
+      elChatSearchCount.textContent = '0 / 0';
+      elChatSearchResults.innerHTML = '<div class="search-hit" style="color:#7e8ea8;cursor:default">未找到包含该关键字的对话</div>';
+      elChatSearchResults.className = state.search.listOpen ? 'chat-search-results open' : 'chat-search-results';
+      return;
+    }
+    elChatSearchCount.textContent = (state.search.activeIdx >= 0 ? (state.search.activeIdx + 1) : 0) + ' / ' + list.length;
+    var html = '';
+    for (var i = list.length - 1; i >= 0; i--) {
+      var item = list[i];
+      var cls = i === state.search.activeIdx ? 'search-hit active' : 'search-hit';
+      var roleTag = item.role === 'user' ? '你' : (item.role === 'system' ? '系统' : '助手');
+      var extra = item.matchedInTool ? ' · 工具输出' : '';
+      var timeStr = formatMsgTime(item.ts);
+      html += '<div class="' + cls + '" data-hit-idx="' + i + '">' +
+        '<div class="search-hit-meta"><span>#' + (i + 1) + ' ' + escHtml(roleTag + extra) + '</span><span>' + escHtml(timeStr) + '</span></div>' +
+        '<div class="search-hit-snip">' + escHtml(item.snippet || '') + '</div></div>';
+    }
+    elChatSearchResults.innerHTML = html;
+    elChatSearchResults.className = state.search.listOpen ? 'chat-search-results open' : 'chat-search-results';
+  }
+
+  function focusMessageInDom(mid) {
+    var el = findMsgElementById(mid);
+    if (!el) return;
+    applySearchHighlights();
+    var firstMark = el.querySelector('mark.hl.current') || el;
+    if (firstMark && typeof firstMark.scrollIntoView === 'function') {
+      try {
+        firstMark.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      } catch (e) {
+        firstMark.scrollIntoView(false);
+      }
+    }
+    updateJumpBtn();
+  }
+
+  function jumpToSearchMatch(matchIdx) {
+    var list = state.search.matches || [];
+    if (!list.length || !state.activeId || !state.activeSession) return;
+    var idx = ((matchIdx % list.length) + list.length) % list.length;
+    var hit = list[idx];
+    state.search.activeIdx = idx;
+    state.search.focusMsgId = hit.id;
+    renderSearchResultsList();
+
+    if (hit.index >= state.win.windowStart && hit.index < state.win.windowEnd && findMsgElementById(hit.id)) {
+      focusMessageInDom(hit.id);
+      return;
+    }
+
+    state.win.loading = true;
+    api('GET', '/ag/api/sessions/' + encodeURIComponent(state.activeId) + '/messages?around=' + hit.index + '&limit=' + state.win.windowSize)
+      .then(function(d) {
+        state.win.loading = false;
+        if (!state.activeSession || !d || !Array.isArray(d.messages)) return;
+        state.activeSession.messages = d.messages;
+        syncWindowMetaFromPayload(d);
+        renderChat(false);
+        focusMessageInDom(hit.id);
+      })
+      .catch(function(err) {
+        state.win.loading = false;
+        showToast('跳转失败：' + err.message);
+      });
+  }
+
+  function runChatSearch() {
+    var q = (elChatSearchInput.value || '').trim();
+    state.search.query = q;
+    state.search.includeTools = Boolean(elChkSearchTools && elChkSearchTools.checked);
+    if (!q || !state.activeId) {
+      state.search.matches = [];
+      state.search.activeIdx = -1;
+      state.search.focusMsgId = '';
+      renderSearchResultsList();
+      clearSearchMarks(elChatStream);
+      return;
+    }
+    var seq = ++state.search.reqSeq;
+    elChatSearchCount.textContent = '...';
+    api('GET', '/ag/api/sessions/' + encodeURIComponent(state.activeId) + '/search?q=' + encodeURIComponent(q) + '&includeTools=' + (state.search.includeTools ? '1' : '0'))
+      .then(function(d) {
+        if (seq !== state.search.reqSeq) return;
+        state.search.matches = (d && Array.isArray(d.matches)) ? d.matches : [];
+        if (state.search.matches.length > 0) {
+          jumpToSearchMatch(state.search.matches.length - 1);
+        } else {
+          state.search.activeIdx = -1;
+          state.search.focusMsgId = '';
+          renderSearchResultsList();
+          clearSearchMarks(elChatStream);
+        }
+      })
+      .catch(function(err) {
+        if (seq !== state.search.reqSeq) return;
+        elChatSearchCount.textContent = '错误';
+        showToast('搜索失败：' + err.message);
+      });
   }
 
   function findLatestConvForProject(projId) {
@@ -979,11 +1547,61 @@ details.sec-group summary::-webkit-details-marker{display:none}
     return null;
   }
 
+  function pushLiveMessage(msg, forceScroll) {
+    if (!state.activeSession || !msg) return;
+    if (findMsg(msg.id)) return;
+    state.win.totalMessages += 1;
+    if (!isAtWindowTail()) {
+      state.win.hasUnreadBelow = true;
+      if (forceScroll) {
+        jumpToLatestTail();
+      } else {
+        updateJumpBtn();
+      }
+      return;
+    }
+    state.activeSession.messages.push(msg);
+    state.win.windowEnd = state.win.totalMessages;
+    var trimmed = false;
+    if (state.activeSession.messages.length > state.win.maxRendered) {
+      trimExcessHeadForSliding();
+      trimmed = true;
+    }
+    if (trimmed || elChatStream.querySelector('.empty')) {
+      renderChat(forceScroll);
+    } else {
+      var near = isNearBottom();
+      var globalIdx = state.win.windowStart + state.activeSession.messages.length - 1;
+      var wrap = document.createElement('div');
+      wrap.innerHTML = renderSingleMsgHtml(msg, globalIdx);
+      if (wrap.firstChild) {
+        elChatStream.appendChild(wrap.firstChild);
+        if (state.search.open && state.search.query) applySearchHighlights(wrap.firstChild);
+      }
+      scrollToBottom(forceScroll || near);
+    }
+  }
+
+  function findMsgIndex(id) {
+    if (!state.activeSession || !state.activeSession.messages) return -1;
+    var arr = state.activeSession.messages;
+    for (var i = arr.length - 1; i >= 0; i--) {
+      if (arr[i].id === id) return i;
+    }
+    return -1;
+  }
+
   function connectSession(sid) {
     closeSse();
     state.activeId = sid;
+    state.win.loading = false;
+    state.win.hasUnreadBelow = false;
+    state.search.matches = [];
+    state.search.activeIdx = -1;
+    state.search.focusMsgId = '';
+    if (state.search.open) renderSearchResultsList();
     try { localStorage.setItem('ag_last_session', sid); } catch (e) {}
-    var es = new EventSource('/ag/api/sessions/' + encodeURIComponent(sid) + '/events');
+    var es = new EventSource('/ag/api/sessions/' + encodeURIComponent(sid) + '/events?limit=' + state.win.windowSize);
     state.es = es;
 
     es.onopen = function() {
@@ -997,11 +1615,14 @@ details.sec-group summary::-webkit-details-marker{display:none}
 
     es.addEventListener('snapshot', function(e) {
       try {
-        state.activeSession = JSON.parse(e.data);
+        var snap = JSON.parse(e.data);
+        state.activeSession = snap;
+        syncWindowMetaFromPayload(snap);
         state.sseConnected = true;
         updateHeader();
         renderDrawerLists();
         renderChat(true);
+        if (state.search.open && state.search.query) runChatSearch();
         if (elHandoffMask.className.indexOf('open') >= 0) loadHandoffDoc();
         if (elFilesMask.className.indexOf('open') >= 0) initFilesPanel(true);
       } catch (err) {}
@@ -1022,13 +1643,12 @@ details.sec-group summary::-webkit-details-marker{display:none}
       try {
         var d = JSON.parse(e.data);
         if (!state.activeSession) return;
-        if (!findMsg(d.message.id)) state.activeSession.messages.push(d.message);
         if (d.session) {
           state.activeSession.status = d.session.status;
           state.activeSession.title = d.session.title;
         }
         updateHeader();
-        renderChat(true);
+        pushLiveMessage(d.message, true);
       } catch (err) {}
     });
 
@@ -1036,15 +1656,17 @@ details.sec-group summary::-webkit-details-marker{display:none}
       try {
         var d = JSON.parse(e.data);
         if (!state.activeSession) return;
-        var m = findMsg(d.messageId);
+        var idx = findMsgIndex(d.messageId);
+        var m = idx >= 0 ? state.activeSession.messages[idx] : null;
         if (!m) {
-          m = { id: d.messageId, role: 'assistant', text: '', tools: [], subagents: [], status: 'RUNNING', error: '', durationSeconds: 0, usage: null, ts: Date.now(), origin: 'cli' };
-          state.activeSession.messages.push(m);
+          m = { id: d.messageId, role: 'assistant', text: d.textDelta || '', tools: [], subagents: [], status: 'RUNNING', error: '', durationSeconds: typeof d.durationSeconds === 'number' ? d.durationSeconds : 0, usage: d.usage || null, ts: Date.now(), origin: 'cli' };
+          pushLiveMessage(m, false);
+          return;
         }
         if (d.textDelta) m.text += d.textDelta;
         if (d.usage) m.usage = d.usage;
         if (typeof d.durationSeconds === 'number') m.durationSeconds = d.durationSeconds;
-        renderChat(false);
+        updateSingleMessageDom(m, state.win.windowStart + idx, false);
       } catch (err) {}
     });
 
@@ -1052,17 +1674,19 @@ details.sec-group summary::-webkit-details-marker{display:none}
       try {
         var d = JSON.parse(e.data);
         if (!state.activeSession) return;
-        var m = findMsg(d.messageId);
+        var idx = findMsgIndex(d.messageId);
+        var m = idx >= 0 ? state.activeSession.messages[idx] : null;
         if (!m) {
-          m = { id: d.messageId, role: 'assistant', text: '', tools: [], subagents: [], status: 'RUNNING', error: '', durationSeconds: 0, usage: null, ts: Date.now(), origin: 'cli' };
-          state.activeSession.messages.push(m);
+          m = { id: d.messageId, role: 'assistant', text: '', tools: [d.tool], subagents: [], status: 'RUNNING', error: '', durationSeconds: 0, usage: null, ts: Date.now(), origin: 'cli' };
+          pushLiveMessage(m, false);
+          return;
         }
         var found = false;
         for (var i = 0; i < m.tools.length; i++) {
           if (m.tools[i].stepIndex === d.tool.stepIndex) { m.tools[i] = d.tool; found = true; break; }
         }
         if (!found) m.tools.push(d.tool);
-        renderChat(false);
+        updateSingleMessageDom(m, state.win.windowStart + idx, false);
       } catch (err) {}
     });
 
@@ -1070,17 +1694,6 @@ details.sec-group summary::-webkit-details-marker{display:none}
       try {
         var d = JSON.parse(e.data);
         if (!state.activeSession) return;
-        var m = findMsg(d.message.id);
-        if (m) {
-          m.text = d.message.text;
-          m.tools = d.message.tools || m.tools;
-          m.status = d.message.status;
-          m.error = d.message.error;
-          m.durationSeconds = d.message.durationSeconds;
-          m.usage = d.message.usage;
-        } else {
-          state.activeSession.messages.push(d.message);
-        }
         if (d.session) {
           state.activeSession.status = d.session.status;
           state.activeSession.conversationId = d.session.conversationId;
@@ -1090,7 +1703,19 @@ details.sec-group summary::-webkit-details-marker{display:none}
           state.activeSession.desktopNewer = d.session.desktopNewer;
         }
         updateHeader();
-        renderChat(false);
+        var idx = findMsgIndex(d.message.id);
+        var m = idx >= 0 ? state.activeSession.messages[idx] : null;
+        if (m) {
+          m.text = d.message.text;
+          m.tools = d.message.tools || m.tools;
+          m.status = d.message.status;
+          m.error = d.message.error;
+          m.durationSeconds = d.message.durationSeconds;
+          m.usage = d.message.usage;
+          updateSingleMessageDom(m, state.win.windowStart + idx, false);
+        } else {
+          pushLiveMessage(d.message, false);
+        }
       } catch (err) {}
     });
 
@@ -1109,9 +1734,10 @@ details.sec-group summary::-webkit-details-marker{display:none}
           if (d.status) state.activeSession.status = d.status;
           if (typeof d.processActive === 'boolean') state.activeSession.processActive = d.processActive;
         }
-        if (d.message && !findMsg(d.message.id)) state.activeSession.messages.push(d.message);
         updateHeader();
-        renderChat(false);
+        if (d.message && !findMsg(d.message.id)) {
+          pushLiveMessage(d.message, false);
+        }
       } catch (err) {}
     });
 
@@ -1146,6 +1772,28 @@ details.sec-group summary::-webkit-details-marker{display:none}
     });
   }
 
+  function interruptAndSend() {
+    var s = state.activeSession;
+    if (!s || !state.activeId) return;
+    var text = elInput.value.trim();
+    if (!text) {
+      showToast('请先输入要插话的内容');
+      elInput.focus();
+      return;
+    }
+    elInput.value = '';
+    autoResize();
+    updateComposerButtons();
+    showToast('正在停止当前回合并插话发送...', 2200);
+    api('POST', '/ag/api/sessions/' + encodeURIComponent(state.activeId) + '/interrupt-send', { content: text })
+      .catch(function(err) {
+        elInput.value = text;
+        autoResize();
+        updateComposerButtons();
+        showToast('插话失败：' + err.message, 3500);
+      });
+  }
+
   function sendCurrent() {
     var s = state.activeSession;
     if (s && s.status === 'running') {
@@ -1161,15 +1809,18 @@ details.sec-group summary::-webkit-details-marker{display:none}
       if (!defProj) { showToast('请先选择项目'); openDrawer(true); return; }
       elInput.value = '';
       autoResize();
+      updateComposerButtons();
       createAndOpenSession({ projectId: defProj, initialPrompt: text });
       return;
     }
     elInput.value = '';
     autoResize();
+    updateComposerButtons();
     api('POST', '/ag/api/sessions/' + encodeURIComponent(state.activeId) + '/message', { content: text })
       .catch(function(err) {
         elInput.value = text;
         autoResize();
+        updateComposerButtons();
         showToast('发送失败：' + err.message, 3500);
       });
   }
@@ -1965,8 +2616,8 @@ details.sec-group summary::-webkit-details-marker{display:none}
     elHandoffDocPreview.className = open ? 'doc-preview open' : 'doc-preview';
   });
 
-  elChat.addEventListener('scroll', updateJumpBtn);
-  elBtnJumpBottom.addEventListener('click', function(){ scrollToBottom(true); });
+  elChat.addEventListener('scroll', onChatScroll);
+  elBtnJumpBottom.addEventListener('click', jumpToLatestTail);
   elChat.addEventListener('click', function(e) {
     var t = e.target;
     if (t && t.className && String(t.className).indexOf('code-copy') >= 0) {
@@ -1976,12 +2627,71 @@ details.sec-group summary::-webkit-details-marker{display:none}
       return;
     }
     while (t && t !== elChat) {
-      if (t.getAttribute && t.getAttribute('data-switch-bypass')) {
-        elSelMode.value = 'bypass';
-        applySettings();
+      if (t.getAttribute) {
+        var winLoad = t.getAttribute('data-win-load');
+        if (winLoad === 'up') { slideWindowUp(); return; }
+        if (winLoad === 'down') { slideWindowDown(); return; }
+        if (t.getAttribute('data-switch-bypass')) {
+          elSelMode.value = 'bypass';
+          applySettings();
+          return;
+        }
+      }
+      t = t.parentNode;
+    }
+  });
+
+  initChatWidthSetting();
+  if (elRngChatWidth) {
+    elRngChatWidth.addEventListener('input', function() {
+      applyChatWidthPct(elRngChatWidth.value, true);
+    });
+  }
+
+  elBtnChatSearch.addEventListener('click', function() { openChatSearch(!state.search.open); });
+  elBtnSearchClose.addEventListener('click', function() { openChatSearch(false); });
+  elBtnSearchPrev.addEventListener('click', function() {
+    if (state.search.matches.length) jumpToSearchMatch(state.search.activeIdx - 1);
+  });
+  elBtnSearchNext.addEventListener('click', function() {
+    if (state.search.matches.length) jumpToSearchMatch(state.search.activeIdx + 1);
+  });
+  elBtnSearchList.addEventListener('click', function() {
+    state.search.listOpen = !state.search.listOpen;
+    renderSearchResultsList();
+  });
+  elChkSearchTools.addEventListener('change', function() {
+    if (state.search.query) runChatSearch();
+  });
+  elChatSearchInput.addEventListener('input', function() {
+    if (state.search.timer) clearTimeout(state.search.timer);
+    state.search.timer = setTimeout(runChatSearch, 180);
+  });
+  elChatSearchInput.addEventListener('keydown', function(e) {
+    if (e.key === 'Escape') { e.preventDefault(); openChatSearch(false); return; }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (!state.search.matches.length) {
+        runChatSearch();
+      } else {
+        jumpToSearchMatch(e.shiftKey ? (state.search.activeIdx - 1) : (state.search.activeIdx + 1));
+      }
+    }
+  });
+  elChatSearchResults.addEventListener('click', function(e) {
+    var t = e.target;
+    while (t && t !== elChatSearchResults) {
+      if (t.getAttribute && t.getAttribute('data-hit-idx') !== null) {
+        jumpToSearchMatch(parseInt(t.getAttribute('data-hit-idx'), 10));
         return;
       }
       t = t.parentNode;
+    }
+  });
+  document.addEventListener('keydown', function(e) {
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && String(e.key || '').toLowerCase() === 'f') {
+      e.preventDefault();
+      openChatSearch(true);
     }
   });
 
@@ -2012,11 +2722,25 @@ details.sec-group summary::-webkit-details-marker{display:none}
   elSelMode.addEventListener('change', applySettings);
 
   elBtnSend.addEventListener('click', sendCurrent);
-  elInput.addEventListener('input', autoResize);
+  elBtnInterruptSend.addEventListener('click', interruptAndSend);
+  elInput.addEventListener('input', function() {
+    autoResize();
+    updateComposerButtons();
+  });
   elInput.addEventListener('keydown', function(e) {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && (window.innerWidth >= 768 || e.ctrlKey || e.metaKey)) {
-      e.preventDefault();
-      sendCurrent();
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      var isRunning = Boolean(state.activeSession && state.activeSession.status === 'running');
+      if (isRunning) {
+        if ((e.ctrlKey || e.metaKey) && (elInput.value || '').trim()) {
+          e.preventDefault();
+          interruptAndSend();
+        }
+        return;
+      }
+      if (window.innerWidth >= 768 || e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        sendCurrent();
+      }
     }
   });
 

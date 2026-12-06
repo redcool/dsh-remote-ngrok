@@ -16,8 +16,10 @@ const SESSIONS_FILE = path.join(__dirname, 'ag_sessions.json');
 const UI_FILE = path.join(__dirname, 'antigravity.html');
 
 const MAX_TOOL_OUTPUT_CHARS = 8000;
-const MAX_MESSAGES_PER_SESSION = 200;
-const DEFAULT_HISTORY_LIMIT = 80;
+const MAX_MESSAGES_PER_SESSION = 600;
+const MAX_PERSISTED_MESSAGES = 200;
+const DEFAULT_HISTORY_LIMIT = 400;
+const DEFAULT_WINDOW_LIMIT = 30;
 const MAX_SESSIONS = 40;
 const IDLE_CLOSE_NO_CLIENT_MS = 15 * 60 * 1000;
 const IDLE_CLOSE_WITH_CLIENT_MS = 45 * 60 * 1000;
@@ -355,6 +357,153 @@ function matchProjectForText(title, preview, projects, tags) {
     if (textMatchesKey(hayPreview, c.key)) return c.proj;
   }
   return projects.find((p) => p.id.toLowerCase() === 'opengameprj') || projects[0];
+}
+
+function sliceSessionMessages(messages, opts) {
+  const list = Array.isArray(messages) ? messages : [];
+  const totalMessages = list.length;
+  const o = opts || {};
+  const limit = Math.min(100, Math.max(1, parseInt(o.limit, 10) || DEFAULT_WINDOW_LIMIT));
+  let start = 0;
+  let end = totalMessages;
+
+  if (o.around !== undefined && o.around !== null && o.around !== '') {
+    const target = Math.max(0, Math.min(Math.max(0, totalMessages - 1), parseInt(o.around, 10) || 0));
+    const half = Math.floor(limit / 2);
+    start = Math.max(0, target - half);
+    end = Math.min(totalMessages, start + limit);
+    if (end - start < limit && start > 0) {
+      start = Math.max(0, end - limit);
+    }
+  } else if (o.before !== undefined && o.before !== null && o.before !== '') {
+    const beforeIdx = Math.max(0, Math.min(totalMessages, parseInt(o.before, 10) || 0));
+    end = beforeIdx;
+    start = Math.max(0, end - limit);
+  } else if (o.after !== undefined && o.after !== null && o.after !== '') {
+    const afterIdx = Math.max(0, Math.min(totalMessages, parseInt(o.after, 10) || 0));
+    start = afterIdx;
+    end = Math.min(totalMessages, start + limit);
+  } else {
+    start = Math.max(0, totalMessages - limit);
+    end = totalMessages;
+  }
+
+  return {
+    messages: list.slice(start, end),
+    totalMessages,
+    windowStart: start,
+    windowEnd: end,
+    hasMoreBefore: start > 0,
+    hasMoreAfter: end < totalMessages,
+  };
+}
+
+function buildSearchSnippet(sourceText, queryLower, radius) {
+  const clean = String(sourceText || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  const idx = clean.toLowerCase().indexOf(queryLower);
+  const pad = radius || 38;
+  if (idx < 0) return clean.slice(0, pad * 2);
+  const start = Math.max(0, idx - pad);
+  const end = Math.min(clean.length, idx + queryLower.length + pad);
+  return (start > 0 ? '...' : '') + clean.slice(start, end) + (end < clean.length ? '...' : '');
+}
+
+function countOccurrences(hayLower, needleLower) {
+  if (!hayLower || !needleLower) return 0;
+  let count = 0;
+  let pos = 0;
+  while (true) {
+    const hit = hayLower.indexOf(needleLower, pos);
+    if (hit < 0) break;
+    count++;
+    pos = hit + needleLower.length;
+  }
+  return count;
+}
+
+function searchSessionMessages(messages, query, opts) {
+  const list = Array.isArray(messages) ? messages : [];
+  const q = String(query || '').trim();
+  const o = opts || {};
+  const includeTools = Boolean(o.includeTools);
+  const maxResults = Math.min(300, Math.max(1, parseInt(o.limit, 10) || 150));
+
+  if (!q) {
+    return {
+      query: '',
+      includeTools,
+      totalMessages: list.length,
+      totalMatches: 0,
+      matches: [],
+    };
+  }
+
+  const qLow = q.toLowerCase();
+  const matches = [];
+
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    if (!m) continue;
+    // 跳过内部历史分割/折叠系统提示条，只检索真实对话内容
+    if (m.role === 'system' && /^(hist_div_|hist_trunc_)/.test(String(m.id || ''))) continue;
+
+    const mainText = String(m.text || '') + (m.error ? ('\n' + String(m.error)) : '');
+    const mainLower = mainText.toLowerCase();
+    const mainHits = countOccurrences(mainLower, qLow);
+    let toolHits = 0;
+    let firstToolHitText = '';
+
+    if (includeTools && Array.isArray(m.tools) && m.tools.length) {
+      for (const t of m.tools) {
+        if (!t) continue;
+        const parts = [];
+        if (t.name) parts.push(String(t.name));
+        if (t.parameters !== undefined && t.parameters !== null) {
+          parts.push(typeof t.parameters === 'string' ? t.parameters : JSON.stringify(t.parameters));
+        }
+        if (t.input !== undefined && t.input !== null) {
+          parts.push(typeof t.input === 'string' ? t.input : JSON.stringify(t.input));
+        }
+        if (t.output !== undefined && t.output !== null && t.output !== '') {
+          parts.push(typeof t.output === 'string' ? t.output : JSON.stringify(t.output));
+        }
+        if (t.error !== undefined && t.error !== null && t.error !== '') {
+          parts.push(typeof t.error === 'string' ? t.error : JSON.stringify(t.error));
+        }
+        const joined = parts.join(' ');
+        const hits = countOccurrences(joined.toLowerCase(), qLow);
+        if (hits > 0) {
+          toolHits += hits;
+          if (!firstToolHitText) firstToolHitText = joined;
+        }
+      }
+    }
+
+    const totalHits = mainHits + toolHits;
+    if (totalHits > 0) {
+      const matchedInTool = mainHits === 0 && toolHits > 0;
+      const snippetSource = matchedInTool ? firstToolHitText : mainText;
+      matches.push({
+        index: i,
+        id: m.id || ('idx_' + i),
+        role: m.role || 'assistant',
+        ts: Number(m.ts) || 0,
+        origin: m.origin || '',
+        matchCount: totalHits,
+        matchedInTool,
+        snippet: buildSearchSnippet(snippetSource, qLow, 40),
+      });
+    }
+  }
+
+  return {
+    query: q,
+    includeTools,
+    totalMessages: list.length,
+    totalMatches: matches.length,
+    matches: matches.slice(0, maxResults),
+  };
 }
 
 function buildCleanAgyEnv(baseEnv) {
@@ -1147,7 +1296,13 @@ function createAntigravityAdapter(options) {
       const list = Array.from(sessions.values())
         .sort((a, b) => b.updatedAt - a.updatedAt)
         .slice(0, MAX_SESSIONS)
-        .map(serializeSession);
+        .map((s) => {
+          const obj = serializeSession(s);
+          if (Array.isArray(obj.messages) && obj.messages.length > MAX_PERSISTED_MESSAGES) {
+            obj.messages = obj.messages.slice(-MAX_PERSISTED_MESSAGES);
+          }
+          return obj;
+        });
       fs.writeFileSync(sessionsFile, JSON.stringify(list, null, 2), 'utf8');
     } catch (e) {
       log('[ag] persistSessions error: ' + e.message);
@@ -1285,6 +1440,25 @@ function createAntigravityAdapter(options) {
       historyLoaded: Boolean(s.historyLoaded),
       cliEnvHintSent: Boolean(s.cliEnvHintSent),
       messages: s.messages,
+      totalMessages: s.messages.length,
+      windowStart: 0,
+      windowEnd: s.messages.length,
+      hasMoreBefore: false,
+      hasMoreAfter: false,
+    });
+  }
+
+  function serializeSessionWindow(s, windowLimit) {
+    const sliced = sliceSessionMessages(s.messages, { limit: windowLimit || DEFAULT_WINDOW_LIMIT });
+    return Object.assign(serializeSessionSummary(s), {
+      historyLoaded: Boolean(s.historyLoaded),
+      cliEnvHintSent: Boolean(s.cliEnvHintSent),
+      messages: sliced.messages,
+      totalMessages: sliced.totalMessages,
+      windowStart: sliced.windowStart,
+      windowEnd: sliced.windowEnd,
+      hasMoreBefore: sliced.hasMoreBefore,
+      hasMoreAfter: sliced.hasMoreAfter,
     });
   }
 
@@ -1571,6 +1745,7 @@ function createAntigravityAdapter(options) {
       try {
         if (forceKill) {
           p.kill();
+          setTimeout(finish, 2500).unref();
         } else {
           if (p.stdin && !p.stdin.destroyed) p.stdin.end();
           setTimeout(() => {
@@ -2661,7 +2836,7 @@ ${cards}
         return true;
       }
 
-      const m = /^\/ag\/api\/sessions\/([a-zA-Z0-9_-]+)(?:\/(events|message|cancel|release|settings|sync-desktop|sync-doc|handoff))?$/.exec(p);
+      const m = /^\/ag\/api\/sessions\/([a-zA-Z0-9_-]+)(?:\/(events|message|messages|search|cancel|interrupt-send|release|settings|sync-desktop|sync-doc|handoff))?$/.exec(p);
       if (m) {
         const sid = m[1];
         const action = m[2] || '';
@@ -2674,7 +2849,33 @@ ${cards}
         if (!action && req.method === 'GET') {
           res.__tag = 'ag-api';
           ensureLatestHistoryLoaded(s);
-          sendJson(res, 200, { session: serializeSession(s) });
+          const rawLimit = u.searchParams.get('limit');
+          const sessionObj = rawLimit ? serializeSessionWindow(s, rawLimit) : serializeSession(s);
+          sendJson(res, 200, { session: sessionObj });
+          return true;
+        }
+
+        if (action === 'messages' && req.method === 'GET') {
+          res.__tag = 'ag-api';
+          ensureLatestHistoryLoaded(s);
+          const sliced = sliceSessionMessages(s.messages, {
+            before: u.searchParams.get('before'),
+            after: u.searchParams.get('after'),
+            around: u.searchParams.get('around'),
+            limit: u.searchParams.get('limit') || DEFAULT_WINDOW_LIMIT,
+          });
+          sendJson(res, 200, Object.assign({ ok: true, sessionId: s.id }, sliced));
+          return true;
+        }
+
+        if (action === 'search' && req.method === 'GET') {
+          res.__tag = 'ag-api';
+          ensureLatestHistoryLoaded(s);
+          const q = u.searchParams.get('q') || '';
+          const includeTools = u.searchParams.get('includeTools') === '1' || u.searchParams.get('includeTools') === 'true';
+          const limit = u.searchParams.get('limit') || 150;
+          const result = searchSessionMessages(s.messages, q, { includeTools, limit });
+          sendJson(res, 200, Object.assign({ ok: true, sessionId: s.id }, result));
           return true;
         }
 
@@ -2694,6 +2895,10 @@ ${cards}
         if (action === 'events' && req.method === 'GET') {
           res.__tag = 'ag-sse';
           ensureLatestHistoryLoaded(s);
+          const rawLimit = u.searchParams.get('limit');
+          const snapPayload = u.searchParams.get('full') === '1'
+            ? serializeSession(s)
+            : serializeSessionWindow(s, rawLimit || DEFAULT_WINDOW_LIMIT);
           res.writeHead(200, {
             'Content-Type': 'text/event-stream; charset=utf-8',
             'Cache-Control': 'no-cache, no-transform',
@@ -2701,7 +2906,7 @@ ${cards}
             'X-Accel-Buffering': 'no',
           });
           res.write('retry: 3000\n\n');
-          res.write('event: snapshot\ndata: ' + JSON.stringify(serializeSession(s)) + '\n\n');
+          res.write('event: snapshot\ndata: ' + JSON.stringify(snapPayload) + '\n\n');
           s.sseClients.add(res);
           req.on('close', () => {
             s.sseClients.delete(res);
@@ -2731,6 +2936,31 @@ ${cards}
           return true;
         }
 
+        if (action === 'interrupt-send' && req.method === 'POST') {
+          res.__tag = 'ag-api';
+          const body = await readJsonBody(req);
+          const content = String((body && body.content) || '').trim();
+          if (!content) {
+            sendJson(res, 400, { error: '插话内容不能为空' });
+            return true;
+          }
+          const wasRunning = s.status === 'running' || Boolean(s.proc);
+          if (wasRunning) {
+            await releaseProcess(s, true);
+            s.status = 'idle';
+            if (s.currentAssistantMsg) {
+              s.currentAssistantMsg.status = 'CANCELED';
+              s.currentAssistantMsg = null;
+            }
+            broadcast(s, 'status', { status: 'idle', processActive: false, canceled: true, interrupted: true, session: serializeSessionSummary(s) });
+            // 留出短暂窗口让刚退出的 agy 子进程释放 SQLite 会话锁
+            await new Promise((r) => setTimeout(r, opts.interruptSettleMs != null ? opts.interruptSettleMs : 150));
+          }
+          const msg = sendUserMessage(s, content);
+          sendJson(res, 200, { ok: true, interrupted: wasRunning, message: msg, session: serializeSessionSummary(s) });
+          return true;
+        }
+
         if (action === 'release' && req.method === 'POST') {
           res.__tag = 'ag-api';
           await releaseProcess(s, false);
@@ -2754,8 +2984,8 @@ ${cards}
           hydrateSessionFromTranscript(s, 'app-only');
           s.updatedAt = Date.now();
           persistSessions();
-          broadcast(s, 'snapshot', serializeSession(s));
-          sendJson(res, 200, { ok: true, session: serializeSession(s) });
+          broadcast(s, 'snapshot', serializeSessionWindow(s, DEFAULT_WINDOW_LIMIT));
+          sendJson(res, 200, { ok: true, session: serializeSessionWindow(s, DEFAULT_WINDOW_LIMIT) });
           return true;
         }
 
@@ -2947,6 +3177,8 @@ module.exports = {
   extractUserPromptText,
   parseTranscriptJsonl,
   matchProjectForText,
+  sliceSessionMessages,
+  searchSessionMessages,
   buildAgyArgs,
   buildCleanAgyEnv,
 };

@@ -1512,3 +1512,240 @@ test('T-029: auto-driver routes reviews to PM_Ops by default, scans both inboxes
   driver.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('T-031: sliceSessionMessages & searchSessionMessages handle cursor paging and optional tool search', () => {
+  const { sliceSessionMessages, searchSessionMessages } = require('./antigravity');
+  const list = [];
+  for (let i = 0; i < 120; i++) {
+    list.push({
+      id: 'm_' + i,
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      text: i === 5 ? '早期锚点消息 ALPHA_NEEDLE 在这里' : ('普通消息内容 #' + i),
+      ts: 1700000000000 + i * 1000,
+      tools: i === 12
+        ? [{ name: 'run_command', parameters: { cmd: 'npm test' }, output: 'TOOL_ONLY_ERR_CODE_42', error: '' }]
+        : [],
+    });
+  }
+  // 注入内部历史提示条，应被搜索自动忽略
+  list.push({ id: 'hist_div_1', role: 'system', text: 'ALPHA_NEEDLE 系统分割提示', ts: 1700000999000 });
+
+  const tail = sliceSessionMessages(list, { limit: 30 });
+  assert.equal(tail.messages.length, 30);
+  assert.equal(tail.windowStart, 91);
+  assert.equal(tail.windowEnd, 121);
+  assert.equal(tail.hasMoreBefore, true);
+  assert.equal(tail.hasMoreAfter, false);
+
+  const prev = sliceSessionMessages(list, { before: 91, limit: 15 });
+  assert.equal(prev.messages.length, 15);
+  assert.equal(prev.windowStart, 76);
+  assert.equal(prev.windowEnd, 91);
+  assert.equal(prev.hasMoreBefore, true);
+  assert.equal(prev.hasMoreAfter, true);
+
+  const next = sliceSessionMessages(list, { after: 91, limit: 15 });
+  assert.equal(next.messages.length, 15);
+  assert.equal(next.windowStart, 91);
+  assert.equal(next.windowEnd, 106);
+
+  const around = sliceSessionMessages(list, { around: 5, limit: 30 });
+  assert.equal(around.messages.length, 30);
+  assert.equal(around.windowStart, 0);
+  assert.equal(around.windowEnd, 30);
+  assert.equal(around.messages[5].id, 'm_5');
+
+  const rText = searchSessionMessages(list, 'alpha_needle', { includeTools: false });
+  assert.equal(rText.totalMatches, 1);
+  assert.equal(rText.matches[0].index, 5);
+  assert.equal(rText.matches[0].id, 'm_5');
+  assert.equal(rText.matches[0].matchedInTool, false);
+
+  const rToolOff = searchSessionMessages(list, 'TOOL_ONLY_ERR_CODE_42', { includeTools: false });
+  assert.equal(rToolOff.totalMatches, 0);
+  const rToolOn = searchSessionMessages(list, 'TOOL_ONLY_ERR_CODE_42', { includeTools: true });
+  assert.equal(rToolOn.totalMatches, 1);
+  assert.equal(rToolOn.matches[0].index, 12);
+  assert.equal(rToolOn.matches[0].matchedInTool, true);
+});
+
+test('T-031: /ag session paging & search HTTP endpoints, windowed SSE snapshot, and UI inline script syntax', async () => {
+  const { Readable } = require('node:stream');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-t031-api-'));
+  const projDir = path.join(tmpDir, 'proj');
+  fs.mkdirSync(projDir, { recursive: true });
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: { projects: [{ id: 'ToolsDev', name: '工具开发', cwd: projDir }] },
+  }));
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    disablePersistence: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+  });
+
+  const sess = adapter._internal.createSession({ projectId: 'ToolsDev', title: '长会话测试' });
+  for (let i = 0; i < 80; i++) {
+    sess.messages.push({
+      id: 'msg_' + i,
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      text: i === 4 ? '远古关键锚点 FIND_ME_EARLY' : ('第 ' + i + ' 条对话记录'),
+      ts: 1700000000000 + i * 1000,
+      tools: i === 10 ? [{ name: 'run_command', parameters: { cmd: 'check' }, output: 'SECRET_TOOL_OUTPUT_99' }] : [],
+    });
+  }
+
+  async function callApi(method, url) {
+    const req = Readable.from([]);
+    req.method = method;
+    req.url = url;
+    let status = 0;
+    let raw = '';
+    await adapter.handleRequest(req, { writeHead(c) { status = c; }, end(s) { raw += s || ''; } });
+    return { status, raw };
+  }
+
+  const pageBefore = await callApi('GET', '/ag/api/sessions/' + sess.id + '/messages?before=50&limit=15');
+  assert.equal(pageBefore.status, 200);
+  const pb = JSON.parse(pageBefore.raw);
+  assert.equal(pb.totalMessages, 80);
+  assert.equal(pb.windowStart, 35);
+  assert.equal(pb.windowEnd, 50);
+  assert.equal(pb.messages.length, 15);
+
+  const pageAround = await callApi('GET', '/ag/api/sessions/' + sess.id + '/messages?around=4&limit=30');
+  const pa = JSON.parse(pageAround.raw);
+  assert.equal(pa.windowStart, 0);
+  assert.equal(pa.messages[4].id, 'msg_4');
+
+  const s1 = JSON.parse((await callApi('GET', '/ag/api/sessions/' + sess.id + '/search?q=FIND_ME_EARLY')).raw);
+  assert.equal(s1.totalMatches, 1);
+  assert.equal(s1.matches[0].index, 4);
+
+  const s2 = JSON.parse((await callApi('GET', '/ag/api/sessions/' + sess.id + '/search?q=SECRET_TOOL_OUTPUT_99&includeTools=0')).raw);
+  assert.equal(s2.totalMatches, 0);
+
+  const s3 = JSON.parse((await callApi('GET', '/ag/api/sessions/' + sess.id + '/search?q=SECRET_TOOL_OUTPUT_99&includeTools=1')).raw);
+  assert.equal(s3.totalMatches, 1);
+  assert.equal(s3.matches[0].index, 10);
+
+  const sseReq = new EventEmitter();
+  sseReq.method = 'GET';
+  sseReq.url = '/ag/api/sessions/' + sess.id + '/events?limit=25';
+  let sseBuf = '';
+  await adapter.handleRequest(sseReq, {
+    writeHead() {},
+    write(chunk) { sseBuf += chunk; },
+    end() {},
+  });
+  const snapLine = sseBuf.split('\n').find((l) => l.startsWith('data: '));
+  const snapObj = JSON.parse(snapLine.slice(6));
+  assert.equal(snapObj.messages.length, 25);
+  assert.equal(snapObj.totalMessages, 80);
+  assert.equal(snapObj.windowStart, 55);
+  assert.equal(snapObj.hasMoreBefore, true);
+  sseReq.emit('close');
+
+  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  assert.ok(html.includes('var(--chat-width, 85%)'));
+  assert.ok(html.includes('id="rngChatWidth"'));
+  assert.ok(html.includes('id="chatSearchBar"'));
+  assert.ok(html.includes('id="chkSearchTools"'));
+  const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(scriptMatch);
+  new Function(scriptMatch[1]);
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('T-033: atomic interrupt-send kills active process, marks old turn CANCELED, and starts new turn', async () => {
+  const { Readable } = require('node:stream');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-t033-int-'));
+  const projDir = path.join(tmpDir, 'proj');
+  fs.mkdirSync(projDir, { recursive: true });
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: { projects: [{ id: 'ToolsDev', name: '工具开发', cwd: projDir }] },
+  }));
+
+  const spawnedProcs = [];
+  function makeMockProc() {
+    const p = new EventEmitter();
+    p.stdin = new PassThrough();
+    p.stdout = new PassThrough();
+    p.stderr = new PassThrough();
+    p.killed = false;
+    p.written = [];
+    p.stdin.on('data', (c) => p.written.push(c.toString('utf8')));
+    p.kill = () => {
+      if (p.killed) return;
+      p.killed = true;
+      setImmediate(() => p.emit('close', null, 'SIGTERM'));
+    };
+    spawnedProcs.push(p);
+    return p;
+  }
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    disablePersistence: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    interruptSettleMs: 10,
+    spawnFn: makeMockProc,
+  });
+
+  const sess = adapter._internal.createSession({ projectId: 'ToolsDev', title: '插话原子测试' });
+
+  async function callPost(url, body) {
+    const req = Readable.from([JSON.stringify(body || {})]);
+    req.method = 'POST';
+    req.url = url;
+    let status = 0;
+    let raw = '';
+    await adapter.handleRequest(req, { writeHead(c) { status = c; }, end(s) { raw += s || ''; } });
+    return { status, json: JSON.parse(raw) };
+  }
+
+  // 空内容应返回 400
+  const bad = await callPost('/ag/api/sessions/' + sess.id + '/interrupt-send', { content: '   ' });
+  assert.equal(bad.status, 400);
+
+  // 第 1 轮开始执行，模拟进行中的助手消息
+  const r1 = await callPost('/ag/api/sessions/' + sess.id + '/message', { content: '第一轮慢任务' });
+  assert.equal(r1.status, 200);
+  assert.equal(spawnedProcs.length, 1);
+  assert.equal(sess.status, 'running');
+  adapter._internal.handleStreamEvent(sess, {
+    event: 'step_update',
+    step_update: { step_type: 'agent_response', text_delta: '正在执行旧任务...' },
+  });
+  const oldAssistant = sess.currentAssistantMsg;
+  assert.ok(oldAssistant);
+
+  // 调用原子 interrupt-send：应立即杀死旧进程、标记旧助手消息 CANCELED，并拉起新进程发送插话内容
+  const r2 = await callPost('/ag/api/sessions/' + sess.id + '/interrupt-send', { content: '停下！先改这里' });
+  assert.equal(r2.status, 200);
+  assert.equal(r2.json.ok, true);
+  assert.equal(r2.json.interrupted, true);
+  assert.equal(r2.json.message.text, '停下！先改这里');
+  assert.equal(spawnedProcs[0].killed, true);
+  assert.ok(oldAssistant.status === 'INTERRUPTED' || oldAssistant.status === 'CANCELED');
+  assert.equal(spawnedProcs.length, 2);
+  assert.ok(spawnedProcs[1].written.join('').includes('停下！先改这里'));
+
+  // 前端 UI 含 tools-group 与 btnInterruptSend 且内联 JS 无语法错误
+  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  assert.ok(html.includes('details.tools-group'));
+  assert.ok(html.includes('id="btnInterruptSend"'));
+  assert.ok(html.includes('/interrupt-send'));
+  const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(scriptMatch);
+  new Function(scriptMatch[1]);
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
