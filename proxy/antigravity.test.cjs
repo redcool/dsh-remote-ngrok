@@ -1318,3 +1318,197 @@ test('T-014: supports 13th role ArtDirector discovery and dynamic role count in 
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('T-029: supports 14th role PM_Ops discovery, /hub reviewRoleId selector, and bus v2 ticket fields', async () => {
+  const bus = require('./bus');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-t029-pmops-'));
+  const cliDir = path.join(tmpDir, 'cli');
+  const projDir = path.join(tmpDir, 'openGamePrj');
+  const pmOpsConvId = 'b4d9941b-91db-4ab8-abe5-bb5b00ca26ce';
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.mkdirSync(path.join(cliDir, 'conversations'), { recursive: true });
+  fs.mkdirSync(path.join(cliDir, 'annotations'), { recursive: true });
+  fs.writeFileSync(path.join(cliDir, 'conversations', pmOpsConvId + '.db'), Buffer.from('PMOPS_DB'));
+  fs.writeFileSync(path.join(cliDir, 'annotations', pmOpsConvId + '.pbtxt'), 'title:"_执行PM_ 自治执行总控"\n');
+
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      projects: [
+        { id: 'PM', name: '项目经理（总控）', aliases: ['_项目经理_'], cwd: projDir },
+        { id: 'PM_Ops', name: '执行PM', aliases: ['_执行PM_', '_PM_Ops_', '执行PM', 'PM_Ops', 'ft-role:PM_Ops'], cwd: projDir },
+      ],
+    },
+  }));
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    cliDataDir: cliDir,
+    desktopDataDir: path.join(tmpDir, 'desktop'),
+    disablePersistence: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+  });
+
+  let mapRaw = '';
+  await adapter.handleRequest({ url: '/ag/api/roles/map', method: 'GET' }, { writeHead() {}, end(s) { mapRaw += s || ''; } });
+  const mapJson = JSON.parse(mapRaw);
+  const pmOpsRow = mapJson.roles.find((r) => r.roleId === 'PM_Ops');
+  assert.ok(pmOpsRow);
+  assert.equal(pmOpsRow.conversationId, pmOpsConvId);
+  assert.equal(pmOpsRow.source, 'cli');
+
+  let hubHtml = '';
+  await adapter.handleRequest({ url: '/hub', method: 'GET' }, { writeHead() {}, end(s) { hubHtml += s || ''; } });
+  assert.ok(hubHtml.includes('adReviewRole'));
+  assert.ok(hubHtml.includes('验收执行角色（默认 PM_Ops）'));
+  assert.ok(hubHtml.includes('project=PM_Ops'));
+  assert.ok(hubHtml.includes(pmOpsConvId));
+
+  // 工单 v2 字段解析与向后兼容校验
+  const inboxDir = path.join(tmpDir, 'Agent_Inbox');
+  fs.mkdirSync(inboxDir, { recursive: true });
+  const v2Sample = [
+    '# 收件箱 — PM_Ops',
+    '',
+    '### [DONE] T-20261206-901 | 工单 v2 完整字段测试',
+    '- **from**: ToolsDev',
+    '- **to**: PM_Ops',
+    '- **priority**: P0',
+    '- **created**: 2026-12-06 18:10',
+    '- **ref**: `proxy/bus.js`',
+    '- **detail**: 解析 completed_at / score / review_swot',
+    '- **acceptance**: 单测通过',
+    '- **completed_at**: 2026-12-06 18:25',
+    '- **score**: 96',
+    '- **reply**: 已交付并通过全部验证',
+    '- **review_swot**: S(优势): 零依赖向后兼容 | W(不足): 无',
+    '  O(可复用机会): 全工作室复用 | T(风险/建议): 保持字段命名一致',
+    '',
+    '### [PENDING] T-20261206-902 | 占位符与旧格式兼容测试',
+    '- **from**: QA',
+    '- **to**: PM_Ops',
+    '- **priority**: P1',
+    '- **created**: 2026-12-06 18:12',
+    '- **detail**: 模板占位不应误解析为数字分数',
+    '- **score**: （发起人验收后打分 [0-100]，量化是否达预期）',
+    '- **reply**: （待接收方完成后填写回执）',
+    '',
+  ].join('\n');
+  fs.writeFileSync(path.join(inboxDir, 'inbox-PM_Ops.md'), v2Sample, 'utf8');
+
+  const parsed = bus.listAllTickets(inboxDir).tickets;
+  const t901 = parsed.find((t) => t.id === 'T-20261206-901');
+  const t902 = parsed.find((t) => t.id === 'T-20261206-902');
+  assert.equal(t901.completed_at, '2026-12-06 18:25');
+  assert.equal(t901.score, 96);
+  assert.ok(t901.review_swot.includes('S(优势): 零依赖向后兼容'));
+  assert.ok(t901.review_swot.includes('T(风险/建议): 保持字段命名一致'));
+  assert.equal(t902.completed_at, '');
+  assert.equal(t902.score, null);
+  assert.equal(t902.review_swot, '');
+
+  const updated = bus.updateTicketStatus(inboxDir, 'T-20261206-902', {
+    status: 'DONE',
+    completed_at: '2026-12-06 18:30',
+    score: 92,
+    review_swot: 'S: 清晰 | W: 无 | O: 可复用 | T: 低',
+    reply: '验收 PASS',
+  });
+  assert.equal(updated.completed_at, '2026-12-06 18:30');
+  assert.equal(updated.score, 92);
+  assert.ok(updated.review_swot.includes('S: 清晰'));
+  assert.throws(() => bus.updateTicketStatus(inboxDir, 'T-20261206-902', { score: 150 }));
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('T-029: auto-driver routes reviews to PM_Ops by default, scans both inboxes, and falls back to PM when unmapped', () => {
+  const bus = require('./bus');
+  const autoDriverMod = require('./auto-driver');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-t029-route-'));
+  const inboxDir = path.join(tmpDir, 'SimpleFileBrain', 'Agent_Inbox');
+  const teamDir = path.join(tmpDir, 'FeiTuTeamPrj');
+  fs.mkdirSync(inboxDir, { recursive: true });
+  fs.mkdirSync(teamDir, { recursive: true });
+
+  const work = bus.createTicket(inboxDir, { from: 'PM', to: 'FeiTuTeamPrj', priority: 'P0', title: '执行任务', detail: '实现功能' });
+  bus.updateTicketStatus(inboxDir, work.id, { status: 'DISPATCHED' });
+
+  const mockSessions = new Map();
+  const dispatched = [];
+  let seq = 1;
+  let pmOpsMapped = true;
+
+  const driver = autoDriverMod.createAutoDriver({
+    getInboxDir: () => inboxDir,
+    getProjects: () => [
+      { id: 'PM', name: '项目经理（总控）', cwd: tmpDir },
+      { id: 'PM_Ops', name: '执行PM', cwd: tmpDir },
+      { id: 'FeiTuTeamPrj', name: '废土小队', cwd: teamDir },
+    ],
+    hasRoleSession: (roleId) => (roleId === 'PM_Ops' ? pmOpsMapped : true),
+    dispatchRolePrompt: ({ roleId, prompt, ticketId }) => {
+      const sid = 's_' + (seq++);
+      const sess = { id: sid, roleId, status: 'running' };
+      mockSessions.set(sid, sess);
+      dispatched.push({ sid, roleId, ticketId, prompt });
+      return { sessionId: sid, cwd: roleId === 'FeiTuTeamPrj' ? teamDir : tmpDir, session: sess };
+    },
+    getSessionById: (sid) => mockSessions.get(sid) || null,
+    cancelSession: (sid) => { const s = mockSessions.get(sid); if (s) s.status = 'idle'; },
+    rootDir: tmpDir,
+    disableTimer: true,
+    disableCommandWatcher: true,
+  });
+
+  // 1. 默认优先路由至 PM_Ops（不打扰顶层 PM）
+  const st1 = driver.start({ initiator: 'PM', mode: 'day', ticketIds: [work.id] });
+  assert.equal(st1.state.reviewRoleId, 'PM_Ops');
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0].roleId, 'FeiTuTeamPrj');
+  assert.ok(dispatched[0].prompt.includes('inbox-PM_Ops.md'));
+
+  // 工人完工后抢占回唤 PM_Ops（而不是顶层 PM），且能识别投递在 inbox-PM.md 中的验收标记工单
+  bus.updateTicketStatus(inboxDir, work.id, { status: 'DONE', completed_at: '2026-12-06 18:20', reply: '已完工' });
+  const accInTopPm = bus.createTicket(inboxDir, {
+    from: 'FeiTuTeamPrj',
+    to: 'PM',
+    priority: 'P0',
+    title: '提请验收 ' + work.id,
+    detail: '验收汇报',
+  });
+  mockSessions.get(dispatched[0].sid).status = 'idle';
+  driver.tick();
+  assert.equal(dispatched.length, 2);
+  assert.equal(dispatched[1].roleId, 'PM_Ops');
+  assert.ok(dispatched[1].prompt.includes(accInTopPm.id));
+  assert.equal(dispatched.some((d) => d.roleId === 'PM'), false);
+
+  // PM_Ops 在 inbox-PM_Ops.md 写入 STOP[<runId>]: GOAL_SATISFIED 合法停机
+  const opsTicket = bus.createTicket(inboxDir, { from: 'ToolsDev', to: 'PM_Ops', priority: 'P0', title: '收口单', detail: '验收' });
+  bus.updateTicketStatus(inboxDir, opsTicket.id, { status: 'DONE', reply: 'STOP[' + st1.state.runId + ']: GOAL_SATISFIED' });
+  mockSessions.get(dispatched[1].sid).status = 'idle';
+  driver.tick();
+  assert.equal(driver.getStatus().state.status, 'GOAL_SATISFIED');
+
+  // 2. 若当前环境未映射 PM_Ops 会话，自动平滑回退至 PM
+  pmOpsMapped = false;
+  dispatched.length = 0;
+  const stFallback = driver.start({ initiator: 'HUMAN', mission: '回退检查', mode: 'day' });
+  assert.equal(stFallback.state.reviewRoleId, 'PM');
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0].roleId, 'PM');
+  driver.emergencyStop('测试收尾');
+
+  // 3. 显式指定 reviewRoleId: 'PM' 时即使 PM_Ops 可用也遵循指定值
+  pmOpsMapped = true;
+  dispatched.length = 0;
+  const stExplicitPm = driver.start({ initiator: 'HUMAN', reviewRoleId: 'PM', mission: '显式顶层PM', mode: 'day' });
+  assert.equal(stExplicitPm.state.reviewRoleId, 'PM');
+  assert.equal(dispatched[0].roleId, 'PM');
+
+  driver.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

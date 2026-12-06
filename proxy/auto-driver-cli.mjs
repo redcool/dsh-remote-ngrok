@@ -8,7 +8,7 @@
  *
  * 用法：
  *   node proxy/auto-driver-cli.mjs status [--inbox <dir>]
- *   node proxy/auto-driver-cli.mjs start --mission "..." [--initiator PM|HUMAN] [--mode auto|day|night]
+ *   node proxy/auto-driver-cli.mjs start --mission "..." [--initiator PM|PM_Ops|HUMAN] [--review-role PM_Ops|PM] [--mode auto|day|night]
  *                                        [--priority ALL|P0_ONLY|P0_P1] [--tickets T-1,T-2] [--roles R1,R2]
  *                                        [--max-total 8] [--max-retry 2] [--max-conc 1] [--wait 8]
  *   node proxy/auto-driver-cli.mjs add --run <runId> --tickets T-3,T-4 [--roles QA] [--wait 8]
@@ -33,6 +33,7 @@ function parseArgs(argv) {
     cmd,
     inbox: process.env.AUTO_DRIVER_INBOX_DIR || '',
     initiator: 'PM',
+    reviewRole: '',
     mission: '',
     mode: 'auto',
     priority: 'ALL',
@@ -51,6 +52,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === '--inbox' && argv[i + 1]) opts.inbox = argv[++i].trim();
     else if (a === '--initiator' && argv[i + 1]) opts.initiator = argv[++i].trim();
+    else if ((a === '--review-role' || a === '--review-role-id') && argv[i + 1]) opts.reviewRole = argv[++i].trim();
     else if (a === '--mission' && argv[i + 1]) opts.mission = argv[++i].trim();
     else if (a === '--mode' && argv[i + 1]) opts.mode = argv[++i].trim();
     else if ((a === '--priority' || a === '--priority-filter') && argv[i + 1]) opts.priority = argv[++i].trim();
@@ -164,15 +166,19 @@ async function main() {
   }
 
   if (opts.cmd === 'start') {
+    const rawInit = String(opts.initiator || 'PM').trim();
+    const upInit = rawInit.toUpperCase();
+    const normalizedInit = upInit === 'HUMAN' ? 'HUMAN' : (upInit === 'PM_OPS' ? 'PM_Ops' : 'PM');
     const payload = {
       action: 'START',
-      initiator: String(opts.initiator || 'PM').toUpperCase() === 'HUMAN' ? 'HUMAN' : 'PM',
+      initiator: normalizedInit,
       mission: opts.mission,
       mode: opts.mode || 'auto',
       priorityFilter: opts.priority || 'ALL',
       ticketIds: splitCsv(opts.tickets),
       roles: splitCsv(opts.roles),
     };
+    if (opts.reviewRole) payload.reviewRoleId = opts.reviewRole;
     if (opts.maxTotal) payload.maxTotalDispatches = Number(opts.maxTotal);
     if (opts.maxRetry) payload.maxRetriesPerTicket = Number(opts.maxRetry);
     if (opts.maxConc) payload.maxConcurrency = Number(opts.maxConc);

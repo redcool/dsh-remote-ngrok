@@ -24,6 +24,19 @@ function formatDateCompact(ms) {
   return '' + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate());
 }
 
+function parseTicketScore(rawVal) {
+  const s = String(rawVal || '').trim();
+  if (!s) return null;
+  // 排除模板占位说明如 `（发起人验收后打分 [0-100]，量化是否达预期）`
+  if (/\d+\s*[-~～]\s*\d+/.test(s)) return null;
+  const cleaned = s.replace(/^[`\[\(]+/, '').trim();
+  const m = /^(\d{1,3})(?:\s*\/\s*100|\s*分)?(?:[`\]\)]*|\s|$|[（(])/.exec(cleaned);
+  if (!m) return null;
+  const n = parseInt(m[1], 10);
+  if (!Number.isFinite(n) || n < 0 || n > 100) return null;
+  return n;
+}
+
 function parseInboxMarkdown(mdText, inboxRole, filePath) {
   const lines = String(mdText || '').replace(/\r\n/g, '\n').split('\n');
   const tickets = [];
@@ -54,7 +67,10 @@ function parseInboxMarkdown(mdText, inboxRole, filePath) {
         ref: '',
         detail: '',
         acceptance: '',
+        completed_at: '',
+        score: null,
         reply: '',
+        review_swot: '',
         inboxRole: inboxRole || '',
         file: filePath || '',
         headerLineIndex: i,
@@ -71,10 +87,18 @@ function parseInboxMarkdown(mdText, inboxRole, filePath) {
       const key = fm[1].toLowerCase();
       const val = fm[2].trim();
       lastField = key;
-      if (key in cur) cur[key] = val;
+      if (key === 'score') {
+        cur.score = parseTicketScore(val);
+      } else if (key in cur) {
+        cur[key] = val;
+      }
       continue;
     }
-    if (lastField && (lastField === 'detail' || lastField === 'acceptance' || lastField === 'reply') && line.trim()) {
+    if (
+      lastField &&
+      (lastField === 'detail' || lastField === 'acceptance' || lastField === 'reply' || lastField === 'review_swot') &&
+      line.trim()
+    ) {
       cur[lastField] = cur[lastField] ? (cur[lastField] + '\n' + line.trim()) : line.trim();
     }
   }
@@ -214,27 +238,51 @@ function updateTicketStatus(inboxDir, ticketId, opts) {
   }
   if (headerIdx < 0) throw new Error('工单头定位失败：' + ticketId);
 
-  const replyNote = opts && typeof opts.reply === 'string' ? opts.reply.trim() : '';
-  if (replyNote) {
-    let replyIdx = -1;
+  function upsertTicketField(fieldName, formattedValue, appendMode) {
+    let fieldIdx = -1;
     let endIdx = lines.length;
+    const fieldLineRe = new RegExp('^-\\s+\\*\\*' + fieldName + '\\*\\*\\s*:', 'i');
     for (let i = headerIdx + 1; i < lines.length; i++) {
       if (TICKET_HEADER_RE.test(lines[i].trim()) || /^##\s+/.test(lines[i].trim())) {
         endIdx = i;
         break;
       }
-      if (/^-\s+\*\*reply\*\*\s*:/i.test(lines[i].trim())) {
-        replyIdx = i;
+      if (fieldLineRe.test(lines[i].trim())) {
+        fieldIdx = i;
       }
     }
-    const stamped = '[' + formatLocalTimestamp(Date.now()) + '] ' + replyNote;
-    if (replyIdx >= 0) {
-      const curVal = lines[replyIdx].replace(/^-\s+\*\*reply\*\*\s*:\s*/i, '').trim();
-      const cleaned = curVal.includes('待接收方完成后填写回执') ? '' : curVal;
-      lines[replyIdx] = '- **reply**: ' + (cleaned ? (cleaned + ' ; ' + stamped) : stamped);
+    if (fieldIdx >= 0) {
+      if (appendMode) {
+        const curVal = lines[fieldIdx].replace(fieldLineRe, '').trim();
+        const cleaned = curVal.includes('待接收方完成后填写回执') ? '' : curVal;
+        lines[fieldIdx] = '- **' + fieldName + '**: ' + (cleaned ? (cleaned + ' ; ' + formattedValue) : formattedValue);
+      } else {
+        lines[fieldIdx] = '- **' + fieldName + '**: ' + formattedValue;
+      }
     } else {
-      lines.splice(endIdx, 0, '- **reply**: ' + stamped);
+      lines.splice(endIdx, 0, '- **' + fieldName + '**: ' + formattedValue);
     }
+  }
+
+  const completedAt = opts && typeof opts.completed_at === 'string' ? opts.completed_at.trim() : '';
+  if (completedAt) {
+    upsertTicketField('completed_at', completedAt, false);
+  }
+  if (opts && opts.score !== undefined && opts.score !== null && opts.score !== '') {
+    const parsedScore = parseTicketScore(opts.score);
+    if (parsedScore === null) {
+      throw new Error('无效评分 score（需为 0-100 整数）：' + opts.score);
+    }
+    upsertTicketField('score', String(parsedScore), false);
+  }
+  const replyNote = opts && typeof opts.reply === 'string' ? opts.reply.trim() : '';
+  if (replyNote) {
+    const stamped = '[' + formatLocalTimestamp(Date.now()) + '] ' + replyNote;
+    upsertTicketField('reply', stamped, true);
+  }
+  const reviewSwot = opts && typeof opts.review_swot === 'string' ? opts.review_swot.trim() : '';
+  if (reviewSwot) {
+    upsertTicketField('review_swot', reviewSwot.replace(/\r?\n/g, ' '), false);
   }
 
   fs.writeFileSync(target.file, lines.join(eol), 'utf8');

@@ -1800,9 +1800,22 @@ function createAntigravityAdapter(options) {
     return { targetProj, targetSession };
   }
 
+  function hasMappedRoleSession(roleId) {
+    const projects = getProjects();
+    const proj = projects.find((x) => x.id === roleId);
+    if (!proj) return false;
+    for (const s of sessions.values()) {
+      if (s.projectId === roleId) return true;
+    }
+    if (proj.defaultConversationId) return true;
+    const matched = findBestConversationForProject(roleId, listDesktopConversations(), listCliDiskConversations());
+    return Boolean(matched && matched.id);
+  }
+
   const autoDriver = autoDriverMod.createAutoDriver({
     getInboxDir,
     getProjects,
+    hasRoleSession: hasMappedRoleSession,
     dispatchRolePrompt: ({ roleId, prompt }) => {
       const { targetProj, targetSession } = resolveOrCreateRoleSession(roleId);
       if (targetSession.status === 'running') {
@@ -1930,6 +1943,12 @@ h2{font-size:13px;letter-spacing:.04em;color:#7aa2ff;margin:20px 0 10px;text-tra
   <div class="driver-form">
     <input class="driver-input" id="adMission" type="text" placeholder="输入本轮目标（留空则自动推进现有 [DISPATCHED] 队列）">
     <div class="driver-grid">
+      <label>验收执行角色（默认 PM_Ops）
+        <select class="driver-sel" id="adReviewRole">
+          <option value="PM_Ops">PM_Ops（执行PM · 默认推荐）</option>
+          <option value="PM">PM（顶层规划PM）</option>
+        </select>
+      </label>
       <label>决策模式
         <select class="driver-sel" id="adMode">
           <option value="auto">自动（22:00-10:00 夜班托管）</option>
@@ -1991,6 +2010,7 @@ ${cards}
   var elMeta = document.getElementById('adMetaLine');
   var elLogs = document.getElementById('adLogs');
   var elMission = document.getElementById('adMission');
+  var elReviewRole = document.getElementById('adReviewRole');
   var elMode = document.getElementById('adMode');
   var elPriorityFilter = document.getElementById('adPriorityFilter');
   var elTicketIds = document.getElementById('adTicketIds');
@@ -2038,8 +2058,11 @@ ${cards}
 
     var activeNames = (st.activeDispatches || []).map(function(a){return a.roleId + (a.ticketId ? '('+a.ticketId+')' : '');}).join(', ');
     var sc = st.scope || {};
+    var reviewRole = st.reviewRoleId || 'PM_Ops';
+    if (elReviewRole && s === 'RUNNING' && st.reviewRoleId) elReviewRole.value = st.reviewRoleId;
     var scopeDesc = (sc.ticketIds && sc.ticketIds.length) ? ('白名单[' + sc.ticketIds.join(',') + ']') : ('范围=' + (sc.priorityFilter || 'ALL'));
     elMeta.textContent = (st.runId ? ('[' + st.runId + ' · ' + (st.initiator || 'HUMAN') + '] ') : '') +
+      '验收=' + reviewRole + ' · ' +
       scopeDesc + ' · 唤醒 ' + (cnt.totalDispatches || 0) + '/' + (lim.maxTotalDispatches || 8) +
       ' · 连续异常 ' + (cnt.consecutiveFailures || 0) + '/' + (lim.maxConsecutiveFailures || 2) +
       (activeNames ? (' · 运行中: ' + activeNames) : '') +
@@ -2050,7 +2073,7 @@ ${cards}
       var cls = s === 'GOAL_SATISFIED' ? 'ok' : (s === 'PAUSED_WAITING_HUMAN' ? 'warn' : 'err');
       elNotice.className = 'driver-notice ' + cls;
       elNotice.innerHTML = '<div>' + esc(st.humanNotice || st.stopReason) + '</div>' +
-        (st.pmSummary ? ('<div style="margin-top:6px;opacity:.92"><strong>PM 摘要：</strong>' + esc(st.pmSummary) + '</div>') : '');
+        (st.pmSummary ? ('<div style="margin-top:6px;opacity:.92"><strong>' + esc(reviewRole) + ' 摘要：</strong>' + esc(st.pmSummary) + '</div>') : '');
     }
 
     var logs = data && data.recentLogs ? data.recentLogs : [];
@@ -2073,6 +2096,7 @@ ${cards}
     var rawIds = (elTicketIds.value || '').trim();
     api('POST','/ag/api/auto-driver/start',{
       initiator: 'HUMAN',
+      reviewRoleId: (elReviewRole && elReviewRole.value) || 'PM_Ops',
       mission: elMission.value.trim(),
       mode: elMode.value,
       priorityFilter: elPriorityFilter.value || 'ALL',
@@ -2258,7 +2282,7 @@ ${cards}
         return true;
       }
 
-      // 12 角色 -> 会话映射表 & 波浪式唤醒接口（供 notify-role.mjs / 上游 Agent 写完 .md 后调用）
+      // 全员角色 -> 会话映射表 & 波浪式唤醒接口（供 notify-role.mjs / 上游 Agent 写完 .md 后调用）
       if (p === '/ag/api/roles/map' && req.method === 'GET') {
         res.__tag = 'ag-api';
         const desktopConvs = listDesktopConversations();
