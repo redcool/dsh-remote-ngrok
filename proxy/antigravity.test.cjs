@@ -1278,3 +1278,43 @@ test('T-028: notify-role.mjs detects desktop-only conversation needing read-only
   assert.equal(cliJson.inboxDir, tmpDir);
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('T-014: supports 13th role ArtDirector discovery and dynamic role count in /hub', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-art-'));
+  const cliDir = path.join(tmpDir, 'cli');
+  const projDir = path.join(tmpDir, 'openGamePrj');
+  const artConvId = '0f130019-b55f-4a79-b68f-def924ea20e6';
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.mkdirSync(path.join(cliDir, 'conversations'), { recursive: true });
+  fs.mkdirSync(path.join(cliDir, 'annotations'), { recursive: true });
+  fs.writeFileSync(path.join(cliDir, 'conversations', artConvId + '.db'), Buffer.from('ART_DB'));
+  fs.writeFileSync(path.join(cliDir, 'annotations', artConvId + '.pbtxt'), 'title:"_ArtDirector_ 美术与 TA 高手"\n');
+
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      projects: [
+        { id: 'PM', name: '项目经理（总控）', aliases: ['_项目经理_'], cwd: projDir },
+        { id: 'ArtDirector', name: '美术与 TA 高手', aliases: ['_美术与TA高手_', '_ArtDirector_', '美术', 'ft-role:ArtDirector'], cwd: projDir },
+      ],
+    },
+  }));
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    cliDataDir: cliDir,
+    desktopDataDir: path.join(tmpDir, 'desktop'),
+    disablePersistence: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+  });
+
+  let hubHtml = '';
+  await adapter.handleRequest({ url: '/hub', method: 'GET' }, { writeHead() {}, end(s) { hubHtml += s || ''; } });
+  assert.ok(hubHtml.includes('3 角色全员覆盖'));
+  assert.ok(hubHtml.includes(artConvId));
+  assert.ok(hubHtml.includes('project=ArtDirector'));
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

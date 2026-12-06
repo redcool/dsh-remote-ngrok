@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 /**
- * notify-role.mjs — 标准化波浪协作通知脚本（写 .md → 唤醒目标 Agent 读 .md，支持 12 角色与 AG/DSH）。
+ * notify-role.mjs — 标准化波浪协作通知脚本（写 .md → 唤醒目标 Agent 读 .md，支持全员角色与 AG/DSH）。
  *
  * v0.0.4.2 增强：
  * - 自动检测桌面端（source: "app"）会话是否已同步进 antigravity-cli，未同步时自动只读导入 .db（不触碰桌面原库）；

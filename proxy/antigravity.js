@@ -1915,7 +1915,7 @@ h2{font-size:13px;letter-spacing:.04em;color:#7aa2ff;margin:20px 0 10px;text-tra
 </style></head>
 <body><div class="wrap">
 <h1>远程 Agent 控制台</h1>
-<p class="desc">复用同一套 ngrok 穿透与登录会话 · 12 角色全员覆盖 · 自动发现桌面端 &amp; antigravity-cli 会话 · 有界自治驱动</p>
+<p class="desc">复用同一套 ngrok 穿透与登录会话 · ${roleMeta.length} 角色全员覆盖 · 自动发现桌面端 &amp; antigravity-cli 会话 · 有界自治驱动</p>
 
 <section class="driver-box" id="autoDriverBox">
   <div class="driver-head">
