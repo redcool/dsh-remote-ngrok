@@ -17,6 +17,7 @@
 $ErrorActionPreference = "Continue"
 $toolsDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $batFile  = Join-Path $toolsDir "start_remote_all.bat"
+$ps1File  = Join-Path $toolsDir "start_remote_all.ps1"
 $cfgFile  = Join-Path $toolsDir "config.json"
 $proxyDir = Join-Path $toolsDir "proxy"
 $logFile  = Join-Path $toolsDir "watchdog.log"
@@ -126,6 +127,31 @@ while ($true) {
     if ($recent.Count -ge $maxRestarts) {
       $skipUntil = $now.AddSeconds($cooldownSec)
       Log "10 分钟内已重启 3080 $($recent.Count) 次，进入 ${cooldownSec}s 冷却（疑似故障循环，暂停自动拉起）"
+      continue
+    }
+
+    $keepProxy = Test-3200Up
+    if ($keepProxy -and (Test-Path $ps1File)) {
+      Log "dsh 3080 空闲确认（连续 ${confirmCount} 次 x ${confirmInterval}s，3200 在线将保留）——拉起：$ps1File -KeepProxyIfUp"
+      try {
+        $proc = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$ps1File`"", "-KeepProxyIfUp" -WorkingDirectory $toolsDir -PassThru
+        Log "已拉起 start_remote_all.ps1 -KeepProxyIfUp（pwsh pid=$($proc.Id)），等待 3080 上线（最多 ${waitUpSec}s）..."
+        $null = $restartTimes.Add($now)
+        $deadline = (Get-Date).AddSeconds($waitUpSec)
+        $up = $false
+        while ((Get-Date) -lt $deadline) {
+          Start-Sleep -Seconds 5
+          if (Test-3080Up) { $up = $true; break }
+        }
+        if ($up) {
+          $conn = Get-NetTCPConnection -LocalPort 3080 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+          Log "3080 已恢复（PID=$($conn.OwningProcess)）"
+        } else {
+          Log "等待 ${waitUpSec}s 后 3080 仍未上线——本轮不立即重试，请查同目录 logs/dsh-web.log"
+        }
+      } catch {
+        Log "拉起失败：$($_.Exception.Message)"
+      }
       continue
     }
 

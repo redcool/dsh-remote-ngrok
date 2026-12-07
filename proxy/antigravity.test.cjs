@@ -14,6 +14,8 @@ const {
   extractUserPromptText,
   parseTranscriptJsonl,
   matchProjectForText,
+  buildSessionOutline,
+  sanitizePersistedMessages,
   buildAgyArgs,
   buildCleanAgyEnv,
 } = require('./antigravity');
@@ -134,6 +136,7 @@ test('adapter streams NDJSON deltas, tools, and result over SSE', async () => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+
 test('parsePbtxtTitle handles UTF-8 and octal escaped protobuf text titles', () => {
   assert.equal(parsePbtxtTitle('title:"废土要塞<FeiTuFortress>"  last_user_view_time:{seconds:123}'), '废土要塞<FeiTuFortress>');
   assert.equal(parsePbtxtTitle('title:"\\345\\272\\237\\345\\234\\237"'), '废土');
@@ -231,6 +234,7 @@ test('adapter scans desktop conversations, imports .db read-only, and hydrates h
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+
 test('adapter handoff quick mode appends markdown to configured sync_file and returns desktop prompt', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-handoff-'));
   const projDir = path.join(tmpDir, 'FeiTuFortress');
@@ -280,6 +284,7 @@ test('adapter handoff quick mode appends markdown to configured sync_file and re
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
 
 test('bus.js creates, parses, updates status, and dispatches Markdown tickets cleanly', async () => {
   const bus = require('./bus');
@@ -367,6 +372,7 @@ test('bus.js creates, parses, updates status, and dispatches Markdown tickets cl
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+
 test('adapter filters desktop-only update_focus tool errors and injects one-time CLI hint for imported app sessions', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-focus-'));
   const desktopDir = path.join(tmpDir, 'desktop');
@@ -438,6 +444,7 @@ test('adapter filters desktop-only update_focus tool errors and injects one-time
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+
 test('adapter merges desktop and CLI transcripts chronologically and never wipes CLI turns on reopen', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-merge-'));
   const desktopDir = path.join(tmpDir, 'desktop');
@@ -503,6 +510,7 @@ test('adapter merges desktop and CLI transcripts chronologically and never wipes
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+
 test('loadTranscriptMessages sorts interleaved desktop and CLI turns strictly by timestamp and serves PWA assets', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-sort-'));
   const desktopDir = path.join(tmpDir, 'desktop');
@@ -555,6 +563,7 @@ test('loadTranscriptMessages sorts interleaved desktop and CLI turns strictly by
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
 
 test('fs-explorer blocks path traversal, browses host dirs, and moves deleted files to .trash', () => {
   const fsExplorer = require('./fs-explorer');
@@ -663,6 +672,7 @@ test('adapter workspace APIs add/remove projects cleanly and preserve unrelated 
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
 
 test('adapter session file tree, preview, edit conflict detection, create, rename, and trash APIs work end-to-end', async () => {
   const { Readable } = require('node:stream');
@@ -801,6 +811,7 @@ test('adapter session file tree, preview, edit conflict detection, create, renam
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+
 test('T-016: discovers antigravity-cli top-level conversations (e.g. _QA_) by title/ft-role tag and binds /hub & dispatch', async () => {
   const { parsePbtxtTags } = require('./antigravity');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cli-disc-'));
@@ -867,6 +878,7 @@ test('T-016: discovers antigravity-cli top-level conversations (e.g. _QA_) by ti
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
 
 test('T-025: auto-driver converges via dispatch -> worker DONE -> PM GOAL_SATISFIED, enforces fuse & night log', async () => {
   const bus = require('./bus');
@@ -1050,6 +1062,7 @@ test('T-025 wave notify API maps roles, skips busy sessions, and handles DSH gra
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
 
 test('T-028: ignores historical detail STOP: GOAL_SATISFIED text and enforces runId-bound stop signals', () => {
   const bus = require('./bus');
@@ -1319,6 +1332,7 @@ test('T-014: supports 13th role ArtDirector discovery and dynamic role count in 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+
 test('T-029: supports 14th role PM_Ops discovery, /hub reviewRoleId selector, and bus v2 ticket fields', async () => {
   const bus = require('./bus');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-t029-pmops-'));
@@ -1423,6 +1437,7 @@ test('T-029: supports 14th role PM_Ops discovery, /hub reviewRoleId selector, an
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
 
 test('T-029: auto-driver routes reviews to PM_Ops by default, scans both inboxes, and falls back to PM when unmapped', () => {
   const bus = require('./bus');
@@ -1661,6 +1676,7 @@ test('T-031: /ag session paging & search HTTP endpoints, windowed SSE snapshot, 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+
 test('T-033: atomic interrupt-send kills active process, marks old turn CANCELED, and starts new turn', async () => {
   const { Readable } = require('node:stream');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-t033-int-'));
@@ -1750,6 +1766,7 @@ test('T-033: atomic interrupt-send kills active process, marks old turn CANCELED
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+
 test('T-20261207-001: Brotli/Gzip compression + ETag 304 on /ag & API, image upload endpoint, and v0.0.4.7 UI syntax', async () => {
   const zlib = require('node:zlib');
   const { Readable } = require('node:stream');
@@ -1834,6 +1851,485 @@ test('T-20261207-001: Brotli/Gzip compression + ETag 304 on /ag & API, image upl
   const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(decompressedHtml);
   assert.ok(scriptMatch);
   new Function(scriptMatch[1]);
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+
+test('T-20261207-003: persisted RUNNING sanitization, Q&A outline API, graceful idle reload, and UI rail', async () => {
+  const { Readable } = require('node:stream');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-v0048-'));
+  const projDir = path.join(tmpDir, 'proj');
+  fs.mkdirSync(projDir, { recursive: true });
+  const cfgFile = path.join(tmpDir, 'config.json');
+  const sessionsFile = path.join(tmpDir, 'ag_sessions.json');
+  const reloadFlagFile = path.join(tmpDir, 'reload-proxy.flag');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: { projects: [{ id: 'ToolsDev', name: '工具开发', cwd: projDir }] },
+  }));
+
+  // 1. 写入含僵尸 RUNNING 消息与未完成工具调用的持久化会话文件，验证重启加载后自动清洗为 INTERRUPTED
+  const staleSession = [{
+    id: 'ag_stale_1',
+    projectId: 'ToolsDev',
+    projectName: '工具开发',
+    cwd: projDir,
+    title: '重启恢复测试',
+    status: 'running',
+    createdAt: Date.now() - 5000,
+    updatedAt: Date.now() - 1000,
+    messages: [
+      { id: 'u1', role: 'user', text: '第一个问题：**如何优化渲染**？', ts: 1000 },
+      { id: 'a1', role: 'assistant', text: '使用 `rAF` 节流与局部 DOM 更新即可。', status: 'SUCCESS', ts: 2000 },
+      { id: 'hist_div_1', role: 'system', text: '分割线', ts: 2500 },
+      { id: 'u2', role: 'user', text: '[附图路径：C:\\tmp\\a.png]\n为什么一直卡在思考中？', ts: 3000 },
+      {
+        id: 'a2',
+        role: 'assistant',
+        text: '',
+        status: 'RUNNING',
+        tools: [
+          { stepIndex: 1, name: 'read_file', state: 'DONE', error: null },
+          { stepIndex: 2, name: 'run_command', state: 'RUNNING', error: null },
+        ],
+        ts: 4000,
+      },
+    ],
+  }];
+  fs.writeFileSync(sessionsFile, JSON.stringify(staleSession, null, 2));
+
+  // 同时直接单测 sanitizePersistedMessages 与 buildSessionOutline
+  const sanitized = sanitizePersistedMessages(staleSession[0].messages);
+  assert.equal(sanitized[4].status, 'INTERRUPTED');
+  assert.equal(sanitized[4].tools[0].state, 'DONE');
+  assert.equal(sanitized[4].tools[1].state, 'INTERRUPTED');
+
+  const directOutline = buildSessionOutline(sanitized);
+  assert.equal(directOutline.totalTurns, 2);
+  assert.equal(directOutline.turns[0].msgIndex, 0);
+  assert.equal(directOutline.turns[0].q, '第一个问题： 如何优化渲染 ？');
+  assert.ok(directOutline.turns[0].a.includes('rAF'));
+  assert.equal(directOutline.turns[1].msgIndex, 3);
+  assert.ok(directOutline.turns[1].q.includes('[图片]'));
+  assert.equal(directOutline.turns[1].a, '（该回合已中断）');
+
+  let exitCalledWith = null;
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    sessionsFile,
+    reloadFlagFile,
+    reloadPollMs: 40,
+    reloadSettleMs: 0,
+    reloadMaxWaitMs: 5000,
+    exitFn: (code) => { exitCalledWith = code; },
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+  });
+
+  // 确认持久化加载已把僵尸 RUNNING 清洗干净
+  const restored = adapter._internal.sessions.get('ag_stale_1');
+  assert.ok(restored);
+  assert.equal(restored.status, 'idle');
+  assert.equal(restored.messages[4].status, 'INTERRUPTED');
+  assert.equal(restored.messages[4].tools[1].state, 'INTERRUPTED');
+
+  async function callReq(method, url) {
+    const req = Readable.from([]);
+    req.method = method;
+    req.url = url;
+    req.headers = {};
+    let status = 0;
+    const chunks = [];
+    await adapter.handleRequest(req, {
+      writeHead(c) { status = c; },
+      end(b) { if (b) chunks.push(Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8')); },
+    });
+    return { status, body: Buffer.concat(chunks).toString('utf8') };
+  }
+
+  // 2. GET /ag/api/sessions/:id/outline 接口返回准确问答目录
+  const outlineRes = await callReq('GET', '/ag/api/sessions/ag_stale_1/outline');
+  assert.equal(outlineRes.status, 200);
+  const outlineJson = JSON.parse(outlineRes.body);
+  assert.equal(outlineJson.ok, true);
+  assert.equal(outlineJson.totalTurns, 2);
+  assert.equal(outlineJson.turns[0].msgId, 'u1');
+  assert.equal(outlineJson.turns[1].msgId, 'u2');
+
+  // 3. 优雅空闲重载：会话处于 running 时等待不退出，切换 idle 后立刻写 consumedAt 并调用 exitFn(0)
+  restored.status = 'running';
+  fs.writeFileSync(reloadFlagFile, JSON.stringify({ requestedAt: Date.now(), reason: 'test-v0048' }));
+  await new Promise((r) => setTimeout(r, 110));
+  assert.equal(exitCalledWith, null);
+
+  restored.status = 'idle';
+  await new Promise((r) => setTimeout(r, 130));
+  assert.equal(exitCalledWith, 0);
+  const flagAfter = JSON.parse(fs.readFileSync(reloadFlagFile, 'utf8'));
+  assert.ok(flagAfter.consumedAt > 0);
+  assert.equal(flagAfter.forcedByTimeout, false);
+
+  // 4. 前端 HTML 包含右侧问答轨控件与有效 ES5 脚本
+  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  assert.ok(html.includes('id="qaRail"'));
+  assert.ok(html.includes('id="qaPreviewCard"'));
+  assert.ok(html.includes('上一回合已中断'));
+  const sm = /<script>([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(sm);
+  new Function(sm[1]);
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('T-20261207-005: instant RUNNING assistant placeholder, close status sync, tool-only INTERRUPTED transcript, and watchdog -KeepProxyIfUp', async () => {
+  const { EventEmitter } = require('events');
+  const { PassThrough } = require('stream');
+
+  // 1. parseTranscriptJsonl：仅有工具调用、无最终正文时应标为 INTERRUPTED 而非 SUCCESS
+  const interruptedJsonl = [
+    JSON.stringify({ step_index: 1, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: '2026-12-07T06:01:56Z', content: '<USER_REQUEST>\n帮我查一下\n</USER_REQUEST>' }),
+    JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-07T06:02:11Z', tool_calls: [{ name: 'run_command', args: { CommandLine: 'dir' } }] }),
+  ].join('\n');
+  const parsed = parseTranscriptJsonl(interruptedJsonl, null, 20);
+  assert.equal(parsed.messages.length, 2);
+  assert.equal(parsed.messages[1].role, 'assistant');
+  assert.equal(parsed.messages[1].tools.length, 1);
+  assert.equal(parsed.messages[1].status, 'INTERRUPTED');
+
+  // 2. 后端发送即刻创建 RUNNING 占位助手气泡，后续 tool/delta/result 复用同一 id；进程异常退出通过 status 同步 assistantMessage
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-v0049-'));
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: { projects: [{ id: 'ToolsDev', name: '工具开发', cwd: tmpDir }] },
+  }));
+
+  let lastProc = null;
+  function fakeSpawn() {
+    const proc = new EventEmitter();
+    proc.stdin = new PassThrough();
+    proc.stdout = new PassThrough();
+    proc.stderr = new PassThrough();
+    proc.killed = false;
+    proc.kill = () => {
+      proc.killed = true;
+      setImmediate(() => proc.emit('close', 1, 'SIGTERM'));
+    };
+    lastProc = proc;
+    return proc;
+  }
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    sessionsFile: path.join(tmpDir, 'ag_sessions.json'),
+    disablePersistence: true,
+    disableReloadWatcher: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    desktopDataDir: path.join(tmpDir, 'desktop'),
+    cliDataDir: path.join(tmpDir, 'cli'),
+    spawnFn: fakeSpawn,
+    agyBin: 'fake-agy',
+    log: () => {},
+  });
+
+  async function callPost(urlPath, bodyObj) {
+    const req = new PassThrough();
+    req.method = 'POST';
+    req.url = urlPath;
+    req.headers = { 'content-type': 'application/json' };
+    req.end(JSON.stringify(bodyObj));
+    let status = 0;
+    const chunks = [];
+    await adapter.handleRequest(req, {
+      writeHead(s) { status = s; },
+      end(b) { if (b) chunks.push(Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8')); },
+    });
+    return { status, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
+  }
+
+  const created = await callPost('/ag/api/sessions', { projectId: 'ToolsDev', title: 'v0049测试' });
+  assert.equal(created.status, 201);
+  const sid = created.json.session.id;
+
+  // 连接 SSE 捕获 user / tool / delta / status 事件
+  const sseChunks = [];
+  const sseReq = new EventEmitter();
+  sseReq.method = 'GET';
+  sseReq.url = '/ag/api/sessions/' + sid + '/events?limit=20';
+  sseReq.headers = {};
+  const sseRes = {
+    writeHead() {},
+    write(chunk) { sseChunks.push(String(chunk)); },
+    end() {},
+  };
+  await adapter.handleRequest(sseReq, sseRes);
+
+  // 发送消息：在 agy 输出任何 stdout 之前，POST /message 就已返回 RUNNING 占位 assistantMessage
+  const sent = await callPost('/ag/api/sessions/' + sid + '/message', { content: '测试秒出状态' });
+  assert.equal(sent.status, 200);
+  assert.ok(sent.json.assistantMessage && sent.json.assistantMessage.id);
+  assert.equal(sent.json.assistantMessage.status, 'RUNNING');
+  const placeholderId = sent.json.assistantMessage.id;
+
+  // 推送 tool 事件，应复用同一 placeholderId，且之后进程异常退出（code=1）时通过 status 广播 INTERRUPTED
+  lastProc.stdout.write(JSON.stringify({
+    event: 'step_update',
+    step_update: { step_index: 1, step_type: 'tool', state: 'ACTIVE', tool_name: 'run_command', tool_info: { name: 'run_command' } },
+  }) + '\n');
+  await new Promise((r) => setTimeout(r, 20));
+  lastProc.emit('close', 1, null);
+  await new Promise((r) => setTimeout(r, 20));
+
+  const sseText = sseChunks.join('');
+  assert.ok(sseText.includes('event: user\n'));
+  assert.ok(sseText.includes('"assistantMessage"'));
+  assert.ok(sseText.includes(placeholderId));
+  assert.ok(sseText.includes('event: status\n'));
+  assert.ok(sseText.includes('"INTERRUPTED"'));
+
+  // 3. 核验看门狗隔离参数与前端 ES5 语法
+  const startPs1 = fs.readFileSync(path.join(__dirname, '..', 'start_remote_all.ps1'), 'utf8');
+  const watchPs1 = fs.readFileSync(path.join(__dirname, '..', 'watch-dsh-restart.ps1'), 'utf8');
+  assert.ok(startPs1.includes('[switch]$KeepProxyIfUp'));
+  assert.ok(watchPs1.includes('-KeepProxyIfUp'));
+
+  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  assert.ok(html.includes('thinking-line'));
+  assert.ok(html.includes('正在启动并思考...'));
+  assert.ok(html.includes('该回合在工具调用后已中断，未生成最终正文'));
+  assert.ok(html.includes("mdEl.className = 'md'"));
+  const sm = /<script>([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(sm);
+  new Function(sm[1]);
+
+  sseReq.emit('close');
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('T-20261205-027: zero-token daily memory auto-archive hook, night-stop trigger, weekly PM reminder, and /hub UI', async () => {
+  const { Readable } = require('node:stream');
+  const memoryArchive = require('./memory-archive');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-t027-mem-'));
+  const studioDir = path.join(tmpDir, 'studio');
+  const inboxDir = path.join(studioDir, 'SimpleFileBrain', 'Agent_Inbox');
+  const syncDir = path.join(studioDir, 'SimpleFileBrain', 'Human_AI_Sync_Info');
+  const scriptDir = path.join(studioDir, 'FTAgentSkills', 'ft-multi-agent-game-studio', 'scripts');
+  fs.mkdirSync(inboxDir, { recursive: true });
+  fs.mkdirSync(syncDir, { recursive: true });
+  fs.mkdirSync(scriptDir, { recursive: true });
+  fs.writeFileSync(path.join(inboxDir, 'inbox-PM.md'), '# 收件箱 — PM\n', 'utf8');
+
+  // 复制真实的 archive-daily-memory.mjs 到隔离临时工作室，实测零改动不建空目录 + 幂等归档
+  const realScript = 'H:\\aiworks\\openGamePrj\\FTAgentSkills\\ft-multi-agent-game-studio\\scripts\\archive-daily-memory.mjs';
+  const testScript = path.join(scriptDir, 'archive-daily-memory.mjs');
+  fs.copyFileSync(realScript, testScript);
+
+  const stateFile = path.join(tmpDir, 'mem-state.json');
+  // 1. 测试 00:02 时不提前触发，00:10 时自动执行 --yesterday，且重复调用严格幂等跳过
+  let mockNow = new Date(2026, 11, 7, 0, 2, 0).getTime();
+  const archiver = memoryArchive.createMemoryArchiver({
+    getInboxDir: () => inboxDir,
+    stateFile,
+    nowFn: () => mockNow,
+    disableTimer: true,
+    disableStartupCheck: true,
+  });
+
+  const before5 = await archiver.checkAndRunDailyAutoArchive('test-early');
+  assert.equal(before5.skipped, true);
+  assert.equal(before5.reason, 'before-00-05');
+
+  mockNow = new Date(2026, 11, 7, 0, 10, 0).getTime();
+  // 空同步目录（零改动日）跑真实归档脚本：应成功且不创建空 MemoryArchive 子目录
+  const firstRun = await archiver.checkAndRunDailyAutoArchive('test-00-10');
+  assert.equal(firstRun.ok, true);
+  assert.equal(firstRun.date, '2026-12-06');
+  assert.equal(fs.existsSync(path.join(studioDir, 'SimpleFileBrain', 'MemoryArchive', '2026', '12', 'W1')), false);
+
+  // 第二次重复检测同一天：应幂等跳过
+  const secondRun = await archiver.checkAndRunDailyAutoArchive('test-dup');
+  assert.equal(secondRun.skipped, true);
+  assert.equal(secondRun.reason, 'already-archived');
+  archiver.shutdown();
+
+  // 2. 放入真实同步文档，通过 adapter 的 HTTP API 测试 /ag/api/memory/* 与 /hub 按钮渲染
+  fs.writeFileSync(path.join(syncDir, 'Agent同步状态-工具开发.md'), '# 工具开发同步状态\n测试归档内容 v1\n', 'utf8');
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      inbox_dir: inboxDir,
+      projects: [{ id: 'PM', name: '项目经理（总控）', cwd: studioDir }],
+    },
+  }));
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    memoryArchiveStateFile: path.join(tmpDir, 'adapter-mem-state.json'),
+    nowFn: () => new Date(2026, 11, 7, 15, 0, 0).getTime(),
+    disablePersistence: true,
+    disableReloadWatcher: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+  });
+
+  async function callApi(method, url, body) {
+    const req = body !== undefined ? Readable.from([JSON.stringify(body)]) : Readable.from([]);
+    req.method = method;
+    req.url = url;
+    req.headers = {};
+    let status = 0;
+    const chunks = [];
+    await adapter.handleRequest(req, {
+      writeHead(c) { status = c; },
+      end(b) { if (b) chunks.push(Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8')); },
+    });
+    const raw = Buffer.concat(chunks).toString('utf8');
+    return { status, raw, json: raw.startsWith('{') ? JSON.parse(raw) : null };
+  }
+
+  const st1 = await callApi('GET', '/ag/api/memory/status');
+  assert.equal(st1.status, 200);
+  assert.equal(st1.json.scriptExists, true);
+  assert.equal(st1.json.weekly.weekKey, '2026-12_W1');
+  assert.equal(st1.json.weekly.due, true);
+
+  const runRes = await callApi('POST', '/ag/api/memory/archive', { mode: 'today' });
+  assert.equal(runRes.status, 200);
+  assert.equal(runRes.json.ok, true);
+  assert.equal(runRes.json.date, '2026-12-07');
+  assert.equal(
+    fs.existsSync(path.join(studioDir, 'SimpleFileBrain', 'MemoryArchive', '2026', '12', 'W1', 'agents', 'ToolsDev', 'ToolsDev_2026-12-07.md')),
+    true
+  );
+
+  // 3. 测试「提醒 PM 生成本周记忆摘要」（在无真实 agy 子进程环境下通过 inbox-ticket 优雅降级送达）
+  const pmSess = adapter._internal.createSession({ projectId: 'PM', title: 'PM' });
+  pmSess.status = 'running'; // 模拟 PM 正忙，验证自动降级写 inbox-PM.md 周摘要提醒工单
+  const remRes = await callApi('POST', '/ag/api/memory/remind-weekly', { roleId: 'PM' });
+  assert.equal(remRes.status, 200);
+  assert.equal(remRes.json.ok, true);
+  assert.equal(remRes.json.deliveredVia, 'inbox-ticket');
+  assert.ok(remRes.json.ticketId);
+  const st2 = await callApi('GET', '/ag/api/memory/status');
+  assert.equal(st2.json.weekly.remindedThisWeek, true);
+  assert.equal(st2.json.weekly.due, false);
+
+  // 4. 验证 /hub 页面包含长期记忆自动归档卡片与有效 ES5 脚本
+  const hubRes = await callApi('GET', '/hub');
+  assert.equal(hubRes.status, 200);
+  assert.ok(hubRes.raw.includes('id="memoryArchiveBox"'));
+  assert.ok(hubRes.raw.includes('id="memRunBtn"'));
+  assert.ok(hubRes.raw.includes('id="memWeeklyBtn"'));
+  const hubScript = /<script>([\s\S]*?)<\/script>/.exec(hubRes.raw);
+  assert.ok(hubScript);
+  new Function(hubScript[1]);
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+
+test('T-20261207-008: workspace grouping by cwd, default workspace persistence, workspace file routes, and Projects tree UI', async () => {
+  const { Readable } = require('node:stream');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-v00411-ws-'));
+  const rootDir = path.join(tmpDir, 'openGamePrj');
+  const subGameDir = path.join(rootDir, 'FeiTuGameWorld');
+  const customDir = path.join(tmpDir, 'CustomLab');
+  fs.mkdirSync(subGameDir, { recursive: true });
+  fs.mkdirSync(customDir, { recursive: true });
+  fs.writeFileSync(path.join(customDir, 'hello.txt'), 'CUSTOM_WS_FILE_OK', 'utf8');
+
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      projects: [
+        { id: 'PM', name: '项目经理', cwd: rootDir },
+        { id: 'ToolsDev', name: '工具开发', cwd: rootDir },
+        { id: 'FeiTuGameWorld', name: '废土中的正义', cwd: subGameDir },
+        { id: 'CustomLab', name: '自定义实验室', cwd: customDir },
+        { id: 'openGamePrj', name: 'openGamePrj 根目录', cwd: rootDir },
+      ],
+    },
+  }));
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    disablePersistence: true,
+    disableReloadWatcher: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+  });
+
+  async function callApi(method, url, body) {
+    const req = body !== undefined ? Readable.from([JSON.stringify(body)]) : Readable.from([]);
+    req.method = method;
+    req.url = url;
+    req.headers = {};
+    let status = 0;
+    const chunks = [];
+    await adapter.handleRequest(req, {
+      writeHead(c) { status = c; },
+      end(b) { if (b) chunks.push(Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8')); },
+    });
+    const raw = Buffer.concat(chunks).toString('utf8');
+    return { status, raw, json: raw.startsWith('{') ? JSON.parse(raw) : null };
+  }
+
+  // 1. 按真实 cwd 归并工作区：PM/ToolsDev/openGamePrj 归入同一个 openGamePrj 且排第 1 位为默认工作区
+  const ws1 = await callApi('GET', '/ag/api/workspaces');
+  assert.equal(ws1.status, 200);
+  assert.equal(ws1.json.workspaces.length, 3);
+  assert.equal(ws1.json.workspaces[0].id, 'openGamePrj');
+  assert.equal(ws1.json.workspaces[0].isDefault, true);
+  assert.equal(ws1.json.defaultWorkspaceId, 'openGamePrj');
+  assert.ok(ws1.json.workspaces[0].roleIds.includes('ToolsDev'));
+  assert.ok(ws1.json.workspaces[0].roleIds.includes('PM'));
+
+  // 2. 切换默认工作区为 CustomLab 并持久化到 config.json
+  const setDef = await callApi('POST', '/ag/api/workspaces/default', { workspaceId: 'CustomLab' });
+  assert.equal(setDef.status, 200);
+  assert.equal(setDef.json.defaultWorkspaceId, 'CustomLab');
+  assert.equal(setDef.json.workspaces.find((w) => w.id === 'CustomLab').isDefault, true);
+  const savedCfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+  assert.equal(savedCfg.antigravity.default_workspace_id, 'CustomLab');
+
+  // 3. 无需先开会话，直接通过 /ag/api/workspaces/:wsId/files/* 读取工作区目录与文件
+  const rootsRes = await callApi('GET', '/ag/api/workspaces/CustomLab/files/roots');
+  assert.equal(rootsRes.status, 200);
+  assert.ok(rootsRes.json.roots.length >= 1);
+  const treeRes = await callApi('GET', '/ag/api/workspaces/CustomLab/files/tree?root=0&path=');
+  assert.equal(treeRes.status, 200);
+  assert.ok(treeRes.json.entries.some((e) => e.name === 'hello.txt'));
+  const fileRes = await callApi('GET', '/ag/api/workspaces/CustomLab/files/content?root=0&path=hello.txt');
+  assert.equal(fileRes.status, 200);
+  assert.equal(fileRes.json.content, 'CUSTOM_WS_FILE_OK');
+
+  // 4. 保护主工作区 openGamePrj 不可误删；移除 CustomLab 后磁盘文件完好且默认工作区回落至首项
+  const delRoot = await callApi('DELETE', '/ag/api/workspaces/openGamePrj');
+  assert.equal(delRoot.status, 400);
+  const delCustom = await callApi('DELETE', '/ag/api/workspaces/CustomLab');
+  assert.equal(delCustom.status, 200);
+  assert.equal(delCustom.json.defaultWorkspaceId, 'openGamePrj');
+  assert.equal(fs.existsSync(path.join(customDir, 'hello.txt')), true);
+
+  // 5. 验证前端包含桌面 AG 工作区树结构与有效 ES5 脚本
+  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  assert.ok(html.includes('id="wsTree"'));
+  assert.ok(html.includes('id="tabProjects"'));
+  assert.ok(html.includes('id="tabQuick"'));
+  assert.ok(html.includes('id="btnQuickDefault"'));
+  assert.ok(html.includes('data-ws-default'));
+  assert.ok(html.includes('data-ws-open-dir'));
+  const sm = /<script>([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(sm);
+  new Function(sm[1]);
 
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });

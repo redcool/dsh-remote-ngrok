@@ -10,6 +10,7 @@ const { URL } = require('url');
 const bus = require('./bus');
 const fsExplorer = require('./fs-explorer');
 const autoDriverMod = require('./auto-driver');
+const memoryArchiveMod = require('./memory-archive');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const CONFIG_FILE = path.join(ROOT_DIR, 'config.json');
@@ -246,6 +247,10 @@ function parseTranscriptJsonl(jsonlText, fullJsonlLines, limit) {
   function flushAssistant() {
     if (!currentAssistant) return;
     if (currentAssistant.text || currentAssistant.tools.length > 0) {
+      // 若该回合仅有工具调用而未生成任何最终正文（常见于进程重启或半回合被杀），避免误标为 SUCCESS 导致前端留白
+      if (!String(currentAssistant.text || '').trim() && currentAssistant.tools.length > 0 && currentAssistant.status === 'SUCCESS') {
+        currentAssistant.status = 'INTERRUPTED';
+      }
       messages.push(currentAssistant);
     }
     currentAssistant = null;
@@ -564,6 +569,115 @@ function searchSessionMessages(messages, query, opts) {
   };
 }
 
+function cleanOutlineSnippet(raw, maxLen) {
+  let s = String(raw || '');
+  // 去掉附图自动附加路径与常见 Markdown 符号，提取可读摘要
+  s = s.replace(/\[附图路径：[^\]]*\]/g, '[图片] ');
+  s = s.replace(/```[\s\S]*?```/g, ' [代码] ');
+  s = s.replace(/`([^`]*)`/g, '$1');
+  s = s.replace(/!\[([^\]]*)\]\([^)]*\)/g, '[$1]');
+  s = s.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+  s = s.replace(/^#{1,6}\s+/gm, '');
+  s = s.replace(/[*_~>]+/g, ' ');
+  s = s.replace(/\s+/g, ' ').trim();
+  const limit = maxLen || 80;
+  if (s.length > limit) return s.slice(0, limit - 1) + '…';
+  return s;
+}
+
+function buildSessionOutline(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  const turns = [];
+  let curTurn = null;
+
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    if (!m) continue;
+    if (m.role === 'system') continue;
+    if (m.role === 'user') {
+      curTurn = {
+        turn: turns.length + 1,
+        msgIndex: i,
+        msgId: m.id || ('idx_' + i),
+        ts: Number(m.ts) || 0,
+        q: cleanOutlineSnippet(m.text, 76) || '（空白提问）',
+        a: '',
+        answerMsgId: '',
+        answerMsgIndex: -1,
+      };
+      turns.push(curTurn);
+    } else if (m.role === 'assistant') {
+      if (!curTurn) {
+        curTurn = {
+          turn: turns.length + 1,
+          msgIndex: i,
+          msgId: m.id || ('idx_' + i),
+          ts: Number(m.ts) || 0,
+          q: '（助手回复）',
+          a: '',
+          answerMsgId: '',
+          answerMsgIndex: -1,
+        };
+        turns.push(curTurn);
+      }
+      const txt = cleanOutlineSnippet(m.text, 160);
+      let fallback = '';
+      if (!txt) {
+        if (m.error) fallback = '错误：' + cleanOutlineSnippet(m.error, 120);
+        else if (m.status === 'RUNNING') fallback = '正在思考与调用工具...';
+        else if (m.status === 'INTERRUPTED' || m.status === 'CANCELED') fallback = '（该回合已中断）';
+        else if (Array.isArray(m.tools) && m.tools.length) fallback = '（已调用 ' + m.tools.length + ' 项工具）';
+      }
+      const piece = txt || fallback;
+      if (piece) {
+        curTurn.a = curTurn.a ? cleanOutlineSnippet(curTurn.a + ' ' + piece, 160) : piece;
+      }
+      if (!curTurn.answerMsgId) {
+        curTurn.answerMsgId = m.id || ('idx_' + i);
+        curTurn.answerMsgIndex = i;
+      }
+    }
+  }
+
+  return {
+    totalTurns: turns.length,
+    totalMessages: list.length,
+    turns,
+  };
+}
+
+function sanitizePersistedMessages(messages) {
+  if (!Array.isArray(messages)) return [];
+  return messages.map((m) => {
+    if (!m || typeof m !== 'object') return m;
+    let changed = false;
+    let nextStatus = m.status;
+    if (String(m.status || '').toUpperCase() === 'RUNNING') {
+      nextStatus = 'INTERRUPTED';
+      changed = true;
+    }
+    let nextTools = m.tools;
+    if (Array.isArray(m.tools) && m.tools.length) {
+      let toolsChanged = false;
+      const mappedTools = m.tools.map((t) => {
+        if (!t || typeof t !== 'object') return t;
+        const st = String(t.state || '').toUpperCase();
+        if (!t.error && st && st !== 'DONE' && st !== 'INTERRUPTED' && st !== 'CANCELED') {
+          toolsChanged = true;
+          return Object.assign({}, t, { state: 'INTERRUPTED' });
+        }
+        return t;
+      });
+      if (toolsChanged) {
+        nextTools = mappedTools;
+        changed = true;
+      }
+    }
+    if (!changed) return m;
+    return Object.assign({}, m, { status: nextStatus, tools: nextTools });
+  });
+}
+
 function buildCleanAgyEnv(baseEnv) {
   const env = Object.assign({}, baseEnv || process.env);
   for (const k of Object.keys(env)) {
@@ -721,6 +835,129 @@ function createAntigravityAdapter(options) {
     }
     log('[ag] removed workspace project: ' + cleanId);
     return true;
+  }
+
+  function normalizeCwdKey(dirPath) {
+    if (!dirPath) return '';
+    const resolved = path.resolve(String(dirPath)).replace(/[\\/]+$/, '');
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  }
+
+  function buildWorkspacesList() {
+    const cfg = loadConfig();
+    const projects = getProjects();
+    const byKey = new Map();
+    const orderedKeys = [];
+
+    for (const p of projects) {
+      if (!p || !p.cwd) continue;
+      const key = normalizeCwdKey(p.cwd);
+      if (!key) continue;
+      let grp = byKey.get(key);
+      if (!grp) {
+        grp = { key, cwd: path.resolve(p.cwd), exists: Boolean(p.exists), entries: [] };
+        byKey.set(key, grp);
+        orderedKeys.push(key);
+      }
+      if (p.exists) grp.exists = true;
+      grp.entries.push(p);
+    }
+
+    const workspaces = [];
+    for (const key of orderedKeys) {
+      const grp = byKey.get(key);
+      const rootEntry = grp.entries.find((e) => e.id.toLowerCase() === 'opengameprj');
+      const dirName = path.basename(grp.cwd) || grp.cwd;
+      let wsId = '';
+      let wsName = '';
+      let defaultProjectId = '';
+      if (rootEntry) {
+        wsId = rootEntry.id;
+        wsName = dirName || rootEntry.name;
+        defaultProjectId = rootEntry.id;
+      } else if (grp.entries.length === 1) {
+        const only = grp.entries[0];
+        wsId = only.id;
+        wsName = only.name && only.name !== only.id ? (only.id + ' · ' + only.name) : (only.name || dirName);
+        defaultProjectId = only.id;
+      } else {
+        const primary = grp.entries.find((e) => e.id.toLowerCase() === dirName.toLowerCase()) || grp.entries[0];
+        wsId = primary.id;
+        wsName = dirName || primary.name;
+        defaultProjectId = primary.id;
+      }
+      workspaces.push({
+        id: wsId,
+        name: wsName,
+        cwd: grp.cwd,
+        cwdKey: key,
+        exists: grp.exists,
+        defaultProjectId,
+        roleIds: grp.entries.map((e) => e.id),
+        isStudioRoot: Boolean(rootEntry),
+        isDefault: false,
+      });
+    }
+
+    // openGamePrj（工作室根目录）始终优先排在首位，作为开箱即用的第 1 个默认工作区
+    workspaces.sort((a, b) => {
+      if (a.isStudioRoot && !b.isStudioRoot) return -1;
+      if (!a.isStudioRoot && b.isStudioRoot) return 1;
+      return 0;
+    });
+
+    const configuredDefault = String(cfg.default_workspace_id || '').trim();
+    let defaultWorkspaceId = '';
+    if (configuredDefault && workspaces.some((w) => w.id === configuredDefault)) {
+      defaultWorkspaceId = configuredDefault;
+    } else if (workspaces.length > 0) {
+      defaultWorkspaceId = workspaces[0].id;
+    }
+    for (const w of workspaces) {
+      w.isDefault = Boolean(defaultWorkspaceId && w.id === defaultWorkspaceId);
+    }
+
+    return { workspaces, defaultWorkspaceId };
+  }
+
+  function setDefaultWorkspace(wsId) {
+    const cleanId = String(wsId || '').trim();
+    const { workspaces } = buildWorkspacesList();
+    const found = workspaces.find((w) => w.id === cleanId);
+    if (!found) {
+      const err = new Error('未找到目标工作区：' + cleanId);
+      err.statusCode = 404;
+      throw err;
+    }
+    mutateAntigravityConfig((ag) => {
+      ag.default_workspace_id = found.id;
+    });
+    log('[ag] set default workspace: ' + found.id);
+    return buildWorkspacesList();
+  }
+
+  function removeWorkspaceById(wsId) {
+    const cleanId = String(wsId || '').trim();
+    const { workspaces } = buildWorkspacesList();
+    const found = workspaces.find((w) => w.id === cleanId);
+    if (!found) {
+      const err = new Error('未找到工作区：' + cleanId);
+      err.statusCode = 404;
+      throw err;
+    }
+    if (found.isStudioRoot) {
+      const err = new Error('主工作区 ' + found.id + ' 受保护，不可移除');
+      err.statusCode = 400;
+      throw err;
+    }
+    mutateAntigravityConfig((ag) => {
+      ag.projects = ag.projects.filter((p) => !p || normalizeCwdKey(p.cwd) !== found.cwdKey);
+      if (ag.default_workspace_id === found.id) {
+        delete ag.default_workspace_id;
+      }
+    });
+    log('[ag] removed workspace: ' + found.id + ' (' + found.cwd + ')');
+    return buildWorkspacesList();
   }
 
   function getSessionFileRoots(s) {
@@ -1070,6 +1307,7 @@ function createAntigravityAdapter(options) {
         tags,
         projectId: matchedProj ? matchedProj.id : '',
         projectName: matchedProj ? matchedProj.name : '',
+        cwd: matchedProj ? matchedProj.cwd : '',
         size: formatBytes(totalSize),
         modified: formatLocalTime(appMtimeMs || Date.now()),
         modifiedMs: appMtimeMs,
@@ -1187,6 +1425,7 @@ function createAntigravityAdapter(options) {
         tags,
         projectId: matchedProj ? matchedProj.id : '',
         projectName: matchedProj ? matchedProj.name : '',
+        cwd: matchedProj ? matchedProj.cwd : '',
         size: formatBytes(totalSize),
         modified: formatLocalTime(modifiedMs || Date.now()),
         modifiedMs: modifiedMs || 0,
@@ -1398,7 +1637,7 @@ function createAntigravityAdapter(options) {
           permissionMode: item.permissionMode || '',
           historyLoaded: Boolean(item.historyLoaded) || (Array.isArray(item.messages) && item.messages.some((m) => m && m.role !== 'system')),
           cliEnvHintSent: Boolean(item.cliEnvHintSent),
-          messages: Array.isArray(item.messages) ? item.messages.slice(-MAX_MESSAGES_PER_SESSION) : [],
+          messages: sanitizePersistedMessages(Array.isArray(item.messages) ? item.messages.slice(-MAX_MESSAGES_PER_SESSION) : []),
           sseClients: new Set(),
           proc: null,
           stdoutBuf: '',
@@ -1763,11 +2002,23 @@ function createAntigravityAdapter(options) {
       }
       s.processActive = false;
       if (s.proc === proc) s.proc = null;
+      let closedAssistantMsg = null;
       if (s.status === 'running') {
         if (s.currentAssistantMsg) {
-          s.currentAssistantMsg.status = code === 0 ? 'DONE' : 'INTERRUPTED';
-          if (code && code !== 0 && !s.currentAssistantMsg.error) {
-            s.currentAssistantMsg.error = '进程退出（code=' + code + (signal ? ', signal=' + signal : '') + '）';
+          closedAssistantMsg = s.currentAssistantMsg;
+          closedAssistantMsg.status = code === 0 ? 'DONE' : 'INTERRUPTED';
+          if (Array.isArray(closedAssistantMsg.tools) && closedAssistantMsg.tools.length) {
+            closedAssistantMsg.tools = closedAssistantMsg.tools.map((t) => {
+              if (!t || typeof t !== 'object') return t;
+              const st = String(t.state || '').toUpperCase();
+              if (!t.error && st && st !== 'DONE' && st !== 'INTERRUPTED' && st !== 'CANCELED') {
+                return Object.assign({}, t, { state: code === 0 ? 'DONE' : 'INTERRUPTED' });
+              }
+              return t;
+            });
+          }
+          if (code && code !== 0 && !closedAssistantMsg.error) {
+            closedAssistantMsg.error = '进程退出（code=' + code + (signal ? ', signal=' + signal : '') + '）';
           }
           s.currentAssistantMsg = null;
         }
@@ -1778,6 +2029,7 @@ function createAntigravityAdapter(options) {
         processActive: false,
         exitCode: code,
         signal: signal || null,
+        assistantMessage: closedAssistantMsg,
         session: serializeSessionSummary(s),
       });
       persistSessions();
@@ -1967,8 +2219,14 @@ function createAntigravityAdapter(options) {
     appendMessage(s, userMsg);
     s.status = 'running';
     s.currentAssistantMsg = null;
+    // 立即预创建 RUNNING 助手占位气泡，消除 agy 冷启动期间 5~10s 无状态空白等待
+    const placeholderMsg = ensureAssistantMessage(s);
 
-    broadcast(s, 'user', { message: userMsg, session: serializeSessionSummary(s) });
+    broadcast(s, 'user', {
+      message: userMsg,
+      assistantMessage: placeholderMsg,
+      session: serializeSessionSummary(s),
+    });
     // 首次在 agy CLI 中续接桌面端导入会话时，附加一行无感环境提示，避免模型惯性调用桌面专属工具 update_focus / update_steps
     let wirePrompt = prompt;
     if (s.originSource === 'app' && !s.cliEnvHintSent) {
@@ -1976,7 +2234,22 @@ function createAntigravityAdapter(options) {
       wirePrompt = '[环境说明：当前运行在 agy CLI 远程环境，不含桌面端 UI 工具 update_focus / update_steps，请勿调用这两个工具，直接使用现有工具作答。]\n\n' + prompt;
     }
     const payload = JSON.stringify({ event: 'user', message: { content: wirePrompt } }) + '\n';
-    proc.stdin.write(payload);
+    try {
+      proc.stdin.write(payload);
+    } catch (writeErr) {
+      placeholderMsg.status = 'ERROR';
+      placeholderMsg.error = '写入 agy 标准输入失败：' + (writeErr && writeErr.message ? writeErr.message : String(writeErr));
+      s.currentAssistantMsg = null;
+      s.status = 'error';
+      broadcast(s, 'status', {
+        status: s.status,
+        processActive: false,
+        assistantMessage: placeholderMsg,
+        session: serializeSessionSummary(s),
+      });
+      persistSessions();
+      throw writeErr;
+    }
     persistSessions();
     return userMsg;
   }
@@ -2061,10 +2334,27 @@ function createAntigravityAdapter(options) {
     return Boolean(matched && matched.id);
   }
 
+  const memoryArchiver = memoryArchiveMod.createMemoryArchiver({
+    getInboxDir,
+    studioDir: opts.memoryStudioDir,
+    archiveScriptPath: opts.memoryArchiveScriptPath,
+    stateFile: opts.memoryArchiveStateFile,
+    execFileFn: opts.memoryArchiveExecFileFn,
+    nowFn: opts.nowFn,
+    log,
+    rootDir: opts.rootDir || ROOT_DIR,
+    disablePersistence: Boolean(opts.disablePersistence),
+    disableTimer: Boolean(opts.disableMemoryArchiveTimer || opts.disableAutoDriverTimer),
+    disableStartupCheck: Boolean(opts.disableMemoryArchiveStartupCheck || opts.disableAutoDriverTimer),
+  });
+
   const autoDriver = autoDriverMod.createAutoDriver({
     getInboxDir,
     getProjects,
     hasRoleSession: hasMappedRoleSession,
+    onStop: (info) => {
+      memoryArchiver.onAutoDriverStop(info);
+    },
     dispatchRolePrompt: ({ roleId, prompt }) => {
       const { targetProj, targetSession } = resolveOrCreateRoleSession(roleId);
       if (targetSession.status === 'running') {
@@ -2236,6 +2526,19 @@ h2{font-size:13px;letter-spacing:.04em;color:#7aa2ff;margin:20px 0 10px;text-tra
   <div class="driver-logs" id="adLogs">暂无自治驱动日志。</div>
 </section>
 
+<section class="driver-box" id="memoryArchiveBox" style="border-color:#2c4d4a;background:linear-gradient(145deg,#132227,#141a27)">
+  <div class="driver-head">
+    <strong>📦 长期记忆自动归档（零 Token）</strong>
+    <span class="pill" id="memStatusPill">检测中...</span>
+  </div>
+  <div class="sub" id="memMetaLine">每日 00:05 后及夜班停机自动归档前一日记忆（幂等防重 · 零空目录）</div>
+  <div class="driver-notice" id="memNotice"></div>
+  <div class="driver-actions" style="margin-top:10px">
+    <button class="btn primary" id="memRunBtn" type="button" style="background:#1c6b5a;border-color:#2b8f79">📦 立即手动归档</button>
+    <button class="btn" id="memWeeklyBtn" type="button">📝 提醒 PM 生成本周记忆摘要</button>
+  </div>
+</section>
+
 ${busCard}
 <h2>DSH 项目</h2>
 <a class="card dsh" href="/">
@@ -2360,7 +2663,68 @@ ${cards}
     api('POST','/ag/api/auto-driver/stop',{reason:'人类在 /hub 触发一键急停'}).then(render).catch(function(e){alert('急停失败：'+e.message);});
   });
   elRefresh.addEventListener('click',refresh);
+  var elMemPill = document.getElementById('memStatusPill');
+  var elMemMeta = document.getElementById('memMetaLine');
+  var elMemNotice = document.getElementById('memNotice');
+  var elMemRunBtn = document.getElementById('memRunBtn');
+  var elMemWeeklyBtn = document.getElementById('memWeeklyBtn');
+  function renderMem(data){
+    if (!elMemPill || !data) return;
+    var st = data.state || {};
+    var wk = data.weekly || {};
+    if (!data.scriptExists) {
+      elMemPill.textContent = '⚠ 归档脚本未就绪';
+      elMemPill.style.background = '#541e25'; elMemPill.style.color = '#fca5a5';
+    } else if (data.running) {
+      elMemPill.textContent = '⏳ 归档中...';
+      elMemPill.style.background = '#573c12'; elMemPill.style.color = '#fde047';
+    } else {
+      elMemPill.textContent = st.lastArchivedDate ? ('✅ 已归档至 ' + st.lastArchivedDate) : '⚪ 待首次归档';
+      elMemPill.style.background = '#16422c'; elMemPill.style.color = '#6ef2b1';
+    }
+    var wkTxt = wk.hasSummary ? ('本周 ' + wk.weekKey + ' 摘要已归档') : (wk.remindedThisWeek ? ('本周 ' + wk.weekKey + ' 已提醒 PM') : ('本周 ' + wk.weekKey + ' 摘要待生成'));
+    elMemMeta.textContent = wkTxt + (st.lastSummary ? (' · 最近：' + st.lastSummary) : ' · 每日 00:05 后及夜班停机自动归档（零 Token 幂等）');
+    if (elMemWeeklyBtn) {
+      elMemWeeklyBtn.textContent = wk.hasSummary ? ('📝 本周(' + wk.weekKey + ')摘要已存在 · 再次提醒 PM') : ('📝 提醒 PM 生成本周(' + (wk.weekKey || '') + ')记忆摘要');
+    }
+  }
+  function refreshMem(){
+    api('GET','/ag/api/memory/status').then(renderMem).catch(function(){});
+  }
+  if (elMemRunBtn) {
+    elMemRunBtn.addEventListener('click', function(){
+      elMemRunBtn.disabled = true;
+      elMemNotice.className = 'driver-notice warn';
+      elMemNotice.textContent = '正在执行零 Token 长期记忆归档...';
+      api('POST','/ag/api/memory/archive',{mode:'today'}).then(function(d){
+        elMemRunBtn.disabled = false;
+        elMemNotice.className = 'driver-notice ok';
+        elMemNotice.textContent = '归档完成（' + (d.date || '') + '）：' + (d.summary || '成功');
+        refreshMem();
+      }).catch(function(e){
+        elMemRunBtn.disabled = false;
+        elMemNotice.className = 'driver-notice err';
+        elMemNotice.textContent = '归档失败：' + e.message;
+      });
+    });
+  }
+  if (elMemWeeklyBtn) {
+    elMemWeeklyBtn.addEventListener('click', function(){
+      elMemWeeklyBtn.disabled = true;
+      api('POST','/ag/api/memory/remind-weekly',{}).then(function(d){
+        elMemWeeklyBtn.disabled = false;
+        elMemNotice.className = 'driver-notice ok';
+        elMemNotice.textContent = '已提醒 ' + (d.targetRole || 'PM') + ' 生成 ' + (d.weekKey || '本周') + ' 记忆摘要（方式：' + (d.deliveredVia || 'session') + '）。';
+        refreshMem();
+      }).catch(function(e){
+        elMemWeeklyBtn.disabled = false;
+        elMemNotice.className = 'driver-notice err';
+        elMemNotice.textContent = '发送提醒失败：' + e.message;
+      });
+    });
+  }
   refresh();
+  refreshMem();
   setInterval(refresh, 8000);
 })();
 </script>
@@ -2398,6 +2762,78 @@ ${cards}
   if (typeof heartbeatTimer.unref === 'function') heartbeatTimer.unref();
 
   loadPersistedSessions();
+
+  // 优雅空闲重载：监听 tmp/reload-proxy.flag，等待全部活跃会话自然进入 idle 后再落盘退出，由 watchdog 拉起新进程
+  const adapterStartedAt = Date.now();
+  const reloadFlagFile = opts.reloadFlagFile || path.join(ROOT_DIR, 'tmp', 'reload-proxy.flag');
+  const reloadWatcherEnabled = !opts.disableReloadWatcher && (!opts.disablePersistence || Boolean(opts.reloadFlagFile));
+  const reloadPollMs = opts.reloadPollMs != null ? Number(opts.reloadPollMs) : 1500;
+  const reloadMaxWaitMs = opts.reloadMaxWaitMs != null ? Number(opts.reloadMaxWaitMs) : 25000;
+  const reloadSettleMs = opts.reloadSettleMs != null ? Number(opts.reloadSettleMs) : 1200;
+  const reloadExitFn = typeof opts.exitFn === 'function' ? opts.exitFn : (code) => process.exit(code);
+  let reloadFirstSeenAt = 0;
+  let reloadTriggered = false;
+  let reloadSettleTimer = null;
+
+  function checkGracefulReloadFlag() {
+    if (!reloadWatcherEnabled || reloadTriggered) return;
+    try {
+      if (!fs.existsSync(reloadFlagFile)) {
+        reloadFirstSeenAt = 0;
+        return;
+      }
+      const raw = fs.readFileSync(reloadFlagFile, 'utf8').trim();
+      if (!raw) return;
+      let parsed = null;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (e) {
+        return;
+      }
+      if (!parsed || typeof parsed !== 'object') return;
+      if (parsed.consumedAt) return;
+      const reqAt = Number(parsed.requestedAt) || 0;
+      if (reqAt < adapterStartedAt - 5000) return;
+
+      const now = Date.now();
+      if (!reloadFirstSeenAt) {
+        reloadFirstSeenAt = now;
+        log('[ag] reload flag detected, waiting for active sessions to become idle...');
+      }
+      let anyRunning = false;
+      for (const s of sessions.values()) {
+        if (s && s.status === 'running') {
+          anyRunning = true;
+          break;
+        }
+      }
+      if (anyRunning && (now - reloadFirstSeenAt) < reloadMaxWaitMs) {
+        return;
+      }
+      reloadTriggered = true;
+      const finalizeReload = () => {
+        try {
+          const consumedPayload = Object.assign({}, parsed, {
+            consumedAt: Date.now(),
+            forcedByTimeout: anyRunning,
+          });
+          fs.writeFileSync(reloadFlagFile, JSON.stringify(consumedPayload, null, 2), 'utf8');
+        } catch (e) {}
+        persistSessions();
+        log('[ag] graceful idle-exit reload executing (forced=' + anyRunning + ')');
+        reloadExitFn(0);
+      };
+      if (reloadSettleMs > 0) {
+        reloadSettleTimer = setTimeout(finalizeReload, reloadSettleMs);
+        if (typeof reloadSettleTimer.unref === 'function') reloadSettleTimer.unref();
+      } else {
+        finalizeReload();
+      }
+    } catch (e) {}
+  }
+
+  const reloadTimer = reloadWatcherEnabled ? setInterval(checkGracefulReloadFlag, reloadPollMs) : null;
+  if (reloadTimer && typeof reloadTimer.unref === 'function') reloadTimer.unref();
 
   async function handleRequest(req, res) {
     if (res && typeof res === 'object') res.__req = req;
@@ -2497,6 +2933,7 @@ ${cards}
         const version = await getAgyVersion();
         const cfg = loadConfig();
         const busSummary = bus.listAllTickets(getInboxDir());
+        const wsBundle = buildWorkspacesList();
         sendJson(res, 200, {
           ok: Boolean(version),
           agyBin: bin,
@@ -2508,6 +2945,8 @@ ${cards}
           autoDriver: autoDriver.getStatus().state,
           extraDirs: getExtraDirs(),
           projects: getProjects(),
+          workspaces: wsBundle.workspaces,
+          defaultWorkspaceId: wsBundle.defaultWorkspaceId,
           activeProcesses: Array.from(sessions.values()).filter((s) => s.processActive).length,
           sessionCount: sessions.size,
         });
@@ -2556,6 +2995,71 @@ ${cards}
         const nightFile = autoDriverMod.resolveNightLogFile(getInboxDir());
         const written = autoDriverMod.appendNightDecisionRecord(nightFile, body || {});
         sendJson(res, 200, { ok: true, nightLogFile: written });
+        return true;
+      }
+
+      // 零 Token 日级长期记忆自动归档 & 周摘要提醒 API（T-20261205-027）
+      if (p === '/ag/api/memory/status' && req.method === 'GET') {
+        res.__tag = 'ag-api';
+        sendJson(res, 200, memoryArchiver.getStatus());
+        return true;
+      }
+      if (p === '/ag/api/memory/archive' && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const body = await readJsonBody(req);
+        const result = await memoryArchiver.runArchive({
+          mode: (body && body.mode) || 'today',
+          date: body && body.date,
+          dryRun: Boolean(body && body.dryRun),
+          full: Boolean(body && body.full),
+          reason: 'hub-manual',
+        });
+        sendJson(res, 200, result);
+        return true;
+      }
+      if (p === '/ag/api/memory/remind-weekly' && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const body = await readJsonBody(req);
+        const targetRole = (body && body.roleId) || 'PM';
+        const st = memoryArchiver.getStatus();
+        const weekKey = st.weekly.weekKey;
+        const prompt = memoryArchiveMod.buildWeeklySummaryPrompt(weekKey, st.studioDir);
+        let deliveredVia = 'inbox-ticket';
+        let sessionId = '';
+        let ticketId = '';
+        try {
+          const { targetSession } = resolveOrCreateRoleSession(targetRole);
+          if (targetSession && targetSession.status !== 'running') {
+            sendUserMessage(targetSession, prompt);
+            deliveredVia = 'session';
+            sessionId = targetSession.id;
+          }
+        } catch (e) {}
+        if (deliveredVia !== 'session') {
+          const inboxDir = getInboxDir();
+          if (inboxDir && fs.existsSync(inboxDir)) {
+            const tk = bus.createTicket(inboxDir, {
+              from: 'Hub',
+              to: targetRole,
+              priority: 'P2',
+              title: '[周摘要提醒] 请生成本周（' + weekKey + '）逐角色长期记忆摘要',
+              ref: 'SimpleFileBrain/MemoryArchive/',
+              detail: prompt,
+              acceptance: '写入 weekly_summary/_StudioSummary_' + weekKey + '.md 并回执。',
+            });
+            ticketId = tk && tk.id ? tk.id : '';
+          }
+        }
+        const nextState = memoryArchiver.markWeeklyReminded(weekKey);
+        sendJson(res, 200, {
+          ok: true,
+          weekKey,
+          targetRole,
+          deliveredVia,
+          sessionId,
+          ticketId,
+          state: nextState,
+        });
         return true;
       }
 
@@ -2748,7 +3252,8 @@ ${cards}
 
       if (p === '/ag/api/projects' && req.method === 'GET') {
         res.__tag = 'ag-api';
-        sendJson(res, 200, { projects: getProjects() });
+        const wsBundle = buildWorkspacesList();
+        sendJson(res, 200, { projects: getProjects(), workspaces: wsBundle.workspaces, defaultWorkspaceId: wsBundle.defaultWorkspaceId });
         return true;
       }
 
@@ -2756,7 +3261,8 @@ ${cards}
         res.__tag = 'ag-api';
         const body = await readJsonBody(req);
         const project = addWorkspaceProject(body || {});
-        sendJson(res, 201, { ok: true, project, projects: getProjects() });
+        const wsBundle = buildWorkspacesList();
+        sendJson(res, 201, { ok: true, project, projects: getProjects(), workspaces: wsBundle.workspaces, defaultWorkspaceId: wsBundle.defaultWorkspaceId });
         return true;
       }
 
@@ -2764,7 +3270,30 @@ ${cards}
       if (projDelMatch && req.method === 'DELETE') {
         res.__tag = 'ag-api';
         removeWorkspaceProject(projDelMatch[1]);
-        sendJson(res, 200, { ok: true, projects: getProjects() });
+        const wsBundle = buildWorkspacesList();
+        sendJson(res, 200, { ok: true, projects: getProjects(), workspaces: wsBundle.workspaces, defaultWorkspaceId: wsBundle.defaultWorkspaceId });
+        return true;
+      }
+
+      if (p === '/ag/api/workspaces' && req.method === 'GET') {
+        res.__tag = 'ag-api';
+        sendJson(res, 200, Object.assign({ ok: true }, buildWorkspacesList()));
+        return true;
+      }
+
+      if (p === '/ag/api/workspaces/default' && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const body = await readJsonBody(req);
+        const wsBundle = setDefaultWorkspace(body && body.workspaceId);
+        sendJson(res, 200, Object.assign({ ok: true }, wsBundle));
+        return true;
+      }
+
+      const wsDelMatch = /^\/ag\/api\/workspaces\/([A-Za-z0-9_-]+)$/.exec(p);
+      if (wsDelMatch && req.method === 'DELETE') {
+        res.__tag = 'ag-api';
+        const wsBundle = removeWorkspaceById(wsDelMatch[1]);
+        sendJson(res, 200, Object.assign({ ok: true, projects: getProjects() }, wsBundle));
         return true;
       }
 
@@ -2790,10 +3319,13 @@ ${cards}
         const adapterSessions = Array.from(sessions.values())
           .sort((a, b) => b.updatedAt - a.updatedAt)
           .map(serializeSessionSummary);
+        const wsBundle = buildWorkspacesList();
         sendJson(res, 200, {
           sessions: adapterSessions,
           desktopConversations,
           cliConversations,
+          workspaces: wsBundle.workspaces,
+          defaultWorkspaceId: wsBundle.defaultWorkspaceId,
           // 兼容旧字段名
           savedConversations: cliConversations,
         });
@@ -2832,16 +3364,29 @@ ${cards}
         return true;
       }
 
-      // 会话工作区文件树与读写接口：/ag/api/sessions/:id/files/(roots|tree|content|raw|create|rename|trash)
-      const filesMatch = /^\/ag\/api\/sessions\/([a-zA-Z0-9_-]+)\/files\/(roots|tree|content|raw|create|rename|trash)$/.exec(p);
+      // 会话/工作区文件树与读写接口：/ag/api/(sessions|workspaces)/:id/files/(roots|tree|content|raw|create|rename|trash)
+      const filesMatch = /^\/ag\/api\/(sessions|workspaces)\/([a-zA-Z0-9_-]+)\/files\/(roots|tree|content|raw|create|rename|trash)$/.exec(p);
       if (filesMatch) {
-        const sid = filesMatch[1];
-        const fAction = filesMatch[2];
-        const s = sessions.get(sid);
-        if (!s) {
-          sendJson(res, 404, { error: '会话不存在或已删除' });
-          return true;
+        const scopeKind = filesMatch[1];
+        const targetId = filesMatch[2];
+        const fAction = filesMatch[3];
+        let fsTarget = null;
+        if (scopeKind === 'sessions') {
+          fsTarget = sessions.get(targetId);
+          if (!fsTarget) {
+            sendJson(res, 404, { error: '会话不存在或已删除' });
+            return true;
+          }
+        } else {
+          const wsObj = buildWorkspacesList().workspaces.find((w) => w.id === targetId);
+          if (!wsObj) {
+            sendJson(res, 404, { error: '工作区不存在或已移除' });
+            return true;
+          }
+          fsTarget = { cwd: wsObj.cwd, projectName: wsObj.name };
         }
+        const s = fsTarget;
+        const rawBase = '/ag/api/' + scopeKind + '/' + encodeURIComponent(targetId) + '/files/raw';
 
         if (fAction === 'roots' && req.method === 'GET') {
           res.__tag = 'ag-fs';
@@ -2865,7 +3410,7 @@ ${cards}
           const relPath = u.searchParams.get('path') || '';
           const fileInfo = fsExplorer.readWorkspaceFile(rootObj.path, relPath);
           if (fileInfo.kind === 'image') {
-            fileInfo.rawUrl = '/ag/api/sessions/' + encodeURIComponent(sid) + '/files/raw?root=' + rootObj.index + '&path=' + encodeURIComponent(fileInfo.relPath) + '&t=' + Math.floor(fileInfo.mtimeMs);
+            fileInfo.rawUrl = rawBase + '?root=' + rootObj.index + '&path=' + encodeURIComponent(fileInfo.relPath) + '&t=' + Math.floor(fileInfo.mtimeMs);
           }
           sendJson(res, 200, Object.assign({ rootIndex: rootObj.index }, fileInfo));
           return true;
@@ -2938,7 +3483,7 @@ ${cards}
         return true;
       }
 
-      const m = /^\/ag\/api\/sessions\/([a-zA-Z0-9_-]+)(?:\/(events|message|messages|search|cancel|interrupt-send|upload-image|release|settings|sync-desktop|sync-doc|handoff))?$/.exec(p);
+      const m = /^\/ag\/api\/sessions\/([a-zA-Z0-9_-]+)(?:\/(events|message|messages|search|outline|cancel|interrupt-send|upload-image|release|settings|sync-desktop|sync-doc|handoff))?$/.exec(p);
       if (m) {
         const sid = m[1];
         const action = m[2] || '';
@@ -2981,6 +3526,14 @@ ${cards}
           return true;
         }
 
+        if (action === 'outline' && req.method === 'GET') {
+          res.__tag = 'ag-api';
+          ensureLatestHistoryLoaded(s);
+          const outline = buildSessionOutline(s.messages);
+          sendJson(res, 200, Object.assign({ ok: true, sessionId: s.id }, outline));
+          return true;
+        }
+
         if (!action && req.method === 'DELETE') {
           res.__tag = 'ag-api';
           releaseProcess(s, false);
@@ -3020,7 +3573,7 @@ ${cards}
           res.__tag = 'ag-api';
           const body = await readJsonBody(req);
           const msg = sendUserMessage(s, body && body.content);
-          sendJson(res, 200, { ok: true, message: msg, session: serializeSessionSummary(s) });
+          sendJson(res, 200, { ok: true, message: msg, assistantMessage: s.currentAssistantMsg, session: serializeSessionSummary(s) });
           return true;
         }
 
@@ -3028,13 +3581,25 @@ ${cards}
           res.__tag = 'ag-api';
           releaseProcess(s, true);
           s.status = 'idle';
+          let canceledMsg = null;
           if (s.currentAssistantMsg) {
-            s.currentAssistantMsg.status = 'CANCELED';
+            canceledMsg = s.currentAssistantMsg;
+            canceledMsg.status = 'CANCELED';
+            if (Array.isArray(canceledMsg.tools) && canceledMsg.tools.length) {
+              canceledMsg.tools = canceledMsg.tools.map((t) => {
+                if (!t || typeof t !== 'object') return t;
+                const st = String(t.state || '').toUpperCase();
+                if (!t.error && st && st !== 'DONE' && st !== 'INTERRUPTED' && st !== 'CANCELED') {
+                  return Object.assign({}, t, { state: 'CANCELED' });
+                }
+                return t;
+              });
+            }
             s.currentAssistantMsg = null;
           }
-          broadcast(s, 'status', { status: 'idle', processActive: false, canceled: true, session: serializeSessionSummary(s) });
+          broadcast(s, 'status', { status: 'idle', processActive: false, canceled: true, assistantMessage: canceledMsg, session: serializeSessionSummary(s) });
           persistSessions();
-          sendJson(res, 200, { ok: true, session: serializeSessionSummary(s) });
+          sendJson(res, 200, { ok: true, assistantMessage: canceledMsg, session: serializeSessionSummary(s) });
           return true;
         }
 
@@ -3050,16 +3615,28 @@ ${cards}
           if (wasRunning) {
             await releaseProcess(s, true);
             s.status = 'idle';
+            let canceledMsg = null;
             if (s.currentAssistantMsg) {
-              s.currentAssistantMsg.status = 'CANCELED';
+              canceledMsg = s.currentAssistantMsg;
+              canceledMsg.status = 'CANCELED';
+              if (Array.isArray(canceledMsg.tools) && canceledMsg.tools.length) {
+                canceledMsg.tools = canceledMsg.tools.map((t) => {
+                  if (!t || typeof t !== 'object') return t;
+                  const st = String(t.state || '').toUpperCase();
+                  if (!t.error && st && st !== 'DONE' && st !== 'INTERRUPTED' && st !== 'CANCELED') {
+                    return Object.assign({}, t, { state: 'CANCELED' });
+                  }
+                  return t;
+                });
+              }
               s.currentAssistantMsg = null;
             }
-            broadcast(s, 'status', { status: 'idle', processActive: false, canceled: true, interrupted: true, session: serializeSessionSummary(s) });
+            broadcast(s, 'status', { status: 'idle', processActive: false, canceled: true, interrupted: true, assistantMessage: canceledMsg, session: serializeSessionSummary(s) });
             // 留出短暂窗口让刚退出的 agy 子进程释放 SQLite 会话锁
             await new Promise((r) => setTimeout(r, opts.interruptSettleMs != null ? opts.interruptSettleMs : 150));
           }
           const msg = sendUserMessage(s, content);
-          sendJson(res, 200, { ok: true, interrupted: wasRunning, message: msg, session: serializeSessionSummary(s) });
+          sendJson(res, 200, { ok: true, interrupted: wasRunning, message: msg, assistantMessage: s.currentAssistantMsg, session: serializeSessionSummary(s) });
           return true;
         }
 
@@ -3280,7 +3857,10 @@ ${cards}
 
   function shutdown() {
     autoDriver.shutdown();
+    memoryArchiver.shutdown();
     clearInterval(heartbeatTimer);
+    if (reloadTimer) clearInterval(reloadTimer);
+    if (reloadSettleTimer) clearTimeout(reloadSettleTimer);
     for (const s of sessions.values()) {
       releaseProcess(s, false);
     }
@@ -3293,6 +3873,7 @@ ${cards}
     _internal: {
       sessions,
       autoDriver,
+      memoryArchiver,
       cliDataDir,
       desktopDataDir,
       getExtraDirs,
@@ -3324,6 +3905,8 @@ module.exports = {
   matchProjectForText,
   sliceSessionMessages,
   searchSessionMessages,
+  buildSessionOutline,
+  sanitizePersistedMessages,
   buildAgyArgs,
   buildCleanAgyEnv,
 };

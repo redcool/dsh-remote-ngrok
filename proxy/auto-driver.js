@@ -340,6 +340,18 @@ function createAutoDriver(deps) {
     persistState();
     appendAudit('STOP', { status: newStatus, reason: state.stopReason });
     log('[auto-driver] stopped -> ' + newStatus + ': ' + state.stopReason);
+    if (deps && typeof deps.onStop === 'function') {
+      try {
+        deps.onStop({
+          status: newStatus,
+          reason: state.stopReason,
+          effectiveMode: state.effectiveMode,
+          runId: state.runId,
+        });
+      } catch (e) {
+        log('[auto-driver] onStop hook error: ' + e.message);
+      }
+    }
   }
 
   function buildNightPolicyBlock(effectiveMode, nightLogPath) {

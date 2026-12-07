@@ -1,0 +1,356 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { execFile } = require('child_process');
+
+const DEFAULT_POLL_MS = 10 * 60 * 1000;
+const AUTO_AFTER_MINUTE_OF_DAY = 5; // 每日 00:05 之后触发前一日归档
+
+function pad2(n) {
+  return n < 10 ? '0' + n : String(n);
+}
+
+function formatYmd(msOrDate) {
+  const d = msOrDate instanceof Date ? msOrDate : new Date(msOrDate || Date.now());
+  return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+}
+
+function getYesterdayYmd(msOrDate) {
+  const d = msOrDate instanceof Date ? new Date(msOrDate.getTime()) : new Date(msOrDate || Date.now());
+  d.setDate(d.getDate() - 1);
+  return formatYmd(d);
+}
+
+function getWeekParts(msOrDate) {
+  const d = msOrDate instanceof Date ? msOrDate : new Date(msOrDate || Date.now());
+  const year = String(d.getFullYear());
+  const month = pad2(d.getMonth() + 1);
+  const weekNum = Math.ceil(d.getDate() / 7);
+  const weekFolder = 'W' + weekNum;
+  const weekKey = year + '-' + month + '_' + weekFolder;
+  return { year, month, weekNum, weekFolder, weekKey };
+}
+
+function resolveStudioDirFromInbox(inboxDir) {
+  const raw = String(inboxDir || '').trim();
+  if (!raw) return '';
+  const norm = path.resolve(raw);
+  const base = path.basename(norm).toLowerCase();
+  const parent = path.dirname(norm);
+  const parentBase = path.basename(parent).toLowerCase();
+  if (base === 'agent_inbox' && parentBase === 'simplefilebrain') {
+    return path.dirname(parent);
+  }
+  if (base === 'simplefilebrain') {
+    return parent;
+  }
+  return parent;
+}
+
+function buildWeeklySummaryPrompt(weekKey, studioDir) {
+  const wk = String(weekKey || getWeekParts(Date.now()).weekKey);
+  const m = /^(\d{4})-(\d{2})_(W\d+)$/.exec(wk);
+  const relDir = m
+    ? ('SimpleFileBrain/MemoryArchive/' + m[1] + '/' + m[2] + '/' + m[3] + '/weekly_summary/')
+    : 'SimpleFileBrain/MemoryArchive/<YYYY>/<MM>/<Wx>/weekly_summary/';
+  return [
+    '【每周记忆摘要提醒 · ' + wk + '】',
+    '请 PM（或授权 PM_Ops）按《三层文件记忆与 5Why/SWOT 决策方法论规范》整理本周逐角色与工作室级周摘要：',
+    '1. 查阅本周 `SimpleFileBrain/MemoryArchive/` 下已自动归档的各 Agent 日记忆与工单记录；',
+    '2. 汇总产出写入 `' + relDir + '_StudioSummary_' + wk + '.md`（及重点角色 `<AgentId>_' + wk + '.md`）；',
+    '3. 聚焦关键里程碑、5Why 根因沉淀、遗留风险与下周优先级（纯文件落盘，零物理删除）。',
+    studioDir ? ('工作区根目录：`' + studioDir + '`') : '',
+  ].filter(Boolean).join('\n');
+}
+
+function createMemoryArchiver(opts) {
+  const o = opts || {};
+  const getInboxDir = typeof o.getInboxDir === 'function' ? o.getInboxDir : () => '';
+  const nowFn = typeof o.nowFn === 'function' ? o.nowFn : () => Date.now();
+  const log = typeof o.log === 'function' ? o.log : () => {};
+  const rootDir = o.rootDir || path.resolve(__dirname, '..');
+  const stateFile = o.stateFile || path.join(rootDir, 'tmp', 'memory-archive-state.json');
+  const execFileFn = typeof o.execFileFn === 'function' ? o.execFileFn : execFile;
+  const pollMs = o.pollMs != null ? Number(o.pollMs) : DEFAULT_POLL_MS;
+  const disablePersistence = Boolean(o.disablePersistence && !o.stateFile);
+
+  let running = false;
+  let state = {
+    lastArchivedDate: '',
+    lastRunAt: 0,
+    lastReason: '',
+    lastMode: '',
+    lastOk: null,
+    lastSummary: '',
+    lastError: '',
+    lastWeeklyRemindedKey: '',
+    lastWeeklyRemindedAt: 0,
+    totalRuns: 0,
+  };
+
+  function loadState() {
+    if (disablePersistence) return;
+    try {
+      if (!fs.existsSync(stateFile)) return;
+      const parsed = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        state = Object.assign({}, state, parsed);
+      }
+    } catch (e) {
+      log('[mem-archive] loadState error: ' + e.message);
+    }
+  }
+
+  function persistState() {
+    if (disablePersistence) return;
+    try {
+      fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+      fs.writeFileSync(stateFile, JSON.stringify(state, null, 2), 'utf8');
+    } catch (e) {
+      log('[mem-archive] persistState error: ' + e.message);
+    }
+  }
+
+  function resolvePaths() {
+    const studioDir = String(o.studioDir || resolveStudioDirFromInbox(getInboxDir()) || '').trim();
+    const scriptPath = String(
+      o.archiveScriptPath ||
+        (studioDir
+          ? path.join(studioDir, 'FTAgentSkills', 'ft-multi-agent-game-studio', 'scripts', 'archive-daily-memory.mjs')
+          : '')
+    ).trim();
+    const scriptExists = Boolean(scriptPath && fs.existsSync(scriptPath));
+    return { studioDir, scriptPath, scriptExists };
+  }
+
+  function getWeeklyStatus(ms) {
+    const now = ms || nowFn();
+    const parts = getWeekParts(now);
+    const { studioDir } = resolvePaths();
+    let hasSummary = false;
+    let summaryFiles = [];
+    if (studioDir) {
+      const sumDir = path.join(
+        studioDir,
+        'SimpleFileBrain',
+        'MemoryArchive',
+        parts.year,
+        parts.month,
+        parts.weekFolder,
+        'weekly_summary'
+      );
+      try {
+        if (fs.existsSync(sumDir)) {
+          summaryFiles = fs
+            .readdirSync(sumDir)
+            .filter((name) => name.toLowerCase().endsWith('.md'));
+          hasSummary = summaryFiles.length > 0;
+        }
+      } catch (e) {}
+    }
+    const remindedThisWeek = state.lastWeeklyRemindedKey === parts.weekKey;
+    return {
+      weekKey: parts.weekKey,
+      year: parts.year,
+      month: parts.month,
+      weekFolder: parts.weekFolder,
+      hasSummary,
+      summaryFiles,
+      remindedThisWeek,
+      due: !hasSummary && !remindedThisWeek,
+    };
+  }
+
+  function summarizeOutput(stdout) {
+    const lines = String(stdout || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (!lines.length) return '执行完成（无新增改动）';
+    return lines.slice(-3).join(' | ').slice(0, 260);
+  }
+
+  function runArchive(params) {
+    const p = params || {};
+    const { studioDir, scriptPath, scriptExists } = resolvePaths();
+    if (!studioDir) {
+      return Promise.reject(new Error('未配置工作室目录（请检查 inbox_dir 配置）'));
+    }
+    if (!scriptExists) {
+      return Promise.reject(new Error('归档脚本不存在：' + scriptPath));
+    }
+    if (running) {
+      return Promise.reject(new Error('日级记忆归档正在执行中，请稍候'));
+    }
+
+    const now = nowFn();
+    const mode = p.mode === 'yesterday' ? 'yesterday' : (p.date ? 'date' : 'today');
+    const targetDate = mode === 'yesterday'
+      ? getYesterdayYmd(now)
+      : (p.date ? String(p.date).trim() : formatYmd(now));
+    const args = [scriptPath, '--target', studioDir];
+    if (mode === 'yesterday') args.push('--yesterday');
+    else args.push('--date', targetDate);
+    if (p.dryRun) args.push('--dry-run');
+    if (p.full) args.push('--full');
+
+    running = true;
+    const reason = String(p.reason || 'manual');
+    log('[mem-archive] running (' + reason + '): node ' + args.join(' '));
+
+    return new Promise((resolve, reject) => {
+      execFileFn(
+        process.execPath,
+        args,
+        { cwd: studioDir, timeout: 60000, windowsHide: true },
+        (err, stdout, stderr) => {
+          running = false;
+          const outStr = String(stdout || '');
+          const errStr = String(stderr || '');
+          state.lastRunAt = nowFn();
+          state.lastReason = reason;
+          state.lastMode = mode;
+          state.totalRuns = (Number(state.totalRuns) || 0) + 1;
+          if (err) {
+            state.lastOk = false;
+            state.lastError = (errStr.trim() || err.message || '执行失败').slice(0, 400);
+            persistState();
+            log('[mem-archive] failed: ' + state.lastError);
+            reject(new Error(state.lastError));
+            return;
+          }
+          state.lastOk = true;
+          state.lastError = '';
+          state.lastSummary = summarizeOutput(outStr);
+          if (!p.dryRun && mode === 'yesterday') {
+            state.lastArchivedDate = targetDate;
+          } else if (!p.dryRun && !state.lastArchivedDate) {
+            state.lastArchivedDate = targetDate;
+          }
+          persistState();
+          log('[mem-archive] ok (' + targetDate + '): ' + state.lastSummary);
+          resolve({
+            ok: true,
+            mode,
+            date: targetDate,
+            dryRun: Boolean(p.dryRun),
+            reason,
+            summary: state.lastSummary,
+            stdout: outStr.slice(0, 4000),
+            state: Object.assign({}, state),
+          });
+        }
+      );
+    });
+  }
+
+  function checkAndRunDailyAutoArchive(reason) {
+    if (running) return Promise.resolve({ skipped: true, reason: 'already-running' });
+    const { studioDir, scriptExists } = resolvePaths();
+    if (!studioDir || !scriptExists) {
+      return Promise.resolve({ skipped: true, reason: 'script-missing' });
+    }
+    const now = nowFn();
+    const d = new Date(now);
+    const minuteOfDay = d.getHours() * 60 + d.getMinutes();
+    if (minuteOfDay < AUTO_AFTER_MINUTE_OF_DAY) {
+      return Promise.resolve({ skipped: true, reason: 'before-00-05' });
+    }
+    const yesterday = getYesterdayYmd(now);
+    if (state.lastArchivedDate === yesterday) {
+      return Promise.resolve({ skipped: true, reason: 'already-archived', date: yesterday });
+    }
+    return runArchive({ mode: 'yesterday', reason: reason || 'daily-auto' }).catch((e) => ({
+      ok: false,
+      error: e.message,
+    }));
+  }
+
+  function onAutoDriverStop(info) {
+    const status = String((info && info.status) || '');
+    const effMode = String((info && info.effectiveMode) || '');
+    if (effMode !== 'night' && status !== 'GOAL_SATISFIED') {
+      return Promise.resolve({ skipped: true, reason: 'not-night-or-goal' });
+    }
+    const { studioDir, scriptExists } = resolvePaths();
+    if (!studioDir || !scriptExists) {
+      return Promise.resolve({ skipped: true, reason: 'script-missing' });
+    }
+    const yesterday = getYesterdayYmd(nowFn());
+    const mode = state.lastArchivedDate !== yesterday ? 'yesterday' : 'today';
+    return runArchive({ mode, reason: 'auto-driver-stop:' + (status || effMode) }).catch((e) => ({
+      ok: false,
+      error: e.message,
+    }));
+  }
+
+  function markWeeklyReminded(weekKey) {
+    const wk = String(weekKey || getWeekParts(nowFn()).weekKey);
+    state.lastWeeklyRemindedKey = wk;
+    state.lastWeeklyRemindedAt = nowFn();
+    persistState();
+    return Object.assign({}, state);
+  }
+
+  function getStatus() {
+    const { studioDir, scriptPath, scriptExists } = resolvePaths();
+    return {
+      ok: true,
+      studioDir,
+      scriptPath,
+      scriptExists,
+      running,
+      state: Object.assign({}, state),
+      weekly: getWeeklyStatus(nowFn()),
+    };
+  }
+
+  loadState();
+
+  let timer = null;
+  if (!o.disableTimer) {
+    timer = setInterval(() => {
+      checkAndRunDailyAutoArchive('daily-timer');
+    }, pollMs);
+    if (typeof timer.unref === 'function') timer.unref();
+  }
+
+  let startupTimer = null;
+  if (!o.disableTimer && !o.disableStartupCheck) {
+    startupTimer = setTimeout(() => {
+      checkAndRunDailyAutoArchive('startup-catchup');
+    }, o.startupDelayMs != null ? Number(o.startupDelayMs) : 8000);
+    if (typeof startupTimer.unref === 'function') startupTimer.unref();
+  }
+
+  function shutdown() {
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+    if (startupTimer) {
+      clearTimeout(startupTimer);
+      startupTimer = null;
+    }
+  }
+
+  return {
+    getStatus,
+    getWeeklyStatus,
+    runArchive,
+    checkAndRunDailyAutoArchive,
+    onAutoDriverStop,
+    markWeeklyReminded,
+    shutdown,
+  };
+}
+
+module.exports = {
+  createMemoryArchiver,
+  resolveStudioDirFromInbox,
+  formatYmd,
+  getYesterdayYmd,
+  getWeekParts,
+  buildWeeklySummaryPrompt,
+};

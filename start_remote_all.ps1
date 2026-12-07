@@ -1,8 +1,11 @@
-﻿# ============================================================
+﻿param(
+  [switch]$KeepProxyIfUp
+)
+# ============================================================
 # DSH 远程访问 · 一键拉起（proxy + ngrok + dsh web 全链路）
 # 用法：双击 start_remote_all.bat（或在本目录跑本 ps1）
 # 链路：手机/浏览器 → ngrok(TLS) → dsh-proxy(127.0.0.1:3200) → dsh web(127.0.0.1:3080)
-# 幂等：ngrok 已在跑的不重启；**proxy 与 dsh web 均强制重启**（2026-08-27 用户：双击 = kill 当前 dsh 进程再拉起，保证配置/版本更新生效；2026-09-07 起 proxy 同样强制重启以应用代码更新）
+# 幂等：ngrok 已在跑的不重启；手动双击时 proxy 与 dsh web 均强制重启；传入 -KeepProxyIfUp（watchdog 仅恢复 3080 时使用）且 3200 已在线时保留 proxy，避免中断运行中的 Agent 回合
 # 配置：读 config.json（模板 config.json.temp 复制改名后填写：ngrok_token / dsh_install_dir / dsh_home / ngrok_host / proxy_user / proxy_password）
 # ============================================================
 
@@ -126,25 +129,29 @@ function _Dsh-Line([string]$line) {
 }
 
 # ① dsh-proxy（3200：cookie 会话认证 + iOS polyfill + Origin 剥离 + dsh token 换票——手机能用的关键层）
-# 2026-09-07：与 dsh web 同理，proxy 也强制重启——保证最新代理代码生效（proxy/dsh_token.txt 每请求读取，token 变化无需重启）
-# 2026-09-23：杀旧进程后【轮询等待 3200 真正释放】再启动，避免旧 node 未退出 → 新进程 EADDRINUSE 秒退（proxy 空转）
+# 2026-09-07：与 dsh web 同理，手动双击时 proxy 强制重启——保证最新代理代码生效（proxy/dsh_token.txt 每请求读取，token 变化无需重启）
+# 2026-12-07：watchdog 仅重拉 3080 时传入 -KeepProxyIfUp，若 3200 已健康在线则保留，杜绝误杀正在执行中的 Antigravity Agent 回合
 $proxyConn = Get-NetTCPConnection -LocalPort 3200 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($proxyConn) {
-  Stop-Process -Id $proxyConn.OwningProcess -Force -ErrorAction SilentlyContinue
-  Write-Host "[*] 已停旧 proxy（强制重启：3200 旧进程 PID $($proxyConn.OwningProcess)），等待端口释放..."
-  for ($i = 0; $i -lt 16; $i++) {
-    Start-Sleep -Milliseconds 500
-    if (-not (Test-PortListen 3200)) { break }
+if ($KeepProxyIfUp -and $proxyConn) {
+  Write-Host "[*] proxy 3200 已在线（PID $($proxyConn.OwningProcess)，-KeepProxyIfUp 跳过重启以保护运行中的 Agent）"
+} else {
+  if ($proxyConn) {
+    Stop-Process -Id $proxyConn.OwningProcess -Force -ErrorAction SilentlyContinue
+    Write-Host "[*] 已停旧 proxy（强制重启：3200 旧进程 PID $($proxyConn.OwningProcess)），等待端口释放..."
+    for ($i = 0; $i -lt 16; $i++) {
+      Start-Sleep -Milliseconds 500
+      if (-not (Test-PortListen 3200)) { break }
+    }
   }
+  Write-Host "[*] 启动 dsh-proxy（3200）..."
+  Start-Process -FilePath "node" -ArgumentList "server.js" -WorkingDirectory $proxyDir -WindowStyle Hidden
+  $up = $false
+  for ($i = 0; $i -lt 20; $i++) {
+    Start-Sleep -Milliseconds 500
+    if (Test-PortListen 3200) { $up = $true; break }
+  }
+  if ($up) { Write-Host "[+] proxy 3200 在线" } else { Write-Host "[!] proxy 启动失败（查 DSH_PROXY_USER/PASSWORD 环境变量 / proxy/node_modules / proxy 目录）" -ForegroundColor Red }
 }
-Write-Host "[*] 启动 dsh-proxy（3200）..."
-Start-Process -FilePath "node" -ArgumentList "server.js" -WorkingDirectory $proxyDir -WindowStyle Hidden
-$up = $false
-for ($i = 0; $i -lt 20; $i++) {
-  Start-Sleep -Milliseconds 500
-  if (Test-PortListen 3200) { $up = $true; break }
-}
-if ($up) { Write-Host "[+] proxy 3200 在线" } else { Write-Host "[!] proxy 启动失败（查 DSH_PROXY_USER/PASSWORD 环境变量 / proxy/node_modules / proxy 目录）" -ForegroundColor Red }
 
 # ② ngrok（→3200！不要直连 3080——绕过 proxy 手机会崩）
 if (Test-PortListen 4040) {
