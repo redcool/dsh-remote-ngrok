@@ -733,6 +733,13 @@ function createAntigravityAdapter(options) {
   const log = typeof opts.log === 'function' ? opts.log : () => {};
   const spawnFn = opts.spawnFn || spawn;
   const execFileFn = opts.execFileFn || execFile;
+  const openDirFn = typeof opts.openDirFn === 'function' ? opts.openDirFn : (dirPath) => {
+    const resolved = path.resolve(String(dirPath));
+    const bin = process.platform === 'win32' ? 'explorer.exe' : (process.platform === 'darwin' ? 'open' : 'xdg-open');
+    const child = spawnFn(bin, [resolved], { detached: true, stdio: 'ignore', windowsHide: false });
+    if (child && typeof child.unref === 'function') child.unref();
+    return true;
+  };
 
   const sessions = new Map();
   let cachedConfig = null;
@@ -2275,12 +2282,267 @@ function createAntigravityAdapter(options) {
     });
   }
 
+  function parseBrainRolesMarkdown(readmePath) {
+    if (!readmePath || !fs.existsSync(readmePath)) return [];
+    try {
+      const md = fs.readFileSync(readmePath, 'utf8');
+      const roles = [];
+      for (const line of md.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('|')) continue;
+        const cells = trimmed.split('|').slice(1, -1).map((c) => c.trim());
+        if (cells.length < 4) continue;
+        if (cells[0].startsWith('---') || /Role ID|角色 ID/i.test(cells[0])) continue;
+        const roleId = cells[0].replace(/`/g, '').trim();
+        if (!roleId || !/^[A-Za-z0-9_-]{1,64}$/.test(roleId)) continue;
+        const label = cells[1].trim() || roleId;
+        const platform = cells.length >= 5 ? cells[2].trim() : 'Antigravity';
+        const inboxFile = (cells.length >= 5 ? cells[3] : cells[2]).replace(/`/g, '').trim();
+        const syncFile = (cells.length >= 5 ? cells[4] : cells[3]).replace(/`/g, '').trim();
+        const shortPart = label.includes('·') ? label.split('·').slice(-1)[0].trim() : label;
+        roles.push({ id: roleId, label, shortLabel: shortPart || label, platform, inboxFile, syncFile });
+      }
+      return roles;
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function parseBrainLabel(brainDir, fallbackName) {
+    for (const rel of [path.join('Agent_Inbox', 'README.md'), 'Readme.md']) {
+      const fp = path.join(brainDir, rel);
+      try {
+        if (!fs.existsSync(fp)) continue;
+        const head = fs.readFileSync(fp, 'utf8').slice(0, 600);
+        const m = /「([^」\r\n]{1,40})」/.exec(head);
+        if (m && m[1].trim()) return m[1].trim();
+      } catch (e) {}
+    }
+    return fallbackName;
+  }
+
+  function getPrimaryStudioRoot() {
+    const fromInbox = memoryArchiveMod.resolveStudioDirFromInbox(getInboxDir());
+    if (fromInbox && fs.existsSync(fromInbox)) return fromInbox;
+    const wsList = buildWorkspacesList().workspaces;
+    if (wsList.length && wsList[0].cwd) return wsList[0].cwd;
+    return ROOT_DIR;
+  }
+
+  function resolveSkillScript(studioDir, scriptName) {
+    const candidates = [];
+    if (studioDir) candidates.push(path.join(studioDir, 'FTAgentSkills', 'ft-multi-agent-game-studio', 'scripts', scriptName));
+    const primaryRoot = getPrimaryStudioRoot();
+    if (primaryRoot && primaryRoot !== studioDir) {
+      candidates.push(path.join(primaryRoot, 'FTAgentSkills', 'ft-multi-agent-game-studio', 'scripts', scriptName));
+    }
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+    return candidates[0] || '';
+  }
+
+  function execNodeScript(scriptPath, args, cwd, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      if (!scriptPath || !fs.existsSync(scriptPath)) {
+        reject(new Error('未找到脚本文件：' + (scriptPath || '(空)')));
+        return;
+      }
+      execFileFn(
+        process.execPath,
+        [scriptPath].concat(args || []),
+        { cwd: cwd || path.dirname(scriptPath), timeout: timeoutMs || 60000, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
+        (err, stdout, stderr) => {
+          const out = String(stdout || '').trim();
+          const errText = String(stderr || '').trim();
+          if (err) {
+            reject(new Error(errText || err.message || '脚本执行失败'));
+            return;
+          }
+          let json = null;
+          try { json = out ? JSON.parse(out) : null; } catch (e) {}
+          resolve({ stdout: out, stderr: errText, json });
+        }
+      );
+    });
+  }
+
+  function getFederatedRolesForStudioDir(studioDir) {
+    if (!studioDir || !fs.existsSync(studioDir)) return [];
+    const brains = memoryArchiveMod.discoverStudioBrains(studioDir).filter((b) => !b.isCore);
+    const out = [];
+    for (const b of brains) {
+      const roles = parseBrainRolesMarkdown(path.join(b.dir, 'Agent_Inbox', 'README.md'));
+      const projDir = path.join(studioDir, b.project);
+      const roleCwd = fs.existsSync(projDir) && fs.statSync(projDir).isDirectory() ? projDir : studioDir;
+      for (const r of roles) {
+        out.push({
+          id: r.id,
+          name: r.label,
+          shortLabel: r.shortLabel,
+          project: b.project,
+          brainName: b.name,
+          platform: r.platform,
+          aliases: ['_' + r.id + '_', '_' + r.label + '_', 'ft-role:' + r.id],
+          cwd: roleCwd,
+          exists: fs.existsSync(roleCwd),
+          syncFile: r.syncFile ? path.join(b.dir, 'Human_AI_Sync_Info', r.syncFile) : '',
+          inboxFile: r.inboxFile ? path.join(b.dir, 'Agent_Inbox', r.inboxFile) : '',
+        });
+      }
+    }
+    return out;
+  }
+
+  function resolveFederatedRoleEntry(roleId) {
+    const clean = String(roleId || '').trim();
+    if (!clean) return null;
+    const wsList = buildWorkspacesList().workspaces;
+    for (const ws of wsList) {
+      const list = getFederatedRolesForStudioDir(ws.cwd);
+      const hit = list.find((r) => r.id === clean);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function matchConversationForRoleId(roleId, roleLabel, desktopConvs, cliConvs, legacyProjectId) {
+    const roleTag = 'ft-role:' + String(roleId || '').toLowerCase();
+    const idToken = '_' + String(roleId || '').toLowerCase() + '_';
+    const labelToken = roleLabel ? ('_' + String(roleLabel).toLowerCase() + '_') : '';
+    const checkList = (list) => {
+      for (const c of (list || [])) {
+        if (!c) continue;
+        const tags = Array.isArray(c.tags) ? c.tags.map((t) => String(t).toLowerCase()) : [];
+        if (tags.includes(roleTag)) return c;
+        const titleLow = String(c.title || '').toLowerCase();
+        if (titleLow.includes(idToken) || (labelToken && titleLow.includes(labelToken))) return c;
+      }
+      return null;
+    };
+    const direct = checkList(cliConvs) || checkList(desktopConvs);
+    if (direct) return direct;
+    if (legacyProjectId) {
+      return findBestConversationForProject(legacyProjectId, desktopConvs, cliConvs);
+    }
+    return null;
+  }
+
+  function discoverFederatedStudios(preloadedDesktopConvs, preloadedCliConvs) {
+    const wsBundle = buildWorkspacesList();
+    const desktopConvs = preloadedDesktopConvs || listDesktopConversations();
+    const cliConvs = preloadedCliConvs || listCliDiskConversations();
+    const studios = [];
+
+    for (const ws of wsBundle.workspaces) {
+      const brains = memoryArchiveMod.discoverStudioBrains(ws.cwd);
+      const coreBrain = brains.find((b) => b.isCore) || null;
+      const coreRoles = coreBrain ? parseBrainRolesMarkdown(path.join(coreBrain.dir, 'Agent_Inbox', 'README.md')) : [];
+      const subBrains = brains.filter((b) => !b.isCore);
+      const subprojects = [];
+
+      for (const sb of subBrains) {
+        const label = parseBrainLabel(sb.dir, sb.project);
+        const readmePath = path.join(sb.dir, 'Agent_Inbox', 'README.md');
+        const roles = parseBrainRolesMarkdown(readmePath);
+        const projDir = path.join(ws.cwd, sb.project);
+        const projDirExists = fs.existsSync(projDir) && fs.statSync(projDir).isDirectory();
+        const hasGit = fs.existsSync(path.join(sb.dir, '.git'));
+        const subInboxDir = path.join(sb.dir, 'Agent_Inbox');
+        const busSummary = bus.listAllTickets(subInboxDir);
+
+        let slotState = null;
+        if (projectDriverSlots.has(sb.project)) {
+          slotState = projectDriverSlots.get(sb.project).getStatus().state;
+        } else {
+          try {
+            const sf = path.join(subInboxDir, 'auto-driver-state.json');
+            if (fs.existsSync(sf)) slotState = JSON.parse(fs.readFileSync(sf, 'utf8'));
+          } catch (e) {}
+        }
+
+        let runningCount = 0;
+        let activeCount = 0;
+        const roleNodes = roles.map((r) => {
+          const isDevLegacy = r.id === ('Dev_' + sb.project);
+          let activeSess = null;
+          for (const s of sessions.values()) {
+            if (s.projectId === r.id || (isDevLegacy && s.projectId === sb.project)) {
+              if (!activeSess || s.updatedAt > activeSess.updatedAt) activeSess = s;
+            }
+          }
+          const matchedConv = matchConversationForRoleId(r.id, r.label, desktopConvs, cliConvs, isDevLegacy ? sb.project : '');
+          const isRunning = Boolean(activeSess && activeSess.status === 'running');
+          const hasSession = Boolean(activeSess || (matchedConv && matchedConv.id));
+          if (isRunning) runningCount++;
+          if (activeSess) activeCount++;
+          return {
+            id: r.id,
+            label: r.label,
+            shortLabel: r.shortLabel,
+            platform: r.platform,
+            inboxFile: r.inboxFile,
+            syncFile: r.syncFile,
+            cwd: projDirExists ? projDir : ws.cwd,
+            sessionId: activeSess ? activeSess.id : '',
+            conversationId: (activeSess && activeSess.conversationId) || (matchedConv && matchedConv.id) || '',
+            source: (activeSess && activeSess.originSource) || (matchedConv && matchedConv.source) || 'cli',
+            title: (activeSess && activeSess.title) || (matchedConv && matchedConv.title) || ('_' + r.id + '_ ' + r.label),
+            isRunning,
+            hasSession,
+            hasError: Boolean(activeSess && activeSess.status !== 'running' && (activeSess.status === 'error' || serializeSessionSummary(activeSess).hasError)),
+          };
+        });
+
+        const slotRunning = Boolean(slotState && slotState.status === 'RUNNING');
+        const openTickets = ((busSummary.counts && busSummary.counts.PENDING) || 0) + ((busSummary.counts && busSummary.counts.DISPATCHED) || 0);
+        const moState = (runningCount > 0 || slotRunning)
+          ? 'running'
+          : ((activeCount > 0 || openTickets > 0) ? 'active' : 'dormant');
+
+        subprojects.push({
+          id: sb.project,
+          name: sb.project,
+          label,
+          studioId: ws.id,
+          brainName: sb.name,
+          brainDir: sb.dir,
+          projectDir: projDir,
+          projectDirExists: projDirExists,
+          hasGit,
+          state: moState,
+          runningCount,
+          activeCount,
+          openTickets,
+          busCounts: busSummary.counts,
+          slotStatus: slotState ? slotState.status : 'IDLE',
+          slotRunId: slotState ? (slotState.runId || '') : '',
+          roles: roleNodes,
+        });
+      }
+
+      studios.push({
+        id: ws.id,
+        name: ws.name,
+        cwd: ws.cwd,
+        exists: ws.exists,
+        isDefault: ws.isDefault,
+        isStudioRoot: ws.isStudioRoot,
+        hasCoreBrain: Boolean(coreBrain),
+        coreBrainDir: coreBrain ? coreBrain.dir : '',
+        coreRoleCount: coreRoles.length,
+        subprojects,
+      });
+    }
+    return studios;
+  }
+
   function createSession(params) {
     const cfg = loadConfig();
     const projects = getProjects();
     let proj = null;
     if (params.projectId) {
-      proj = projects.find((p) => p.id === params.projectId) || null;
+      proj = projects.find((p) => p.id === params.projectId) || resolveFederatedRoleEntry(params.projectId) || null;
     }
 
     const conversationId = typeof params.conversationId === 'string' ? params.conversationId.trim() : '';
@@ -2503,9 +2765,9 @@ function createAntigravityAdapter(options) {
 
   function resolveOrCreateRoleSession(roleId) {
     const projects = getProjects();
-    const targetProj = projects.find((x) => x.id === roleId);
+    let targetProj = projects.find((x) => x.id === roleId) || resolveFederatedRoleEntry(roleId);
     if (!targetProj) {
-      throw new Error('目标角色未在 config.json 配置：' + roleId);
+      throw new Error('目标角色未在 config.json 或联邦大脑中配置：' + roleId);
     }
     let targetSession = null;
     for (const s of sessions.values()) {
@@ -2514,12 +2776,16 @@ function createAntigravityAdapter(options) {
       }
     }
     if (!targetSession) {
-      const matchedConv = findBestConversationForProject(roleId, listDesktopConversations(), listCliDiskConversations());
+      const desktopConvs = listDesktopConversations();
+      const cliConvs = listCliDiskConversations();
+      const matchedConv = findBestConversationForProject(roleId, desktopConvs, cliConvs)
+        || matchConversationForRoleId(roleId, targetProj.name, desktopConvs, cliConvs, '');
       targetSession = createSession({
         projectId: roleId,
+        cwd: targetProj.cwd,
         conversationId: matchedConv ? matchedConv.id : (targetProj.defaultConversationId || ''),
         source: matchedConv ? matchedConv.source : 'cli',
-        title: matchedConv ? matchedConv.title : targetProj.name,
+        title: matchedConv ? matchedConv.title : ('_' + roleId + '_ ' + targetProj.name),
       });
     }
     return { targetProj, targetSession };
@@ -2527,14 +2793,19 @@ function createAntigravityAdapter(options) {
 
   function hasMappedRoleSession(roleId) {
     const projects = getProjects();
-    const proj = projects.find((x) => x.id === roleId);
+    const proj = projects.find((x) => x.id === roleId) || resolveFederatedRoleEntry(roleId);
     if (!proj) return false;
     for (const s of sessions.values()) {
       if (s.projectId === roleId) return true;
     }
     if (proj.defaultConversationId) return true;
-    const matched = findBestConversationForProject(roleId, listDesktopConversations(), listCliDiskConversations());
-    return Boolean(matched && matched.id);
+    const desktopConvs = listDesktopConversations();
+    const cliConvs = listCliDiskConversations();
+    const matched = findBestConversationForProject(roleId, desktopConvs, cliConvs)
+      || matchConversationForRoleId(roleId, proj.name, desktopConvs, cliConvs, '');
+    if (matched && matched.id) return true;
+    // 联邦子项目 5 席支持按需懒激活（即使尚未预建历史会话也可由槽位直接唤醒）
+    return Boolean(proj.brainName);
   }
 
   const memoryArchiver = memoryArchiveMod.createMemoryArchiver({
@@ -2551,45 +2822,142 @@ function createAntigravityAdapter(options) {
     disableStartupCheck: Boolean(opts.disableMemoryArchiveStartupCheck || opts.disableAutoDriverTimer),
   });
 
-  const autoDriver = autoDriverMod.createAutoDriver({
-    getInboxDir,
-    getProjects,
-    hasRoleSession: hasMappedRoleSession,
-    onStop: (info) => {
-      memoryArchiver.onAutoDriverStop(info);
-    },
-    dispatchRolePrompt: ({ roleId, prompt }) => {
-      const { targetProj, targetSession } = resolveOrCreateRoleSession(roleId);
-      if (targetSession.status === 'running') {
-        const err = new Error('目标角色 ' + targetProj.name + ' 正在执行中');
-        err.statusCode = 409;
+  const projectDriverSlots = new Map();
+
+  function getProjectsForSlot(projectName) {
+    const base = getProjects();
+    if (!projectName) return base;
+    const studioRoot = getPrimaryStudioRoot();
+    const fedRoles = getFederatedRolesForStudioDir(studioRoot).filter((r) => r.project === projectName);
+    const seen = new Set(fedRoles.map((r) => r.id));
+    return fedRoles.concat(base.filter((p) => !seen.has(p.id)));
+  }
+
+  function createSlotDriverInstance(projectName) {
+    const prj = String(projectName || '').trim();
+    return autoDriverMod.createAutoDriver({
+      projectName: prj,
+      defaultReviewRoleId: prj ? ('PM_Ops_' + prj) : 'PM_Ops',
+      getInboxDir: () => bus.resolveInboxDirForProject(getInboxDir(), prj),
+      getProjects: () => getProjectsForSlot(prj),
+      hasRoleSession: hasMappedRoleSession,
+      onStop: (info) => {
+        memoryArchiver.onAutoDriverStop(info);
+      },
+      dispatchRolePrompt: ({ roleId, prompt }) => {
+        const { targetProj, targetSession } = resolveOrCreateRoleSession(roleId);
+        if (targetSession.status === 'running') {
+          const err = new Error('目标角色 ' + targetProj.name + ' 正在执行中');
+          err.statusCode = 409;
+          throw err;
+        }
+        sendUserMessage(targetSession, prompt);
+        return { sessionId: targetSession.id, cwd: targetSession.cwd, session: targetSession };
+      },
+      getSessionById: (sid) => sessions.get(sid) || null,
+      cancelSession: (sid) => {
+        const s = sessions.get(sid);
+        if (!s) return;
+        releaseProcess(s, true);
+        s.status = 'idle';
+        if (s.currentAssistantMsg) {
+          s.currentAssistantMsg.status = 'CANCELED';
+          s.currentAssistantMsg = null;
+        }
+        broadcast(s, 'status', { status: 'idle', processActive: false, canceled: true, session: serializeSessionSummary(s) });
+        persistSessions();
+      },
+      nowFn: opts.nowFn,
+      log,
+      rootDir: opts.rootDir || ROOT_DIR,
+      logFile: prj ? undefined : opts.autoDriverLogFile,
+      disableTimer: Boolean(opts.disableAutoDriverTimer),
+      disableCommandWatcher: Boolean(opts.disableAutoDriverCmdWatcher),
+      cmdPollMs: opts.autoDriverCmdPollMs,
+      deferFirstTick: Boolean(opts.deferAutoDriverFirstTick),
+    });
+  }
+
+  const autoDriver = createSlotDriverInstance('');
+
+  function getDriverSlot(projectName) {
+    const prj = String(projectName || '').trim();
+    if (!prj || prj.toLowerCase() === 'core') return autoDriver;
+    if (!bus.SAFE_PROJECT_RE.test(prj)) {
+      const err = new Error('非法子项目槽位名：' + prj);
+      err.statusCode = 400;
+      throw err;
+    }
+    if (!projectDriverSlots.has(prj)) {
+      const subInbox = bus.resolveInboxDirForProject(getInboxDir(), prj);
+      if (!subInbox || !fs.existsSync(subInbox)) {
+        const err = new Error('子项目大脑收件箱不存在：SimpleFileBrain_' + prj + '/Agent_Inbox');
+        err.statusCode = 404;
         throw err;
       }
-      sendUserMessage(targetSession, prompt);
-      return { sessionId: targetSession.id, cwd: targetSession.cwd, session: targetSession };
-    },
-    getSessionById: (sid) => sessions.get(sid) || null,
-    cancelSession: (sid) => {
-      const s = sessions.get(sid);
-      if (!s) return;
-      releaseProcess(s, true);
-      s.status = 'idle';
-      if (s.currentAssistantMsg) {
-        s.currentAssistantMsg.status = 'CANCELED';
-        s.currentAssistantMsg = null;
+      projectDriverSlots.set(prj, createSlotDriverInstance(prj));
+    }
+    return projectDriverSlots.get(prj);
+  }
+
+  function pollSubprojectCommandFiles() {
+    const coreInbox = getInboxDir();
+    const studioRoot = memoryArchiveMod.resolveStudioDirFromInbox(coreInbox);
+    if (!studioRoot || !fs.existsSync(studioRoot)) return;
+    const subBrains = memoryArchiveMod.discoverStudioBrains(studioRoot).filter((b) => !b.isCore);
+    for (const sb of subBrains) {
+      const cmdFile = path.join(sb.dir, 'Agent_Inbox', 'auto-driver-command.json');
+      if (!fs.existsSync(cmdFile)) continue;
+      try {
+        const cmd = JSON.parse(fs.readFileSync(cmdFile, 'utf8'));
+        if (cmd && cmd.cmdId && !cmd.consumedAt) {
+          const slot = getDriverSlot(sb.project);
+          slot.processCommandFile();
+        }
+      } catch (e) {}
+    }
+  }
+
+  const subprojectCmdTimer = (!opts.disableAutoDriverCmdWatcher)
+    ? setInterval(() => {
+        try { pollSubprojectCommandFiles(); } catch (e) {}
+      }, opts.autoDriverCmdPollMs != null ? Number(opts.autoDriverCmdPollMs) : 2500)
+    : null;
+  if (subprojectCmdTimer && typeof subprojectCmdTimer.unref === 'function') subprojectCmdTimer.unref();
+
+  function listAllDriverSlots() {
+    const out = [Object.assign({ slotId: 'core', project: '', label: '🏛️ 中台' }, autoDriver.getStatus())];
+    const studioRoot = getPrimaryStudioRoot();
+    const subBrains = memoryArchiveMod.discoverStudioBrains(studioRoot).filter((b) => !b.isCore);
+    for (const sb of subBrains) {
+      const label = parseBrainLabel(sb.dir, sb.project);
+      if (projectDriverSlots.has(sb.project)) {
+        out.push(Object.assign({ slotId: sb.project, project: sb.project, label }, projectDriverSlots.get(sb.project).getStatus()));
+      } else {
+        const subInbox = path.join(sb.dir, 'Agent_Inbox');
+        let diskState = null;
+        try {
+          const sf = path.join(subInbox, 'auto-driver-state.json');
+          if (fs.existsSync(sf)) diskState = JSON.parse(fs.readFileSync(sf, 'utf8'));
+        } catch (e) {}
+        out.push({
+          slotId: sb.project,
+          project: sb.project,
+          label,
+          state: Object.assign({
+            slotId: sb.project,
+            projectName: sb.project,
+            status: 'IDLE',
+            reviewRoleId: 'PM_Ops_' + sb.project,
+            activeDispatches: [],
+          }, diskState || {}),
+          stateFile: path.join(subInbox, 'auto-driver-state.json'),
+          commandFile: path.join(subInbox, 'auto-driver-command.json'),
+        });
       }
-      broadcast(s, 'status', { status: 'idle', processActive: false, canceled: true, session: serializeSessionSummary(s) });
-      persistSessions();
-    },
-    nowFn: opts.nowFn,
-    log,
-    rootDir: opts.rootDir || ROOT_DIR,
-    logFile: opts.autoDriverLogFile,
-    disableTimer: Boolean(opts.disableAutoDriverTimer),
-    disableCommandWatcher: Boolean(opts.disableAutoDriverCmdWatcher),
-    cmdPollMs: opts.autoDriverCmdPollMs,
-    deferFirstTick: Boolean(opts.deferAutoDriverFirstTick),
-  });
+    }
+    return out;
+  }
 
   function renderHubHtml() {
     const projects = getProjects();
@@ -3150,54 +3518,69 @@ ${cards}
           projects: getProjects(),
           workspaces: wsBundle.workspaces,
           defaultWorkspaceId: wsBundle.defaultWorkspaceId,
+          studios: discoverFederatedStudios(),
           activeProcesses: Array.from(sessions.values()).filter((s) => s.processActive).length,
           sessionCount: sessions.size,
         });
         return true;
       }
 
-      // 有界自治驱动器 & 夜班托管 API
+      // 有界自治驱动器 & 夜班托管 API（支持中台 core + ?project=<Prj> / body.project 独立并行槽位）
+      if (p === '/ag/api/auto-driver/slots' && req.method === 'GET') {
+        res.__tag = 'ag-api';
+        sendJson(res, 200, { ok: true, slots: listAllDriverSlots() });
+        return true;
+      }
       if (p === '/ag/api/auto-driver/status' && req.method === 'GET') {
         res.__tag = 'ag-api';
-        sendJson(res, 200, autoDriver.getStatus());
+        const prj = u.searchParams.get('project') || '';
+        sendJson(res, 200, getDriverSlot(prj).getStatus());
         return true;
       }
       if (p === '/ag/api/auto-driver/start' && req.method === 'POST') {
         res.__tag = 'ag-api';
         const body = await readJsonBody(req);
-        sendJson(res, 200, autoDriver.start(body || {}));
+        const prj = (body && body.project) || u.searchParams.get('project') || '';
+        sendJson(res, 200, getDriverSlot(prj).start(body || {}));
         return true;
       }
       if (p === '/ag/api/auto-driver/stop' && req.method === 'POST') {
         res.__tag = 'ag-api';
         const body = await readJsonBody(req);
-        sendJson(res, 200, autoDriver.emergencyStop(body && body.reason));
+        const prj = (body && body.project) || u.searchParams.get('project') || '';
+        sendJson(res, 200, getDriverSlot(prj).emergencyStop(body && body.reason));
         return true;
       }
       if (p === '/ag/api/auto-driver/signal' && req.method === 'POST') {
         res.__tag = 'ag-api';
         const body = await readJsonBody(req);
-        sendJson(res, 200, autoDriver.applySignal(body || {}));
+        const prj = (body && body.project) || u.searchParams.get('project') || '';
+        sendJson(res, 200, getDriverSlot(prj).applySignal(body || {}));
         return true;
       }
       if (p === '/ag/api/auto-driver/add-tickets' && req.method === 'POST') {
         res.__tag = 'ag-api';
         const body = await readJsonBody(req);
-        sendJson(res, 200, autoDriver.addTicketsToScope(body || {}));
+        const prj = (body && body.project) || u.searchParams.get('project') || '';
+        sendJson(res, 200, getDriverSlot(prj).addTicketsToScope(body || {}));
         return true;
       }
       if (p === '/ag/api/auto-driver/tick' && req.method === 'POST') {
         res.__tag = 'ag-api';
-        autoDriver.tick();
-        sendJson(res, 200, autoDriver.getStatus());
+        const body = await readJsonBody(req);
+        const prj = (body && body.project) || u.searchParams.get('project') || '';
+        const slot = getDriverSlot(prj);
+        slot.tick();
+        sendJson(res, 200, slot.getStatus());
         return true;
       }
       if (p === '/ag/api/auto-driver/night-log' && req.method === 'POST') {
         res.__tag = 'ag-api';
         const body = await readJsonBody(req);
-        const nightFile = autoDriverMod.resolveNightLogFile(getInboxDir());
+        const prj = (body && body.project) || u.searchParams.get('project') || '';
+        const nightFile = autoDriverMod.resolveNightLogFile(bus.resolveInboxDirForProject(getInboxDir(), prj));
         const written = autoDriverMod.appendNightDecisionRecord(nightFile, body || {});
-        sendJson(res, 200, { ok: true, nightLogFile: written });
+        sendJson(res, 200, { ok: true, project: prj, nightLogFile: written });
         return true;
       }
 
@@ -3359,17 +3742,19 @@ ${cards}
         return true;
       }
 
-      // 跨 Agent 文件消息总线 API
+      // 跨 Agent 文件消息总线 API（支持 ?project=<Prj> / body.project 读写子项目独立总线）
       if (p === '/ag/api/bus/tickets' && req.method === 'GET') {
         res.__tag = 'ag-api';
-        const inboxDir = getInboxDir();
+        const prj = u.searchParams.get('project') || '';
+        const inboxDir = bus.resolveInboxDirForProject(getInboxDir(), prj);
         const data = bus.listAllTickets(inboxDir);
         sendJson(res, 200, {
+          project: prj,
           inboxDir,
           tickets: data.tickets,
           counts: data.counts,
           roles: data.roles,
-          roleMeta: getBusRoleMeta(),
+          roleMeta: prj ? getProjectsForSlot(prj).filter((x) => x.project === prj).map((x) => ({ id: x.id, name: x.name, platform: x.platform || 'antigravity' })) : getBusRoleMeta(),
         });
         return true;
       }
@@ -3377,8 +3762,9 @@ ${cards}
       if (p === '/ag/api/bus/tickets' && req.method === 'POST') {
         res.__tag = 'ag-api';
         const body = await readJsonBody(req);
-        const ticket = bus.createTicket(getInboxDir(), body || {});
-        sendJson(res, 201, { ok: true, ticket });
+        const prj = (body && body.project) || u.searchParams.get('project') || '';
+        const ticket = bus.createTicket(bus.resolveInboxDirForProject(getInboxDir(), prj), body || {});
+        sendJson(res, 201, { ok: true, project: prj, ticket });
         return true;
       }
 
@@ -3387,8 +3773,9 @@ ${cards}
         res.__tag = 'ag-api';
         const ticketId = busMatch[1];
         const busAction = busMatch[2];
-        const inboxDir = getInboxDir();
         const body = await readJsonBody(req);
+        const prj = (body && body.project) || u.searchParams.get('project') || '';
+        const inboxDir = bus.resolveInboxDirForProject(getInboxDir(), prj);
 
         if (busAction === 'status') {
           const updated = bus.updateTicketStatus(inboxDir, ticketId, {
@@ -3478,6 +3865,107 @@ ${cards}
         return true;
       }
 
+      // 联邦工作室与子项目发现/创建 API（决策 #22 MoE 联邦升级）
+      if (p === '/ag/api/studios' && req.method === 'GET') {
+        res.__tag = 'ag-api';
+        const wsBundle = buildWorkspacesList();
+        sendJson(res, 200, {
+          ok: true,
+          studios: discoverFederatedStudios(),
+          workspaces: wsBundle.workspaces,
+          defaultWorkspaceId: wsBundle.defaultWorkspaceId,
+        });
+        return true;
+      }
+
+      if (p === '/ag/api/studios' && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const body = await readJsonBody(req);
+        const rawCwd = String((body && body.cwd) || '').trim();
+        if (!rawCwd) {
+          sendJson(res, 400, { error: '工作室目录路径不能为空' });
+          return true;
+        }
+        const resolvedCwd = path.resolve(rawCwd);
+        const studioName = String((body && body.name) || path.basename(resolvedCwd) || 'NewStudio').trim();
+        const project = addWorkspaceProject({
+          cwd: resolvedCwd,
+          name: studioName,
+          id: body && body.id,
+          syncFile: body && body.syncFile,
+          createIfMissing: body && body.createIfMissing !== false,
+        });
+        let bootstrapResult = null;
+        if (body && body.initBrain) {
+          const scriptPath = resolveSkillScript(resolvedCwd, 'bootstrap-studio.mjs');
+          const bArgs = ['--target', resolvedCwd, '--studio', studioName, '--skip-clone'];
+          if (Array.isArray(body.games) && body.games.length) {
+            const safeGames = body.games.map((g) => String(g || '').trim()).filter((g) => bus.SAFE_PROJECT_RE.test(g));
+            if (safeGames.length) bArgs.push('--games', safeGames.join(','));
+          }
+          bootstrapResult = await execNodeScript(scriptPath, bArgs, resolvedCwd, 90000);
+        }
+        const wsBundle = buildWorkspacesList();
+        sendJson(res, 201, {
+          ok: true,
+          studio: project,
+          projects: getProjects(),
+          workspaces: wsBundle.workspaces,
+          defaultWorkspaceId: wsBundle.defaultWorkspaceId,
+          studios: discoverFederatedStudios(),
+          bootstrapResult,
+        });
+        return true;
+      }
+
+      const subprojCreateMatch = /^\/ag\/api\/studios\/([A-Za-z0-9_-]+)\/subprojects$/.exec(p);
+      if (subprojCreateMatch && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const studioId = subprojCreateMatch[1];
+        const wsObj = buildWorkspacesList().workspaces.find((w) => w.id === studioId);
+        if (!wsObj || !wsObj.cwd) {
+          sendJson(res, 404, { error: '未找到目标工作室：' + studioId });
+          return true;
+        }
+        const body = await readJsonBody(req);
+        const projectName = String((body && (body.project || body.name || body.id)) || '').trim();
+        if (!projectName || !/^[A-Za-z0-9_-]+$/.test(projectName)) {
+          sendJson(res, 400, { error: '子项目名仅允许字母/数字/下划线/短横线（/^[A-Za-z0-9_-]+$/）：' + projectName });
+          return true;
+        }
+        const label = String((body && body.label) || projectName).trim();
+        const port = String((body && body.port) || '').trim();
+        const initGit = body && body.initGit !== false;
+        const spawnSessions = Boolean(body && body.spawnSessions);
+
+        const createScript = resolveSkillScript(wsObj.cwd, 'create-project-brain.mjs');
+        const cArgs = ['--target', wsObj.cwd, '--project', projectName, '--label', label];
+        if (port && /^\d{2,5}$/.test(port)) cArgs.push('--port', port);
+        if (initGit) cArgs.push('--init-git');
+        const brainResult = await execNodeScript(createScript, cArgs, wsObj.cwd, 60000);
+
+        let spawnResult = null;
+        if (spawnSessions) {
+          const spawnScript = resolveSkillScript(wsObj.cwd, 'spawn-studio-sessions.mjs');
+          spawnResult = await execNodeScript(spawnScript, ['--target', wsObj.cwd, '--project', projectName], wsObj.cwd, 60000);
+        }
+
+        const brainName = 'SimpleFileBrain_' + projectName;
+        const brainDir = path.join(wsObj.cwd, brainName);
+        sendJson(res, 201, {
+          ok: true,
+          studioId: wsObj.id,
+          project: projectName,
+          label,
+          brainName,
+          brainDir,
+          brainResult: brainResult.json || brainResult.stdout,
+          spawnResult: spawnResult ? (spawnResult.json || spawnResult.stdout) : null,
+          studios: discoverFederatedStudios(),
+        });
+        return true;
+      }
+
       if (p === '/ag/api/workspaces' && req.method === 'GET') {
         res.__tag = 'ag-api';
         sendJson(res, 200, Object.assign({ ok: true }, buildWorkspacesList()));
@@ -3489,6 +3977,24 @@ ${cards}
         const body = await readJsonBody(req);
         const wsBundle = setDefaultWorkspace(body && body.workspaceId);
         sendJson(res, 200, Object.assign({ ok: true }, wsBundle));
+        return true;
+      }
+
+      const wsOpenDirMatch = /^\/ag\/api\/workspaces\/([A-Za-z0-9_-]+)\/open-dir$/.exec(p);
+      if (wsOpenDirMatch && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const wsObj = buildWorkspacesList().workspaces.find((w) => w.id === wsOpenDirMatch[1]);
+        if (!wsObj || !wsObj.cwd) {
+          sendJson(res, 404, { error: '未找到工作区：' + wsOpenDirMatch[1] });
+          return true;
+        }
+        if (!fs.existsSync(wsObj.cwd) || !fs.statSync(wsObj.cwd).isDirectory()) {
+          sendJson(res, 404, { error: '工作区目录不存在：' + wsObj.cwd });
+          return true;
+        }
+        openDirFn(wsObj.cwd);
+        log('[ag] opened workspace folder in host OS file manager: ' + wsObj.cwd);
+        sendJson(res, 200, { ok: true, id: wsObj.id, name: wsObj.name, cwd: wsObj.cwd });
         return true;
       }
 
@@ -3548,12 +4054,14 @@ ${cards}
           (s) => s.conversationId || s.id
         );
         const wsBundle = buildWorkspacesList();
+        const studios = discoverFederatedStudios(desktopConversations, cliConversations);
         sendJson(res, 200, {
           sessions: adapterSessions,
           desktopConversations,
           cliConversations,
           workspaces: wsBundle.workspaces,
           defaultWorkspaceId: wsBundle.defaultWorkspaceId,
+          studios,
           includeInternal,
           hiddenCount: hiddenSet.size,
           // 兼容旧字段名
@@ -4089,6 +4597,11 @@ ${cards}
 
   function shutdown() {
     autoDriver.shutdown();
+    for (const slot of projectDriverSlots.values()) {
+      try { slot.shutdown(); } catch (e) {}
+    }
+    projectDriverSlots.clear();
+    if (subprojectCmdTimer) clearInterval(subprojectCmdTimer);
     memoryArchiver.shutdown();
     clearInterval(heartbeatTimer);
     if (reloadTimer) clearInterval(reloadTimer);
@@ -4105,6 +4618,9 @@ ${cards}
     _internal: {
       sessions,
       autoDriver,
+      getDriverSlot,
+      listAllDriverSlots,
+      discoverFederatedStudios,
       memoryArchiver,
       cliDataDir,
       desktopDataDir,

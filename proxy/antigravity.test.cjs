@@ -2648,3 +2648,250 @@ test('T-20261207-016: manual session & workspace ordering (no auto-jump) and idl
   assert.ok(sm);
   new Function(sm[1]);
 });
+
+test('POST /ag/api/workspaces/:wsId/open-dir opens Windows Explorer on host and mobile client shows friendly toast', async () => {
+  const { Readable } = require('node:stream');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-open-dir-'));
+  const rootDir = path.join(tmpDir, 'openGamePrj');
+  fs.mkdirSync(rootDir, { recursive: true });
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      workspaces: [{ id: 'openGamePrj', name: 'openGamePrj', cwd: rootDir }],
+      projects: [{ id: 'openGamePrj', name: 'openGamePrj', cwd: rootDir }],
+    },
+  }));
+  const openedPaths = [];
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    openDirFn: (dir) => { openedPaths.push(dir); },
+    execFileFn: (b, a, o, cb) => cb(null, '', ''),
+    disablePersistence: true,
+    disableReloadWatcher: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+  });
+
+  async function callPost(url) {
+    const req = Readable.from([]);
+    req.method = 'POST';
+    req.url = url;
+    req.headers = {};
+    let status = 0;
+    const chunks = [];
+    await adapter.handleRequest(req, {
+      writeHead(c) { status = c; },
+      end(b) { if (b) chunks.push(Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8')); },
+    });
+    return { status, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
+  }
+
+  const r1 = await callPost('/ag/api/workspaces/openGamePrj/open-dir');
+  assert.equal(r1.status, 200);
+  assert.equal(r1.json.ok, true);
+  assert.equal(openedPaths.length, 1);
+  assert.equal(path.resolve(openedPaths[0]), path.resolve(rootDir));
+
+  const r404 = await callPost('/ag/api/workspaces/notExistWs/open-dir');
+  assert.equal(r404.status, 404);
+
+  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  assert.ok(html.includes('openWorkspaceInHostExplorer'));
+  assert.ok(html.includes('isMobileClient'));
+  assert.ok(html.includes('手机端无此本地目录'));
+  const sm = /<script>([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(sm);
+  new Function(sm[1]);
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('T-20261207-027: MoE federated studios discovery, create studio/subproject APIs, parallel auto-driver slots, and federated memory archive', async () => {
+  const { Readable } = require('node:stream');
+  const { EventEmitter } = require('node:events');
+  const { PassThrough } = require('node:stream');
+  const { execFileSync } = require('node:child_process');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-v0050-moe-'));
+  const studioDir = path.join(tmpDir, 'openGamePrj');
+  const coreInbox = path.join(studioDir, 'SimpleFileBrain', 'Agent_Inbox');
+  const subBrainDir = path.join(studioDir, 'SimpleFileBrain_FeiTuGameWorld');
+  const subInbox = path.join(subBrainDir, 'Agent_Inbox');
+  const scriptsDir = path.join(studioDir, 'FTAgentSkills', 'ft-multi-agent-game-studio', 'scripts');
+
+  fs.mkdirSync(coreInbox, { recursive: true });
+  fs.mkdirSync(subInbox, { recursive: true });
+  fs.mkdirSync(path.join(subBrainDir, 'Human_AI_Sync_Info', 'agents', 'Dev_FeiTuGameWorld'), { recursive: true });
+  fs.mkdirSync(path.join(subBrainDir, '.git'), { recursive: true });
+  fs.mkdirSync(scriptsDir, { recursive: true });
+  fs.writeFileSync(path.join(scriptsDir, 'archive-daily-memory.mjs'), '// stub\n');
+  fs.writeFileSync(path.join(scriptsDir, 'create-project-brain.mjs'), '// stub\n');
+  fs.writeFileSync(path.join(scriptsDir, 'spawn-studio-sessions.mjs'), '// stub\n');
+  fs.writeFileSync(path.join(scriptsDir, 'bootstrap-studio.mjs'), '// stub\n');
+
+  fs.writeFileSync(path.join(coreInbox, 'README.md'), '| 角色 ID | 名称 | 平台 | 收件箱 | 同步档案 |\n| --- | --- | --- | --- | --- |\n| `PM_Ops` | 执行PM | Antigravity | `inbox-PM_Ops.md` | `Agent同步状态-执行PM.md` |\n| `ToolsDev` | 工具开发 | Antigravity | `inbox-ToolsDev.md` | `Agent同步状态-工具开发.md` |\n');
+  fs.writeFileSync(path.join(coreInbox, 'inbox-ToolsDev.md'), '# inbox-ToolsDev\n\n### [DISPATCHED] T-CORE-1 | 核心任务\n- **from**: PM_Ops\n- **to**: ToolsDev\n- **priority**: P0\n- **detail**: core task\n');
+
+  fs.writeFileSync(
+    path.join(subInbox, 'README.md'),
+    '# 项目工单总线协议 — 「废土中的正义」（`FeiTuGameWorld`）\n\n| 角色 ID | 名称 | 平台 | 收件箱 | 同步档案 |\n| --- | --- | --- | --- | --- |\n' +
+      '| `PM_Ops_FeiTuGameWorld` | 废土中的正义·执行PM | Antigravity | `inbox-PM_Ops_FeiTuGameWorld.md` | `Agent同步状态-执行PM.md` |\n' +
+      '| `Designer_FeiTuGameWorld` | 废土中的正义·策划 | Antigravity | `inbox-Designer_FeiTuGameWorld.md` | `Agent同步状态-策划.md` |\n' +
+      '| `Art_FeiTuGameWorld` | 废土中的正义·艺术 | Antigravity | `inbox-Art_FeiTuGameWorld.md` | `Agent同步状态-艺术.md` |\n' +
+      '| `Dev_FeiTuGameWorld` | 废土中的正义·研发 | Antigravity | `inbox-Dev_FeiTuGameWorld.md` | `Agent同步状态-研发.md` |\n' +
+      '| `QA_FeiTuGameWorld` | 废土中的正义·测试 | Antigravity | `inbox-QA_FeiTuGameWorld.md` | `Agent同步状态-测试.md` |\n'
+  );
+  fs.writeFileSync(path.join(subInbox, 'board.md'), '# 项目看板 — 废土中的正义\n');
+  fs.writeFileSync(path.join(subInbox, 'inbox-Dev_FeiTuGameWorld.md'), '# inbox-Dev\n\n### [DISPATCHED] T-GW-1 | 子项目任务\n- **from**: PM_Ops_FeiTuGameWorld\n- **to**: Dev_FeiTuGameWorld\n- **priority**: P0\n- **detail**: gw task\n');
+  fs.writeFileSync(path.join(subBrainDir, 'Human_AI_Sync_Info', 'Agent同步状态-研发.md'), '# 同步档案\n今日进度\n');
+
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      inbox_dir: coreInbox,
+      workspaces: [{ id: 'openGamePrj', name: 'openGamePrj', cwd: studioDir }],
+      projects: [
+        { id: 'PM', name: '项目经理', cwd: studioDir },
+        { id: 'PM_Ops', name: '执行PM', cwd: studioDir, default_conversation_id: 'b4d9941b-91db-4ab8-abe5-bb5b00ca26ce' },
+        { id: 'ToolsDev', name: '工具开发', cwd: studioDir },
+        { id: 'openGamePrj', name: 'openGamePrj', cwd: studioDir },
+      ],
+    },
+  }));
+
+  const scriptCalls = [];
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    inboxDir: coreInbox,
+    rootDir: tmpDir,
+    execFileFn: (bin, args, o, cb) => {
+      if (args && args[0] && String(args[0]).endsWith('.mjs')) {
+        scriptCalls.push({ bin, args: args.slice(), cwd: o && o.cwd });
+        return cb(null, JSON.stringify({ ok: true, mocked: path.basename(args[0]) }), '');
+      }
+      return cb(null, '', '');
+    },
+    memoryArchiveExecFileFn: (bin, args, o, cb) => cb(null, JSON.stringify({ status: 'archived', writtenCount: 1 }), ''),
+    spawnFn: () => {
+      const p = new EventEmitter();
+      p.stdin = new PassThrough();
+      p.stdout = new PassThrough();
+      p.stderr = new PassThrough();
+      p.kill = () => {};
+      return p;
+    },
+    disablePersistence: true,
+    disableReloadWatcher: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    deferAutoDriverFirstTick: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+  });
+
+  async function callApi(method, url, body) {
+    const req = body !== undefined ? Readable.from([JSON.stringify(body)]) : Readable.from([]);
+    req.method = method;
+    req.url = url;
+    req.headers = {};
+    let status = 0;
+    const chunks = [];
+    await adapter.handleRequest(req, {
+      writeHead(c) { status = c; },
+      end(b) { if (b) chunks.push(Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8')); },
+    });
+    return { status, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
+  }
+
+  // 1. 联邦工作室发现：自动扫描中台 + SimpleFileBrain_FeiTuGameWorld（5 席 + 标签 + Git 态）
+  const stRes = await callApi('GET', '/ag/api/studios');
+  assert.equal(stRes.status, 200);
+  assert.equal(stRes.json.studios.length, 1);
+  const studio = stRes.json.studios[0];
+  assert.equal(studio.hasCoreBrain, true);
+  assert.equal(studio.subprojects.length, 1);
+  assert.equal(studio.subprojects[0].id, 'FeiTuGameWorld');
+  assert.equal(studio.subprojects[0].label, '废土中的正义');
+  assert.equal(studio.subprojects[0].hasGit, true);
+  assert.equal(studio.subprojects[0].roles.length, 5);
+
+  // 2. 新建子项目安全校验（非法名称拦截 400）+ 正常创建触发 create-project-brain & spawn-studio-sessions
+  const badSub = await callApi('POST', '/ag/api/studios/openGamePrj/subprojects', { project: '../evil' });
+  assert.equal(badSub.status, 400);
+  const okSub = await callApi('POST', '/ag/api/studios/openGamePrj/subprojects', {
+    project: 'FeiTuDemo',
+    label: '废土试点',
+    port: '5179',
+    initGit: true,
+    spawnSessions: true,
+  });
+  assert.equal(okSub.status, 201);
+  assert.equal(okSub.json.brainName, 'SimpleFileBrain_FeiTuDemo');
+  assert.equal(scriptCalls.some((c) => c.args[0].endsWith('create-project-brain.mjs') && c.args.includes('--init-git') && c.args.includes('FeiTuDemo')), true);
+  assert.equal(scriptCalls.some((c) => c.args[0].endsWith('spawn-studio-sessions.mjs') && c.args.includes('--project') && c.args.includes('FeiTuDemo')), true);
+
+  // 3. 新建工作室 API + 可选 bootstrap-studio --skip-clone
+  const newStudioDir = path.join(tmpDir, 'SecondStudio');
+  const okStudio = await callApi('POST', '/ag/api/studios', {
+    cwd: newStudioDir,
+    name: 'SecondStudio',
+    createIfMissing: true,
+    initBrain: true,
+  });
+  assert.equal(okStudio.status, 201);
+  assert.equal(fs.existsSync(newStudioDir), true);
+  assert.equal(scriptCalls.some((c) => c.args[0].endsWith('bootstrap-studio.mjs') && c.args.includes('--skip-clone')), true);
+
+  // 4. 中台 + 子项目双槽位并行启动，独立 state 文件零覆盖，reviewRoleId 精确隔离
+  const startCore = await callApi('POST', '/ag/api/auto-driver/start', { initiator: 'PM_Ops', mission: '中台任务' });
+  const startSub = await callApi('POST', '/ag/api/auto-driver/start', { project: 'FeiTuGameWorld', initiator: 'PM_Ops', mission: '子项目任务' });
+  assert.equal(startCore.status, 200);
+  assert.equal(startSub.status, 200);
+  assert.equal(startCore.json.state.slotId, 'core');
+  assert.equal(startSub.json.state.slotId, 'FeiTuGameWorld');
+  assert.equal(startSub.json.state.reviewRoleId, 'PM_Ops_FeiTuGameWorld');
+  assert.notEqual(startCore.json.state.runId, startSub.json.state.runId);
+  assert.equal(fs.existsSync(path.join(coreInbox, 'auto-driver-state.json')), true);
+  assert.equal(fs.existsSync(path.join(subInbox, 'auto-driver-state.json')), true);
+
+  const slotsRes = await callApi('GET', '/ag/api/auto-driver/slots');
+  assert.equal(slotsRes.status, 200);
+  assert.equal(slotsRes.json.slots.length >= 2, true);
+  assert.equal(slotsRes.json.slots.find((s) => s.slotId === 'FeiTuGameWorld').state.status, 'RUNNING');
+
+  // CLI --project 精确读取子项目槽位状态
+  const cliOut = execFileSync(process.execPath, [
+    path.join(__dirname, 'auto-driver-cli.mjs'),
+    'status',
+    '--inbox', coreInbox,
+    '--project', 'FeiTuGameWorld',
+  ], { encoding: 'utf8' });
+  const cliJson = JSON.parse(cliOut);
+  assert.equal(cliJson.slotId, 'FeiTuGameWorld');
+  assert.equal(cliJson.state.runId, startSub.json.state.runId);
+
+  // 5. 联邦 0 点记忆归档：中台 + 子项目大脑各自幂等归档，二次运行 0 重复写入
+  const arc1 = await adapter._internal.memoryArchiver.runArchive({ date: '2026-12-07', reason: 'test-fed' });
+  assert.equal(arc1.ok, true);
+  assert.equal(arc1.subprojectBrains.length, 1);
+  assert.equal(arc1.subprojectBrains[0].writtenCount >= 2, true);
+  assert.equal(fs.existsSync(path.join(subBrainDir, 'MemoryArchive', '2026', '12', 'W1', 'MANIFEST.md')), true);
+  const arc2 = await adapter._internal.memoryArchiver.runArchive({ date: '2026-12-07', reason: 'test-fed-idem' });
+  assert.equal(arc2.subprojectBrains[0].writtenCount, 0);
+  assert.equal(arc2.subprojectBrains[0].skippedExisting >= 2, true);
+
+  // 6. 前端包含 MoE 联邦二级树与新建子项目暗色弹窗，且 ES5 语法有效
+  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  assert.ok(html.includes('id="btnNewSubproj"'));
+  assert.ok(html.includes('id="subprojModalMask"'));
+  assert.ok(html.includes('data-subproj-toggle='));
+  assert.ok(html.includes('data-open-fed-role='));
+  const sm = /<script>([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(sm);
+  new Function(sm[1]);
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

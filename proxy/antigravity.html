@@ -255,6 +255,25 @@ details.tool summary::-webkit-details-marker{display:none}
 @media (hover: none){.ws-sess-row.active .ws-sess-acts{opacity:.88;visibility:visible;pointer-events:auto}}
 .ws-more-btn{align-self:flex-start;margin:2px 0 2px 4px;border:0;background:transparent;color:#7aa2ff;font-size:11.5px;cursor:pointer;padding:3px 6px;border-radius:6px}
 .ws-more-btn:hover{background:#1b263d;color:#b8d0ff}
+.fed-sec-hdr{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 5px 3px;margin:4px 0 2px;font-size:11px;font-weight:700;color:#7f95bd;letter-spacing:.02em;cursor:pointer;user-select:none;border-radius:6px}
+.fed-sec-hdr:hover{background:#172034;color:#b9cdf2}
+.fed-sub-wrap{display:flex;flex-direction:column;gap:3px;margin-top:2px}
+.fed-sub-node{border-radius:8px;background:#131a29;border:1px solid #212d45;overflow:hidden}
+.fed-sub-head{display:flex;align-items:center;justify-content:space-between;gap:5px;padding:5px 7px;cursor:pointer;font-size:12px;color:#dce6fa;user-select:none}
+.fed-sub-head:hover{background:#1b253b}
+.fed-sub-left{display:flex;align-items:center;gap:5px;min-width:0;flex:1;overflow:hidden}
+.fed-sub-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.fed-sub-right{display:flex;align-items:center;gap:4px;flex:0 0 auto}
+.fed-state-pill{font-size:10px;padding:1px 5px;border-radius:99px;background:#1a2234;color:#7e90b3;border:1px solid #28344f}
+.fed-state-pill.running{background:#163052;color:#7cc4ff;border-color:#2b5d99}
+.fed-state-pill.active{background:#133326;color:#6ee7b7;border-color:#22664a}
+.fed-sub-roles{padding:2px 4px 5px 14px;border-top:1px solid #1d273c;display:flex;flex-direction:column;gap:2px}
+.fed-role-row{display:flex;align-items:center;justify-content:space-between;gap:5px;padding:4px 6px;border-radius:7px;cursor:pointer;font-size:12px;color:#c7d5f0;border:1px solid transparent}
+.fed-role-row:hover{background:#1b263d;color:#fff}
+.fed-role-row.active{background:#1d2b48;border-color:#4b77f5;color:#fff}
+.fed-role-left{display:flex;align-items:center;gap:6px;min-width:0;flex:1;overflow:hidden}
+.fed-role-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fed-role-tag{font-size:10px;color:#7b8ead;flex:0 0 auto}
 .ws-menu-pop{position:fixed;z-index:70;min-width:190px;background:#161d2d;border:1px solid #304060;border-radius:10px;padding:5px;box-shadow:0 10px 28px rgba(0,0,0,.58);display:none;flex-direction:column;gap:2px}
 .ws-menu-pop.open{display:flex}
 .ws-menu-item{width:100%;border:0;background:transparent;color:#dce6fa;font-size:12.5px;text-align:left;padding:7px 9px;border-radius:7px;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:8px;white-space:nowrap}
@@ -387,7 +406,7 @@ details.sec-group summary::-webkit-details-marker{display:none}
   .drawer{position:relative;transform:none!important;flex:0 0 var(--drawer-w, 306px);width:var(--drawer-w, 306px);min-width:220px;max-width:520px;height:100%;z-index:auto;transition:none}
   .drawer-collapse-btn{display:inline-flex;padding:4px 7px;font-size:12px}
   .drawer.collapsed{flex:0 0 112px;width:112px;min-width:112px;max-width:112px}
-  .drawer.collapsed .drawer-resizer,.drawer.collapsed .drawer-search-wrap,.drawer.collapsed .drawer-tabs,.drawer.collapsed .drawer-links,.drawer.collapsed .ws-bar,.drawer.collapsed .quick-scope-bar,.drawer.collapsed .drawer-head strong,.drawer.collapsed #btnRefresh,.drawer.collapsed .ws-node-head,.drawer.collapsed .ws-sess-acts,.drawer.collapsed .ws-more-btn,.drawer.collapsed .run-word{display:none!important}
+  .drawer.collapsed .drawer-resizer,.drawer.collapsed .drawer-search-wrap,.drawer.collapsed .drawer-tabs,.drawer.collapsed .drawer-links,.drawer.collapsed .ws-bar,.drawer.collapsed .quick-scope-bar,.drawer.collapsed .drawer-head strong,.drawer.collapsed #btnRefresh,.drawer.collapsed .ws-node-head,.drawer.collapsed .ws-sess-acts,.drawer.collapsed .ws-more-btn,.drawer.collapsed .run-word,.drawer.collapsed .fed-sec-hdr,.drawer.collapsed .fed-sub-wrap{display:none!important}
   .drawer.collapsed .drawer-head{justify-content:center;padding:9px 6px}
   .drawer.collapsed .drawer-body{padding:6px 5px 18px}
   .drawer.collapsed .ws-sessions{margin:0;padding:0;border-left:0}
@@ -446,8 +465,11 @@ details.sec-group summary::-webkit-details-marker{display:none}
 
       <div class="drawer-pane active" id="paneProjects">
         <div class="ws-bar">
-          <span class="ws-bar-title"><span>Projects</span><span class="sec-count" id="cntProj"></span></span>
-          <button class="btn sm primary" id="btnNewWs" type="button" style="padding:3px 8px;font-size:11.5px">+ 新建工作区</button>
+          <span class="ws-bar-title"><span>🏢 工作室</span><span class="sec-count" id="cntProj"></span></span>
+          <div style="display:flex;gap:4px">
+            <button class="btn sm" id="btnNewWs" type="button" style="padding:3px 7px;font-size:11px" title="新建工作室 / 挂载工作区">+ 工作室</button>
+            <button class="btn sm primary" id="btnNewSubproj" type="button" style="padding:3px 7px;font-size:11px" title="新建 MoE 子项目（含独立 Git 大脑与 5 席）">+ 子项目</button>
+          </div>
         </div>
         <div id="wsTree"></div>
       </div>
@@ -617,7 +639,36 @@ details.sec-group summary::-webkit-details-marker{display:none}
         <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:#9eb0cc;cursor:pointer">
           <input type="checkbox" id="wsCreateDirChk"> 目录不存在时自动创建
         </label>
-        <button class="btn primary" id="btnSubmitWs" type="button" style="padding:10px">创建工作区并立即打开</button>
+        <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:#9eb0cc;cursor:pointer">
+          <input type="checkbox" id="wsInitBrainChk"> 同时初始化工作室记忆大脑（SimpleFileBrain，跳过克隆）
+        </label>
+        <button class="btn primary" id="btnSubmitWs" type="button" style="padding:10px">创建工作室 / 工作区并立即打开</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-mask center-modal" id="subprojModalMask">
+    <div class="modal">
+      <div class="modal-head">
+        <strong>🎮 新建子项目（MoE 5 席独立大脑）</strong>
+        <button class="btn sm" id="btnCloseSubprojModal" type="button">关闭</button>
+      </div>
+      <div class="modal-body">
+        <div class="item-sub">自动创建独立本地 Git 记忆大脑 <code>SimpleFileBrain_&lt;项目名&gt;</code> 与标准 5 席（执行PM / 策划 / 艺术 / 研发 / 测试），默认休眠零算力消耗。</div>
+        <label class="field" style="justify-content:space-between">
+          <span>所属工作室</span>
+          <select id="subprojStudioSel" style="flex:1;max-width:none"></select>
+        </label>
+        <input class="modal-input" id="subprojIdInput" type="text" placeholder="项目英文 ID（必填，如 FeiTuNewGame，仅字母/数字/_/-）">
+        <input class="modal-input" id="subprojLabelInput" type="text" placeholder="中文显示名（如 废土新纪元，留空默认同英文 ID）">
+        <input class="modal-input" id="subprojPortInput" type="text" placeholder="可选：本地预览端口（如 5176）">
+        <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:#9eb0cc;cursor:pointer">
+          <input type="checkbox" id="subprojInitGitChk" checked> 初始化独立本地 Git 仓（main 分支）
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:#9eb0cc;cursor:pointer">
+          <input type="checkbox" id="subprojSpawnChk" checked> 自动生成 5 席去重会话（执行PM / 策划 / 艺术 / 研发 / 测试）
+        </label>
+        <button class="btn primary" id="btnSubmitSubproj" type="button" style="padding:10px">创建子项目大脑与 5 席小队</button>
       </div>
     </div>
   </div>
@@ -752,6 +803,9 @@ details.sec-group summary::-webkit-details-marker{display:none}
     inputHistStash: '',
     wsOrder: [],
     sessOrder: {},
+    studios: [],
+    subprojExpanded: {},
+    coreCollapsed: {},
     deltaFlush: {
       timer: null,
       msgId: '',
@@ -862,6 +916,15 @@ details.sec-group summary::-webkit-details-marker{display:none}
   var elWsIdInput = document.getElementById('wsIdInput');
   var elWsSyncInput = document.getElementById('wsSyncInput');
   var elWsCreateDirChk = document.getElementById('wsCreateDirChk');
+  var elWsInitBrainChk = document.getElementById('wsInitBrainChk');
+  var elSubprojModalMask = document.getElementById('subprojModalMask');
+  var elSubprojStudioSel = document.getElementById('subprojStudioSel');
+  var elSubprojIdInput = document.getElementById('subprojIdInput');
+  var elSubprojLabelInput = document.getElementById('subprojLabelInput');
+  var elSubprojPortInput = document.getElementById('subprojPortInput');
+  var elSubprojInitGitChk = document.getElementById('subprojInitGitChk');
+  var elSubprojSpawnChk = document.getElementById('subprojSpawnChk');
+  var elBtnSubmitSubproj = document.getElementById('btnSubmitSubproj');
   var elBtnBus = document.getElementById('btnBus');
   var elBusBadge = document.getElementById('busBadge');
   var elBusMask = document.getElementById('busMask');
@@ -2140,7 +2203,24 @@ details.sec-group summary::-webkit-details-marker{display:none}
         var parsedSessO = JSON.parse(savedSessOrder);
         if (parsedSessO && typeof parsedSessO === 'object') state.sessOrder = parsedSessO;
       }
+      var savedSubExp = localStorage.getItem('ag_subproj_expanded');
+      if (savedSubExp) {
+        var parsedSubExp = JSON.parse(savedSubExp);
+        if (parsedSubExp && typeof parsedSubExp === 'object') state.subprojExpanded = parsedSubExp;
+      }
     } catch (e) {}
+  }
+
+  function saveSubprojExpanded() {
+    try { localStorage.setItem('ag_subproj_expanded', JSON.stringify(state.subprojExpanded || {})); } catch (e) {}
+  }
+
+  function findStudioMeta(wsId) {
+    var list = state.studios || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].id === wsId) return list[i];
+    }
+    return null;
   }
 
   function saveWsOrder() {
@@ -2814,18 +2894,99 @@ details.sec-group summary::-webkit-details-marker{display:none}
         var visibleCount = showAll ? filteredItems.length : Math.min(filteredItems.length, COLLAPSE_LIMIT);
 
         var sessHtml = '';
+        var studioMeta = findStudioMeta(ws.id);
+        var subprojects = (studioMeta && Array.isArray(studioMeta.subprojects)) ? studioMeta.subprojects : [];
         if (isExpanded) {
           sessHtml += '<div class="ws-sessions">';
-          if (filteredItems.length === 0) {
-            sessHtml += '<div class="item-sub" style="padding:4px 6px">暂无会话，点右侧 + 新建</div>';
-          } else {
-            for (var k = 0; k < visibleCount; k++) {
-              sessHtml += renderSessionRowHtml(filteredItems[k], false);
+          var coreHidden = Boolean(!hasQuery && state.coreCollapsed[ws.id]);
+          if (subprojects.length > 0) {
+            sessHtml += '<div class="fed-sec-hdr" data-core-toggle="' + escHtml(ws.id) + '">' +
+              '<span>' + (coreHidden ? '▸' : '▾') + ' 🏛️ 中台 / 核心会话</span>' +
+              '<span class="ws-node-cnt">(' + filteredItems.length + ')</span>' +
+            '</div>';
+          }
+          if (!coreHidden) {
+            if (filteredItems.length === 0) {
+              sessHtml += '<div class="item-sub" style="padding:4px 6px">暂无会话，点右侧 + 新建</div>';
+            } else {
+              for (var k = 0; k < visibleCount; k++) {
+                sessHtml += renderSessionRowHtml(filteredItems[k], false);
+              }
+              if (!hasQuery && filteredItems.length > COLLAPSE_LIMIT) {
+                var remain = filteredItems.length - COLLAPSE_LIMIT;
+                sessHtml += '<button class="ws-more-btn" type="button" data-ws-more="' + escHtml(ws.id) + '">' +
+                  (showAll ? '▴ 收起历史会话' : ('▾ 展开其余 ' + remain + ' 条会话')) + '</button>';
+              }
             }
-            if (!hasQuery && filteredItems.length > COLLAPSE_LIMIT) {
-              var remain = filteredItems.length - COLLAPSE_LIMIT;
-              sessHtml += '<button class="ws-more-btn" type="button" data-ws-more="' + escHtml(ws.id) + '">' +
-                (showAll ? '▴ 收起历史会话' : ('▾ 展开其余 ' + remain + ' 条会话')) + '</button>';
+          }
+          if (subprojects.length > 0) {
+            var subHtml = '';
+            var matchedSubCnt = 0;
+            for (var spi = 0; spi < subprojects.length; spi++) {
+              var sp = subprojects[spi];
+              var spKey = ws.id + '::' + sp.id;
+              var spMatched = wsMatched || matchesFilter(sp.id + ' ' + sp.label + ' ' + sp.brainName);
+              var spRoles = Array.isArray(sp.roles) ? sp.roles : [];
+              var matchedRoles = [];
+              for (var sri = 0; sri < spRoles.length; sri++) {
+                var sr = spRoles[sri];
+                if (spMatched || matchesFilter(sr.id + ' ' + sr.label + ' ' + sr.shortLabel + ' ' + sr.title)) {
+                  matchedRoles.push(sr);
+                }
+              }
+              if (hasQuery && !spMatched && matchedRoles.length === 0) continue;
+              matchedSubCnt++;
+              var spOpen = hasQuery ? true : Boolean(state.subprojExpanded[spKey]);
+              var spDot = sp.state === 'running' ? 'dot run' : (sp.state === 'active' ? 'dot ok' : 'dot');
+              var spPillCls = sp.state === 'running' ? 'running' : (sp.state === 'active' ? 'active' : '');
+              var spPillTxt = sp.state === 'running' ? '运行中' : (sp.state === 'active' ? '已激活' : '休眠');
+              var rolesHtml = '';
+              if (spOpen) {
+                rolesHtml += '<div class="fed-sub-roles">';
+                for (var rk = 0; rk < matchedRoles.length; rk++) {
+                  var rr = matchedRoles[rk];
+                  var rActive = Boolean(
+                    (rr.sessionId && rr.sessionId === state.activeId) ||
+                    (rr.conversationId && state.activeSession && state.activeSession.conversationId === rr.conversationId) ||
+                    (state.activeSession && state.activeSession.projectId === rr.id)
+                  );
+                  var rDot = rr.isRunning ? 'dot run' : (rr.hasError ? 'dot warn' : (rr.hasSession ? 'dot ok' : 'dot'));
+                  rolesHtml += '<div class="fed-role-row ' + (rActive ? 'active' : '') + '" ' +
+                    'data-open-fed-role="' + escHtml(rr.id) + '" ' +
+                    'data-fed-sess="' + escHtml(rr.sessionId || '') + '" ' +
+                    'data-fed-conv="' + escHtml(rr.conversationId || '') + '" ' +
+                    'data-fed-source="' + escHtml(rr.source || 'cli') + '" ' +
+                    'data-fed-title="' + escHtml(rr.title || rr.label) + '" ' +
+                    'data-fed-cwd="' + escHtml(rr.cwd || ws.cwd) + '" ' +
+                    'data-fed-platform="' + escHtml(rr.platform || 'Antigravity') + '" ' +
+                    'title="' + escHtml(rr.label + ' (' + rr.id + ') · 点击激活或续聊') + '">' +
+                    '<span class="fed-role-left"><span class="' + rDot + '"></span><span class="fed-role-name">' + escHtml(rr.shortLabel || rr.label) + '</span></span>' +
+                    '<span class="fed-role-tag">' + (rr.isRunning ? '执行中' : (rr.hasSession ? '就绪' : '按需')) + '</span>' +
+                  '</div>';
+                }
+                rolesHtml += '</div>';
+              }
+              subHtml += '<div class="fed-sub-node" data-subproj-id="' + escHtml(sp.id) + '">' +
+                '<div class="fed-sub-head" data-subproj-toggle="' + escHtml(spKey) + '" title="' + escHtml(sp.label + ' · ' + sp.brainName + (sp.hasGit ? ' (本地Git)' : '')) + '">' +
+                  '<span class="fed-sub-left">' +
+                    '<span class="ws-caret">' + (spOpen ? '▾' : '▸') + '</span>' +
+                    '<span class="' + spDot + '"></span>' +
+                    '<span>🎮</span>' +
+                    '<span class="fed-sub-name">' + escHtml(sp.label) + '</span>' +
+                  '</span>' +
+                  '<span class="fed-sub-right">' +
+                    '<span class="fed-state-pill ' + spPillCls + '">' + spPillTxt + '</span>' +
+                    '<span class="ws-node-cnt">(' + spRoles.length + ')</span>' +
+                  '</span>' +
+                '</div>' +
+                rolesHtml +
+              '</div>';
+            }
+            if (matchedSubCnt > 0) {
+              sessHtml += '<div class="fed-sec-hdr" style="cursor:default">' +
+                '<span>🎮 子项目小队（MoE）</span>' +
+                '<span class="ws-node-cnt">(' + matchedSubCnt + ')</span>' +
+              '</div><div class="fed-sub-wrap">' + subHtml + '</div>';
             }
           }
           sessHtml += '</div>';
@@ -2833,10 +2994,10 @@ details.sec-group summary::-webkit-details-marker{display:none}
 
         treeHtml +=
           '<div class="ws-node" data-ws-id="' + escHtml(ws.id) + '">' +
-            '<div class="ws-node-head ' + (ws.isDefault ? 'is-default' : '') + '" draggable="true" data-drag-ws="' + escHtml(ws.id) + '" data-ws-toggle="' + escHtml(ws.id) + '" title="' + escHtml(ws.cwd) + '（可拖动调整项目顺序）">' +
+            '<div class="ws-node-head ' + (ws.isDefault ? 'is-default' : '') + '" draggable="true" data-drag-ws="' + escHtml(ws.id) + '" data-ws-toggle="' + escHtml(ws.id) + '" title="' + escHtml(ws.cwd) + '（可拖动调整顺序）">' +
               '<span class="ws-node-left">' +
                 '<span class="ws-caret">' + (isExpanded ? '▾' : '▸') + '</span>' +
-                '<span>📁</span>' +
+                '<span>' + ((studioMeta && (studioMeta.hasCoreBrain || subprojects.length > 0)) ? '🏢' : '📁') + '</span>' +
                 '<span class="ws-node-name">' + escHtml(ws.name) + '</span>' +
                 (ws.isDefault ? '<span class="ws-default-pill">默认</span>' : '') +
                 '<span class="ws-node-cnt">(' + filteredItems.length + ')</span>' +
@@ -3317,6 +3478,7 @@ details.sec-group summary::-webkit-details-marker{display:none}
       state.cliConversations = data.cliConversations || data.savedConversations || [];
       if (Array.isArray(data.workspaces)) state.workspaces = data.workspaces;
       if (data.defaultWorkspaceId) state.defaultWorkspaceId = data.defaultWorkspaceId;
+      if (Array.isArray(data.studios)) state.studios = data.studios;
       renderDrawerLists();
     }).catch(function(){});
   }
@@ -3407,6 +3569,7 @@ details.sec-group summary::-webkit-details-marker{display:none}
     } else {
       html += '<button class="ws-menu-item" type="button" data-ws-menu-action="default" data-ws-id="' + escHtml(ws.id) + '"><span>☆ 设为默认工作区</span></button>';
     }
+    html += '<button class="ws-menu-item" type="button" data-ws-menu-action="new-subproj" data-ws-id="' + escHtml(ws.id) + '" data-ws-name="' + escHtml(ws.name) + '"><span>🎮 ＋ 新建子项目</span></button>';
     html += '<button class="ws-menu-item" type="button" data-ws-menu-action="open-dir" data-ws-id="' + escHtml(ws.id) + '" data-ws-name="' + escHtml(ws.name) + '"><span>📂 打开工作区目录</span></button>';
     html += '<button class="ws-menu-item" type="button" data-ws-menu-action="toggle-internal"><span>👁 显示内部/已隐藏会话</span><span>' + (state.showInternalConvs ? '✓' : '') + '</span></button>';
     if (workspaces.length > 1) {
@@ -4114,12 +4277,81 @@ details.sec-group summary::-webkit-details-marker{display:none}
     renderDrawerLists();
   });
 
-  // 新建工作区事件
+  function openSubprojModal(open, preferredStudioId) {
+    if (!elSubprojModalMask) return;
+    elSubprojModalMask.className = open ? 'modal-mask center-modal open' : 'modal-mask center-modal';
+    if (!open) return;
+    var workspaces = getWorkspacesList();
+    var optsHtml = '';
+    for (var i = 0; i < workspaces.length; i++) {
+      optsHtml += '<option value="' + escHtml(workspaces[i].id) + '">' + escHtml(workspaces[i].name + ' (' + workspaces[i].cwd + ')') + '</option>';
+    }
+    if (elSubprojStudioSel) {
+      elSubprojStudioSel.innerHTML = optsHtml;
+      if (preferredStudioId) elSubprojStudioSel.value = preferredStudioId;
+      else if (state.defaultWorkspaceId) elSubprojStudioSel.value = state.defaultWorkspaceId;
+    }
+    if (elSubprojIdInput) elSubprojIdInput.value = '';
+    if (elSubprojLabelInput) elSubprojLabelInput.value = '';
+    if (elSubprojPortInput) elSubprojPortInput.value = '';
+    if (elSubprojInitGitChk) elSubprojInitGitChk.checked = true;
+    if (elSubprojSpawnChk) elSubprojSpawnChk.checked = true;
+    if (elSubprojIdInput) setTimeout(function() { elSubprojIdInput.focus(); }, 60);
+  }
+
+  // 新建工作室 / 工作区 与 新建子项目事件
   document.getElementById('btnNewWs').addEventListener('click', function(e){
     e.preventDefault();
     e.stopPropagation();
     openWsModal(true);
   });
+  var elBtnNewSubproj = document.getElementById('btnNewSubproj');
+  if (elBtnNewSubproj) {
+    elBtnNewSubproj.addEventListener('click', function(e){
+      e.preventDefault();
+      e.stopPropagation();
+      openSubprojModal(true, state.defaultWorkspaceId || '');
+    });
+  }
+  var elBtnCloseSubproj = document.getElementById('btnCloseSubprojModal');
+  if (elBtnCloseSubproj) elBtnCloseSubproj.addEventListener('click', function(){ openSubprojModal(false); });
+  if (elSubprojModalMask) elSubprojModalMask.addEventListener('click', function(e){ if (e.target === elSubprojModalMask) openSubprojModal(false); });
+  if (elBtnSubmitSubproj) {
+    elBtnSubmitSubproj.addEventListener('click', function(){
+      var studioId = elSubprojStudioSel ? elSubprojStudioSel.value : '';
+      var projId = elSubprojIdInput ? elSubprojIdInput.value.trim() : '';
+      var label = elSubprojLabelInput ? elSubprojLabelInput.value.trim() : '';
+      var port = elSubprojPortInput ? elSubprojPortInput.value.trim() : '';
+      if (!studioId) { showToast('请先选择所属工作室'); return; }
+      if (!projId || !/^[A-Za-z0-9_-]+$/.test(projId)) {
+        showToast('项目英文 ID 仅允许字母/数字/下划线/短横线（如 FeiTuNewGame）', 3500);
+        return;
+      }
+      elBtnSubmitSubproj.disabled = true;
+      elBtnSubmitSubproj.textContent = '正在初始化子项目大脑...';
+      api('POST', '/ag/api/studios/' + encodeURIComponent(studioId) + '/subprojects', {
+        project: projId,
+        label: label || projId,
+        port: port,
+        initGit: Boolean(elSubprojInitGitChk && elSubprojInitGitChk.checked),
+        spawnSessions: Boolean(elSubprojSpawnChk && elSubprojSpawnChk.checked)
+      }).then(function(d){
+        elBtnSubmitSubproj.disabled = false;
+        elBtnSubmitSubproj.textContent = '创建子项目大脑与 5 席小队';
+        if (Array.isArray(d.studios)) state.studios = d.studios;
+        state.subprojExpanded[studioId + '::' + projId] = true;
+        saveSubprojExpanded();
+        openSubprojModal(false);
+        renderDrawerLists();
+        refreshLists();
+        showToast('已新建子项目「' + (d.label || projId) + '」（' + (d.brainName || ('SimpleFileBrain_' + projId)) + '）', 4000);
+      }).catch(function(err){
+        elBtnSubmitSubproj.disabled = false;
+        elBtnSubmitSubproj.textContent = '创建子项目大脑与 5 席小队';
+        showToast('新建子项目失败：' + err.message, 4000);
+      });
+    });
+  }
   document.getElementById('btnCloseWsModal').addEventListener('click', function(){ openWsModal(false); });
   elWsModalMask.addEventListener('click', function(e){ if (e.target === elWsModalMask) openWsModal(false); });
   document.getElementById('btnWsDrives').addEventListener('click', function(){ browseHostDirs(''); });
@@ -4139,20 +4371,24 @@ details.sec-group summary::-webkit-details-marker{display:none}
   document.getElementById('btnSubmitWs').addEventListener('click', function(){
     var cwd = elWsCwdInput.value.trim();
     if (!cwd) { showToast('请填写或选择工作区目录'); return; }
-    api('POST', '/ag/api/projects', {
+    var initBrain = Boolean(elWsInitBrainChk && elWsInitBrainChk.checked);
+    api('POST', initBrain ? '/ag/api/studios' : '/ag/api/projects', {
       cwd: cwd,
       name: elWsNameInput.value.trim(),
       id: elWsIdInput.value.trim(),
       syncFile: elWsSyncInput.value.trim(),
-      createIfMissing: elWsCreateDirChk.checked
+      createIfMissing: elWsCreateDirChk.checked,
+      initBrain: initBrain
     }).then(function(d){
       state.projects = d.projects || state.projects;
       if (Array.isArray(d.workspaces)) state.workspaces = d.workspaces;
       if (d.defaultWorkspaceId) state.defaultWorkspaceId = d.defaultWorkspaceId;
+      if (Array.isArray(d.studios)) state.studios = d.studios;
       openWsModal(false);
       renderDrawerLists();
-      showToast('已创建工作区：' + d.project.name);
-      createAndOpenSession({ projectId: d.project.id, model: elSelModel.value, mode: elSelMode.value });
+      var created = d.studio || d.project;
+      showToast('已创建工作室：' + (created ? created.name : cwd));
+      if (created && created.id) createAndOpenSession({ projectId: created.id, model: elSelModel.value, mode: elSelMode.value });
     }).catch(function(err){
       showToast('创建失败：' + err.message, 4000);
     });
@@ -4186,6 +4422,25 @@ details.sec-group summary::-webkit-details-marker{display:none}
       document.body.style.userSelect = '';
     });
   })();
+
+  function isMobileClient() {
+    var ua = (navigator && navigator.userAgent) ? navigator.userAgent : '';
+    if (/Android|iPhone|iPad|iPod|Mobile|HarmonyOS/i.test(ua)) return true;
+    return Boolean(window.innerWidth < 768 && ('ontouchstart' in window || (navigator && navigator.maxTouchPoints > 0)));
+  }
+
+  function openWorkspaceInHostExplorer(wsId, wsName) {
+    if (!wsId) return;
+    if (isMobileClient()) {
+      showToast('手机端无此本地目录，请在 Windows 电脑端打开，或使用顶栏「文件」远程浏览', 4200);
+      return;
+    }
+    api('POST', '/ag/api/workspaces/' + encodeURIComponent(wsId) + '/open-dir', {}).then(function(d) {
+      showToast('已在 Windows 文件管理器打开：' + (d && d.cwd ? d.cwd : (wsName || wsId)), 3200);
+    }).catch(function(err) {
+      showToast('打开工作区目录失败：' + err.message, 3500);
+    });
+  }
 
   // 工作区「⋯ 更多」与会话「⋮ 更多」弹出菜单事件
   if (elWsMenuPop) {
@@ -4267,9 +4522,10 @@ details.sec-group summary::-webkit-details-marker{display:none}
               renderDrawerLists();
               showToast('已设「' + wsName + '」为默认工作区（同步至角色直达）');
             }).catch(function(err) { showToast('设置默认工作区失败：' + err.message, 3500); });
+          } else if (act === 'new-subproj' && wsId) {
+            openSubprojModal(true, wsId);
           } else if (act === 'open-dir' && wsId) {
-            openDrawer(false);
-            openWorkspaceFilesModal(wsId, wsName);
+            openWorkspaceInHostExplorer(wsId, wsName);
           } else if (act === 'toggle-internal') {
             state.showInternalConvs = !state.showInternalConvs;
             refreshLists();
@@ -4971,8 +5227,7 @@ details.sec-group summary::-webkit-details-marker{display:none}
         if (wsOpenDir) {
           e.stopPropagation();
           var dirName = t.getAttribute('data-ws-name') || wsOpenDir;
-          openDrawer(false);
-          openWorkspaceFilesModal(wsOpenDir, dirName);
+          openWorkspaceInHostExplorer(wsOpenDir, dirName);
           return;
         }
         var wsDel = t.getAttribute('data-ws-del');
@@ -5005,6 +5260,52 @@ details.sec-group summary::-webkit-details-marker{display:none}
           state.wsExpanded[wsToggle] = !curOpen;
           saveWsExpanded();
           renderDrawerLists();
+          return;
+        }
+        var coreToggle = t.getAttribute('data-core-toggle');
+        if (coreToggle) {
+          e.stopPropagation();
+          state.coreCollapsed[coreToggle] = !state.coreCollapsed[coreToggle];
+          renderDrawerLists();
+          return;
+        }
+        var subToggle = t.getAttribute('data-subproj-toggle');
+        if (subToggle) {
+          e.stopPropagation();
+          state.subprojExpanded[subToggle] = !state.subprojExpanded[subToggle];
+          saveSubprojExpanded();
+          renderDrawerLists();
+          return;
+        }
+        var fedRole = t.getAttribute('data-open-fed-role');
+        if (fedRole) {
+          e.stopPropagation();
+          var fPlat = String(t.getAttribute('data-fed-platform') || '');
+          if (/dsh/i.test(fPlat)) {
+            location.href = '/';
+            return;
+          }
+          var fSess = t.getAttribute('data-fed-sess') || '';
+          var fConv = t.getAttribute('data-fed-conv') || '';
+          var fSrc = t.getAttribute('data-fed-source') || 'cli';
+          var fTitle = t.getAttribute('data-fed-title') || fedRole;
+          var fCwd = t.getAttribute('data-fed-cwd') || '';
+          openDrawer(false);
+          if (fSess) {
+            acknowledgeSessionAlerts(fSess);
+            if (fSess !== state.activeId) connectSession(fSess);
+            renderDrawerLists();
+          } else {
+            createAndOpenSession({
+              projectId: fedRole,
+              cwd: fCwd,
+              conversationId: fConv,
+              source: fSrc === 'app' ? 'app' : 'cli',
+              title: fTitle,
+              model: elSelModel.value,
+              mode: elSelMode.value
+            });
+          }
           return;
         }
         var renameSess = t.getAttribute('data-rename-sess');
@@ -5194,6 +5495,7 @@ details.sec-group summary::-webkit-details-marker{display:none}
     state.projects = st.projects || [];
     if (Array.isArray(st.workspaces)) state.workspaces = st.workspaces;
     if (st.defaultWorkspaceId) state.defaultWorkspaceId = st.defaultWorkspaceId;
+    if (Array.isArray(st.studios)) state.studios = st.studios;
     updateBusBadge(st.busCounts);
     updateAutoDriverBanner(st.autoDriver);
     updateHeader();

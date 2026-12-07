@@ -32,6 +32,7 @@ function parseArgs(argv) {
   const opts = {
     cmd,
     inbox: process.env.AUTO_DRIVER_INBOX_DIR || '',
+    project: process.env.AUTO_DRIVER_PROJECT || '',
     initiator: 'PM',
     reviewRole: '',
     mission: '',
@@ -51,6 +52,10 @@ function parseArgs(argv) {
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--inbox' && argv[i + 1]) opts.inbox = argv[++i].trim();
+    else if ((a === '--project' || a === '--scope') && argv[i + 1]) {
+      const val = argv[++i].trim();
+      opts.project = val.toLowerCase() === 'core' ? '' : val;
+    }
     else if (a === '--initiator' && argv[i + 1]) opts.initiator = argv[++i].trim();
     else if ((a === '--review-role' || a === '--review-role-id') && argv[i + 1]) opts.reviewRole = argv[++i].trim();
     else if (a === '--mission' && argv[i + 1]) opts.mission = argv[++i].trim();
@@ -70,16 +75,30 @@ function parseArgs(argv) {
   return opts;
 }
 
-function resolveInboxDir(explicitDir) {
-  if (explicitDir) return path.resolve(explicitDir);
-  try {
-    if (fs.existsSync(DEFAULT_CONFIG_FILE)) {
-      const cfg = JSON.parse(fs.readFileSync(DEFAULT_CONFIG_FILE, 'utf8'));
-      const d = cfg && cfg.antigravity && cfg.antigravity.inbox_dir;
-      if (d) return path.resolve(String(d));
-    }
-  } catch (e) {}
-  throw new Error('未能定位 inbox_dir，请通过 --inbox <目录> 指定或在 config.json 配置 antigravity.inbox_dir');
+function resolveInboxDir(explicitDir, projectName) {
+  let coreInbox = '';
+  if (explicitDir) {
+    coreInbox = path.resolve(explicitDir);
+  } else {
+    try {
+      if (fs.existsSync(DEFAULT_CONFIG_FILE)) {
+        const cfg = JSON.parse(fs.readFileSync(DEFAULT_CONFIG_FILE, 'utf8'));
+        const d = cfg && cfg.antigravity && cfg.antigravity.inbox_dir;
+        if (d) coreInbox = path.resolve(String(d));
+      }
+    } catch (e) {}
+  }
+  if (!coreInbox) {
+    throw new Error('未能定位 inbox_dir，请通过 --inbox <目录> 指定或在 config.json 配置 antigravity.inbox_dir');
+  }
+  const prj = String(projectName || '').trim();
+  if (!prj || prj.toLowerCase() === 'core') return coreInbox;
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(prj)) {
+    throw new Error('非法 --project 名称（仅允许字母/数字/下划线/短横线）：' + prj);
+  }
+  const parent = path.dirname(coreInbox);
+  const studioRoot = /^simplefilebrain/i.test(path.basename(parent)) ? path.dirname(parent) : parent;
+  return path.join(studioRoot, 'SimpleFileBrain_' + prj, 'Agent_Inbox');
 }
 
 function readJsonSafe(filePath) {
@@ -146,16 +165,22 @@ async function sendCommandAndWait(inboxDir, payload, waitSec) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const inboxDir = resolveInboxDir(opts.inbox);
+  const projectName = String(opts.project || '').trim();
+  const inboxDir = resolveInboxDir(opts.inbox, projectName);
   const stateFile = path.join(inboxDir, 'auto-driver-state.json');
   const cmdFile = path.join(inboxDir, 'auto-driver-command.json');
+  const slotLogFile = projectName
+    ? path.join(ROOT_DIR, 'tmp', 'auto-driver-log-' + projectName + '.jsonl')
+    : DEFAULT_LOG_FILE;
 
   if (opts.cmd === 'status') {
     const st = readJsonSafe(stateFile);
     const lastCmd = readJsonSafe(cmdFile);
-    const recentLogs = readRecentLogs(DEFAULT_LOG_FILE, 10);
+    const recentLogs = readRecentLogs(slotLogFile, 10);
     process.stdout.write(JSON.stringify({
       ok: true,
+      slotId: projectName || 'core',
+      project: projectName,
       inboxDir,
       stateFile,
       state: st,
@@ -166,11 +191,14 @@ async function main() {
   }
 
   if (opts.cmd === 'start') {
-    const rawInit = String(opts.initiator || 'PM').trim();
+    const rawInit = String(opts.initiator || (projectName ? ('PM_Ops_' + projectName) : 'PM')).trim();
     const upInit = rawInit.toUpperCase();
-    const normalizedInit = upInit === 'HUMAN' ? 'HUMAN' : (upInit === 'PM_OPS' ? 'PM_Ops' : 'PM');
+    const normalizedInit = upInit === 'HUMAN'
+      ? 'HUMAN'
+      : (upInit === 'PM_OPS' ? (projectName ? ('PM_Ops_' + projectName) : 'PM_Ops') : (upInit === 'PM' ? 'PM' : rawInit));
     const payload = {
       action: 'START',
+      project: projectName,
       initiator: normalizedInit,
       mission: opts.mission,
       mode: opts.mode || 'auto',
@@ -179,6 +207,7 @@ async function main() {
       roles: splitCsv(opts.roles),
     };
     if (opts.reviewRole) payload.reviewRoleId = opts.reviewRole;
+    else if (projectName) payload.reviewRoleId = 'PM_Ops_' + projectName;
     if (opts.maxTotal) payload.maxTotalDispatches = Number(opts.maxTotal);
     if (opts.maxRetry) payload.maxRetriesPerTicket = Number(opts.maxRetry);
     if (opts.maxConc) payload.maxConcurrency = Number(opts.maxConc);

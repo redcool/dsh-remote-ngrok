@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { execFile } = require('child_process');
 
 const DEFAULT_POLL_MS = 10 * 60 * 1000;
@@ -46,6 +47,180 @@ function resolveStudioDirFromInbox(inboxDir) {
     return parent;
   }
   return parent;
+}
+
+function discoverStudioBrains(studioDir) {
+  const dir = String(studioDir || '').trim();
+  if (!dir || !fs.existsSync(dir)) return [];
+  const out = [];
+  const coreDir = path.join(dir, 'SimpleFileBrain');
+  if (fs.existsSync(coreDir) && fs.statSync(coreDir).isDirectory()) {
+    out.push({ name: 'SimpleFileBrain', project: '', dir: coreDir, isCore: true });
+  }
+  try {
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    const subs = [];
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      const m = /^SimpleFileBrain_([A-Za-z0-9_-]+)$/.exec(ent.name);
+      if (!m) continue;
+      subs.push({ name: ent.name, project: m[1], dir: path.join(dir, ent.name), isCore: false });
+    }
+    subs.sort((a, b) => a.project.localeCompare(b.project));
+    for (const s of subs) out.push(s);
+  } catch (e) {}
+  return out;
+}
+
+function sha256Buffer(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function findLatestArchivedHash(archiveRoot, agentFolder, prefixName) {
+  let bestDate = '';
+  let bestHash = '';
+  function walk(dir) {
+    if (!fs.existsSync(dir)) return;
+    let ents = [];
+    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return; }
+    for (const ent of ents) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full);
+      } else if (ent.name.startsWith(prefixName + '_') && ent.name.endsWith('.md')) {
+        const dm = /(\d{4}-\d{2}-\d{2})\.md$/.exec(ent.name);
+        const dt = dm ? dm[1] : '';
+        if (dt && dt > bestDate && path.basename(path.dirname(full)) === agentFolder) {
+          try {
+            bestHash = sha256Buffer(fs.readFileSync(full));
+            bestDate = dt;
+          } catch (e) {}
+        }
+      }
+    }
+  }
+  walk(archiveRoot);
+  return bestHash;
+}
+
+function archiveSubprojectBrain(brain, opts) {
+  const o = opts || {};
+  const dateStr = String(o.date || formatYmd(Date.now()));
+  const mDate = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+  const year = mDate ? mDate[1] : String(new Date().getFullYear());
+  const month = mDate ? mDate[2] : pad2(new Date().getMonth() + 1);
+  const weekFolder = 'W' + Math.ceil((mDate ? Number(mDate[3]) : new Date().getDate()) / 7);
+  const archiveRoot = path.join(brain.dir, 'MemoryArchive');
+  const weekDir = path.join(archiveRoot, year, month, weekFolder);
+  const written = [];
+  let skippedExisting = 0;
+  let skippedUnchanged = 0;
+
+  function archiveOne(srcFile, agentFolder, prefixName) {
+    if (!fs.existsSync(srcFile)) return;
+    const destDir = path.join(weekDir, 'agents', agentFolder);
+    const destFile = path.join(destDir, prefixName + '_' + dateStr + '.md');
+    const rel = 'agents/' + agentFolder + '/' + prefixName + '_' + dateStr + '.md';
+    if (fs.existsSync(destFile)) {
+      skippedExisting++;
+      return;
+    }
+    const buf = fs.readFileSync(srcFile);
+    if (!o.full) {
+      const prevHash = findLatestArchivedHash(archiveRoot, agentFolder, prefixName);
+      if (prevHash && prevHash === sha256Buffer(buf)) {
+        skippedUnchanged++;
+        return;
+      }
+    }
+    if (!o.dryRun) {
+      fs.mkdirSync(destDir, { recursive: true });
+      fs.writeFileSync(destFile, buf);
+    }
+    written.push(rel);
+  }
+
+  // 1. Agent_Inbox/board.md
+  archiveOne(path.join(brain.dir, 'Agent_Inbox', 'board.md'), '_Shared', '_Shared_board');
+
+  // 2. Human_AI_Sync_Info/Agent同步状态-*.md
+  const syncRoot = path.join(brain.dir, 'Human_AI_Sync_Info');
+  if (fs.existsSync(syncRoot)) {
+    try {
+      for (const ent of fs.readdirSync(syncRoot, { withFileTypes: true })) {
+        if (!ent.isFile() || !ent.name.endsWith('.md')) continue;
+        const mRole = /^Agent同步状态-(.+)\.md$/i.exec(ent.name);
+        const roleTag = mRole ? mRole[1].replace(/[\\/:*?"<>|\s]+/g, '_') : ent.name.replace(/\.md$/i, '');
+        archiveOne(path.join(syncRoot, ent.name), roleTag, roleTag);
+      }
+    } catch (e) {}
+
+    // 3. Human_AI_Sync_Info/agents/<RoleId>/*.md（只增不覆写）
+    const agentsDir = path.join(syncRoot, 'agents');
+    if (fs.existsSync(agentsDir)) {
+      try {
+        for (const roleEnt of fs.readdirSync(agentsDir, { withFileTypes: true })) {
+          if (!roleEnt.isDirectory()) continue;
+          const rDir = path.join(agentsDir, roleEnt.name);
+          for (const fEnt of fs.readdirSync(rDir, { withFileTypes: true })) {
+            if (!fEnt.isFile() || !fEnt.name.endsWith('.md')) continue;
+            const destDir = path.join(weekDir, 'agents', roleEnt.name);
+            const destFile = path.join(destDir, fEnt.name);
+            if (fs.existsSync(destFile)) {
+              skippedExisting++;
+              continue;
+            }
+            if (!o.dryRun) {
+              fs.mkdirSync(destDir, { recursive: true });
+              fs.writeFileSync(destFile, fs.readFileSync(path.join(rDir, fEnt.name)));
+            }
+            written.push('agents/' + roleEnt.name + '/' + fEnt.name);
+          }
+        }
+      } catch (e) {}
+    }
+
+    // 4. Human_AI_Sync_Info/meetings/*.md
+    const meetDir = path.join(syncRoot, 'meetings');
+    if (fs.existsSync(meetDir)) {
+      try {
+        for (const fEnt of fs.readdirSync(meetDir, { withFileTypes: true })) {
+          if (!fEnt.isFile() || !fEnt.name.endsWith('.md')) continue;
+          const destDir = path.join(weekDir, 'meetings');
+          const destFile = path.join(destDir, fEnt.name);
+          if (fs.existsSync(destFile)) {
+            skippedExisting++;
+            continue;
+          }
+          if (!o.dryRun) {
+            fs.mkdirSync(destDir, { recursive: true });
+            fs.writeFileSync(destFile, fs.readFileSync(path.join(meetDir, fEnt.name)));
+          }
+          written.push('meetings/' + fEnt.name);
+        }
+      } catch (e) {}
+    }
+  }
+
+  if (written.length > 0 && !o.dryRun) {
+    fs.mkdirSync(path.join(weekDir, 'weekly_summary'), { recursive: true });
+    const manifestFile = path.join(weekDir, 'MANIFEST.md');
+    const line = '- `' + dateStr + '`：归档 ' + written.length + ' 份（跳过已存在 ' + skippedExisting + ' / 无变更 ' + skippedUnchanged + '）\n';
+    if (!fs.existsSync(manifestFile)) {
+      fs.writeFileSync(manifestFile, '# ' + brain.name + ' 周归档索引（' + year + '-' + month + ' ' + weekFolder + '）\n\n' + line, 'utf8');
+    } else {
+      fs.appendFileSync(manifestFile, line, 'utf8');
+    }
+  }
+
+  return {
+    brain: brain.name,
+    project: brain.project,
+    writtenCount: written.length,
+    skippedExisting,
+    skippedUnchanged,
+    writtenFiles: written,
+  };
 }
 
 function buildWeeklySummaryPrompt(weekKey, studioDir) {
@@ -220,9 +395,26 @@ function createMemoryArchiver(opts) {
             reject(new Error(state.lastError));
             return;
           }
+          // 联邦扩展：同步幂等归档全部子项目独立大脑 SimpleFileBrain_<ProjectName>（零 Token、零物理删除）
+          const allBrains = discoverStudioBrains(studioDir);
+          const subBrains = allBrains.filter((b) => !b.isCore);
+          const subResults = [];
+          let subWrittenTotal = 0;
+          for (const sb of subBrains) {
+            try {
+              const sr = archiveSubprojectBrain(sb, { date: targetDate, dryRun: Boolean(p.dryRun), full: Boolean(p.full) });
+              subResults.push(sr);
+              subWrittenTotal += sr.writtenCount;
+            } catch (subErr) {
+              subResults.push({ brain: sb.name, project: sb.project, error: subErr.message, writtenCount: 0 });
+            }
+          }
           state.lastOk = true;
           state.lastError = '';
-          state.lastSummary = summarizeOutput(outStr);
+          const coreSummary = summarizeOutput(outStr);
+          state.lastSummary = subBrains.length > 0
+            ? (coreSummary + ' | 联邦子大脑 ' + subBrains.length + ' 个（新增 ' + subWrittenTotal + ' 份）')
+            : coreSummary;
           if (!p.dryRun && mode === 'yesterday') {
             state.lastArchivedDate = targetDate;
           } else if (!p.dryRun && !state.lastArchivedDate) {
@@ -237,6 +429,8 @@ function createMemoryArchiver(opts) {
             dryRun: Boolean(p.dryRun),
             reason,
             summary: state.lastSummary,
+            brainsCount: allBrains.length,
+            subprojectBrains: subResults,
             stdout: outStr.slice(0, 4000),
             state: Object.assign({}, state),
           });
@@ -295,12 +489,14 @@ function createMemoryArchiver(opts) {
 
   function getStatus() {
     const { studioDir, scriptPath, scriptExists } = resolvePaths();
+    const brains = discoverStudioBrains(studioDir);
     return {
       ok: true,
       studioDir,
       scriptPath,
       scriptExists,
       running,
+      brains: brains.map((b) => ({ name: b.name, project: b.project, isCore: b.isCore })),
       state: Object.assign({}, state),
       weekly: getWeeklyStatus(nowFn()),
     };
@@ -349,6 +545,8 @@ function createMemoryArchiver(opts) {
 module.exports = {
   createMemoryArchiver,
   resolveStudioDirFromInbox,
+  discoverStudioBrains,
+  archiveSubprojectBrain,
   formatYmd,
   getYesterdayYmd,
   getWeekParts,

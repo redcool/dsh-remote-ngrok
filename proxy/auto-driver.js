@@ -156,6 +156,13 @@ function ticketMatchesScope(ticket, scope) {
 }
 
 function createAutoDriver(deps) {
+  const projectName = String(deps.projectName || '').trim();
+  const slotId = projectName || 'core';
+  const brainFolder = projectName ? ('SimpleFileBrain_' + projectName) : 'SimpleFileBrain';
+  const cliProjectFlag = projectName ? (' --project ' + projectName) : '';
+  const preferredReviewRole = String(
+    deps.defaultReviewRoleId || (projectName ? ('PM_Ops_' + projectName) : DEFAULT_PREFERRED_REVIEW_ROLE)
+  ).trim();
   const getInboxDir = deps.getInboxDir;
   const getProjects = deps.getProjects;
   const hasRoleSession = typeof deps.hasRoleSession === 'function' ? deps.hasRoleSession : null;
@@ -165,7 +172,8 @@ function createAutoDriver(deps) {
   const nowFn = deps.nowFn || (() => Date.now());
   const log = deps.log || (() => {});
   const rootDir = deps.rootDir || path.resolve(__dirname, '..');
-  const logFile = deps.logFile || path.join(rootDir, 'tmp', 'auto-driver-log.jsonl');
+  const defaultLogName = projectName ? ('auto-driver-log-' + projectName + '.jsonl') : 'auto-driver-log.jsonl';
+  const logFile = deps.logFile || path.join(rootDir, 'tmp', defaultLogName);
   const cmdPollMs = clampInt(deps.cmdPollMs, DEFAULT_CMD_POLL_MS, 500, 15000);
 
   let pollTimer = null;
@@ -192,19 +200,27 @@ function createAutoDriver(deps) {
     return true;
   }
 
-  // 默认优先路由至执行 PM（PM_Ops），若当前环境未配置或未映射 PM_Ops 会话则平滑回退至 PM
+  // 默认优先路由至槽位专属执行 PM（中台 PM_Ops / 子项目 PM_Ops_<Prj>），若未配置则平滑回退至 PM
   function resolveEffectiveReviewRoleId(requestedRoleId) {
     const raw = String(requestedRoleId || '').trim();
     const low = raw.toLowerCase();
+    if (projectName) {
+      if (raw && low !== 'auto') {
+        if (isReviewRoleAvailable(raw)) return raw;
+        if (raw === preferredReviewRole) return preferredReviewRole;
+      }
+      if (isReviewRoleAvailable(preferredReviewRole)) return preferredReviewRole;
+      return preferredReviewRole;
+    }
     if (low === 'pm') return FALLBACK_REVIEW_ROLE;
     if (!raw || low === 'auto' || low === 'pm_ops') {
-      return isReviewRoleAvailable(DEFAULT_PREFERRED_REVIEW_ROLE)
-        ? DEFAULT_PREFERRED_REVIEW_ROLE
+      return isReviewRoleAvailable(preferredReviewRole)
+        ? preferredReviewRole
         : FALLBACK_REVIEW_ROLE;
     }
     if (isReviewRoleAvailable(raw)) return raw;
-    return isReviewRoleAvailable(DEFAULT_PREFERRED_REVIEW_ROLE)
-      ? DEFAULT_PREFERRED_REVIEW_ROLE
+    return isReviewRoleAvailable(preferredReviewRole)
+      ? preferredReviewRole
       : FALLBACK_REVIEW_ROLE;
   }
 
@@ -213,7 +229,7 @@ function createAutoDriver(deps) {
   }
 
   function isPmFamilyRole(roleId) {
-    return roleId === FALLBACK_REVIEW_ROLE || roleId === DEFAULT_PREFERRED_REVIEW_ROLE || roleId === getActiveReviewRoleId();
+    return roleId === FALLBACK_REVIEW_ROLE || roleId === DEFAULT_PREFERRED_REVIEW_ROLE || roleId === preferredReviewRole || roleId === getActiveReviewRoleId();
   }
 
   function getStateFile() {
@@ -233,6 +249,8 @@ function createAutoDriver(deps) {
     const inboxDir = getInboxDir();
     return {
       runId: '',
+      slotId,
+      projectName,
       status: 'IDLE',
       initiator: 'HUMAN',
       reviewRoleId: resolveEffectiveReviewRoleId(''),
@@ -361,7 +379,7 @@ function createAutoDriver(deps) {
         '【当前模式：🌙 夜班托管模式（22:00 - 10:00 / 手动夜班）】',
         '- 遇到非红线需求歧义或方案二选一时，由 ' + reviewer + ' 自主权衡拍板并直接置 `[DISPATCHED]` 继续推进。',
         '- 每次自主拍板必须追加写入 `' + nightLogPath + '`（严格三段格式：`问题描述` / `分析过程` / `决定`），供晨间人类复核。',
-        '- 绝不可越过的红线（触发即执行 `node H:\\Works\\dsh-remote\\proxy\\auto-driver-cli.mjs signal --run ' + state.runId + ' --status REDLINE_STOP --summary "<原因>"`）：1）`git push --force` 或改写公开仓库历史；2）物理硬删文件（仅可移入 `.trash/`）；3）引入未授权付费凭据、改动敏感 `.env` 或放行商业/GPL 合规违禁内容。',
+        '- 绝不可越过的红线（触发即执行 `node H:\\Works\\dsh-remote\\proxy\\auto-driver-cli.mjs signal' + cliProjectFlag + ' --run ' + state.runId + ' --status REDLINE_STOP --summary "<原因>"`）：1）`git push --force` 或改写公开仓库历史；2）物理硬删文件（仅可移入 `.trash/`）；3）引入未授权付费凭据、改动敏感 `.env` 或放行商业/GPL 合规违禁内容。',
       ].join('\n');
     }
     return [
@@ -375,9 +393,9 @@ function createAutoDriver(deps) {
     return [
       '【有界自治闭环与停机协议（强绑定本轮 runId：`' + state.runId + '` · 验收执行角色：`' + reviewer + '`）】',
       '- **追加下一波子单（如派 QA 复测或退修）**：先写好对应 `inbox-*.md` 为 `[DISPATCHED]`，再执行：',
-      '  `node H:\\Works\\dsh-remote\\proxy\\auto-driver-cli.mjs add --run ' + state.runId + ' --tickets <新工单ID>`',
+      '  `node H:\\Works\\dsh-remote\\proxy\\auto-driver-cli.mjs add' + cliProjectFlag + ' --run ' + state.runId + ' --tickets <新工单ID>`',
       '- **满意收口停机**：若评估本轮目标已达标满意、全部验收闭环，请执行：',
-      '  `node H:\\Works\\dsh-remote\\proxy\\auto-driver-cli.mjs signal --run ' + state.runId + ' --status GOAL_SATISFIED --summary "<一页纸总结>"`',
+      '  `node H:\\Works\\dsh-remote\\proxy\\auto-driver-cli.mjs signal' + cliProjectFlag + ' --run ' + state.runId + ' --status GOAL_SATISFIED --summary "<一页纸总结>"`',
       '  （或在对应工单 `reply` 中写入 `STOP[' + state.runId + ']: GOAL_SATISFIED`），调度器将立即优雅停机并通知人类查看。',
       '- Git 提交/推送仍由 ' + reviewer + ' 单口统一把关，执行角色只管开发与自测。',
     ].join('\n');
@@ -396,7 +414,7 @@ function createAutoDriver(deps) {
   function buildMissionInitPrompt() {
     const eff = state.effectiveMode;
     const reviewer = getActiveReviewRoleId();
-    const nightRel = 'SimpleFileBrain/ProjectManager/夜班-' + formatDateYmd(nowFn()) + '.md';
+    const nightRel = brainFolder + '/ProjectManager/夜班-' + formatDateYmd(nowFn()) + '.md';
     return [
       '【有界自治驱动启动 — ' + reviewer + ' 首轮统筹】',
       '- **本轮驱动 ID**：`' + state.runId + '`',
@@ -407,8 +425,8 @@ function createAutoDriver(deps) {
       buildNightPolicyBlock(eff, nightRel),
       '',
       '请你作为 `' + reviewer + '` 立即评估该目标：',
-      '1. 检查 `SimpleFileBrain/Agent_Inbox/` 现有工单与各角色同步档案；',
-      '2. 若需执行角色开工/修复/测试，直接往对应 `inbox-<RoleId>.md` 写入 `[DISPATCHED]`（若作用域限定了 `ticketIds`，同时执行 `auto-driver-cli.mjs add` 纳入本轮作用域）；',
+      '1. 检查 `' + brainFolder + '/Agent_Inbox/` 现有工单与各角色同步档案；',
+      '2. 若需执行角色开工/修复/测试，直接往对应 `inbox-<RoleId>.md` 写入 `[DISPATCHED]`（若作用域限定了 `ticketIds`，同时执行 `auto-driver-cli.mjs add' + cliProjectFlag + '` 纳入本轮作用域）；',
       '3. 若目标已经达成、无需继续派单，按下方停机协议发送 `GOAL_SATISFIED`。',
       '',
       buildPmStopProtocolBlock(),
@@ -418,10 +436,10 @@ function createAutoDriver(deps) {
   function buildPmReviewPrompt(pendingPmTickets, pendingOtherTickets, reasonHint) {
     const eff = state.effectiveMode;
     const reviewer = getActiveReviewRoleId();
-    const nightRel = 'SimpleFileBrain/ProjectManager/夜班-' + formatDateYmd(nowFn()) + '.md';
+    const nightRel = brainFolder + '/ProjectManager/夜班-' + formatDateYmd(nowFn()) + '.md';
     const pmLines = (pendingPmTickets || []).map((t) => '  - `' + t.id + '`（to ' + (t.to || t.inboxRole) + ' · from ' + t.from + '）: ' + t.title).join('\n');
     const otherLines = (pendingOtherTickets || []).map((t) => '  - `' + t.id + '`（to ' + t.to + '）: ' + t.title).join('\n');
-    const inboxHint = reviewer === 'PM' ? 'inbox-PM.md' : ('inbox-' + reviewer + '.md / inbox-PM.md');
+    const inboxHint = reviewer === 'PM' ? 'inbox-PM.md' : ('inbox-' + reviewer + '.md' + (projectName ? '' : ' / inbox-PM.md'));
     return [
       '【有界自治驱动 — ' + reviewer + ' 阶段验收与下轮决策】',
       '- **本轮驱动 ID**：`' + state.runId + '` · **作用域**：' + formatScopeSummary(),
@@ -433,7 +451,7 @@ function createAutoDriver(deps) {
       buildNightPolicyBlock(eff, nightRel),
       '',
       '请执行以下评估动作：',
-      '1. 复核刚完工角色的输出、测试与同步档案（必要时派发 `QA` 做独立复测，并用 `auto-driver-cli.mjs add` 将新工单加入本轮作用域），并按工单 v2 填写 `score (0-100)` 与 `review_swot`；',
+      '1. 复核刚完工角色的输出、测试与同步档案（必要时派发 `QA` 做独立复测，并用 `auto-driver-cli.mjs add' + cliProjectFlag + '` 将新工单加入本轮作用域），并按工单 v2 填写 `score (0-100)` 与 `review_swot`；',
       '2. 若未达标或仍有下一环，更新对应收件箱为 `[DISPATCHED]` 进入下一波；',
       '3. 统一把关需提交的仓库 Git commit/push；',
       '4. 若本轮目标已达标满意且队列清空，按下方协议发送 `GOAL_SATISFIED` 优雅停机并输出一页纸战报。',
@@ -444,13 +462,13 @@ function createAutoDriver(deps) {
 
   function buildWorkerBoundedPrompt(ticket) {
     const reviewer = getActiveReviewRoleId();
-    const inboxDisplay = 'SimpleFileBrain/Agent_Inbox/inbox-' + (ticket.to || ticket.inboxRole) + '.md';
-    const reviewInboxDisplay = 'SimpleFileBrain/Agent_Inbox/inbox-' + reviewer + '.md';
+    const inboxDisplay = brainFolder + '/Agent_Inbox/inbox-' + (ticket.to || ticket.inboxRole) + '.md';
+    const reviewInboxDisplay = brainFolder + '/Agent_Inbox/inbox-' + reviewer + '.md';
     return [
-      bus.buildDispatchPrompt(ticket, inboxDisplay),
+      bus.buildDispatchPrompt(ticket, inboxDisplay, brainFolder),
       '',
       '【有界自治模式附加约束】',
-      '- 本任务由「有界自治驱动器」自动唤醒（驱动 ID：`' + state.runId + '` · 验收执行角色：`' + reviewer + '`）。',
+      '- 本任务由「有界自治驱动器」自动唤醒（驱动 ID：`' + state.runId + '` · 槽位：`' + slotId + '` · 验收执行角色：`' + reviewer + '`）。',
       '- 专注完成本工单开发/测试与自检；**不要直接执行跨仓 git commit/push**（由 `' + reviewer + '` 单口统一提交把关，避免 `.git/index.lock` 竞争）。',
       '- 完工后请务必将本工单改为 `[DONE]`、补齐 `completed_at` 与 `reply`，并向 `' + reviewInboxDisplay + '` 投递一条 `[PENDING]` 验收汇报单，驱动器会立即优先回唤 `' + reviewer + '` 验收。',
     ].join('\n');
@@ -733,7 +751,7 @@ function createAutoDriver(deps) {
 
       // 5. 若由人类发起且有明确 Mission 且首轮尚未唤醒验收角色，先唤醒 reviewRoleId 拆解任务；
       //    若由 PM / PM_Ops 自己发起，跳过首轮自我回唤，第 1 轮直接唤醒目标工人开工！
-      const isPmInitiated = state.initiator === 'PM' || state.initiator === 'PM_Ops';
+      const isPmInitiated = state.initiator === 'PM' || state.initiator === 'PM_Ops' || state.initiator === preferredReviewRole;
       if (state.counters.totalDispatches === 0 && state.mission && !isPmInitiated) {
         try {
           dispatchNow(reviewer, buildMissionInitPrompt(), 'pm_init', '');
@@ -910,7 +928,9 @@ function createAutoDriver(deps) {
       : 'auto';
     const rawInit = String(p.initiator || 'HUMAN').trim();
     const upInit = rawInit.toUpperCase();
-    const initiator = upInit === 'PM_OPS' ? 'PM_Ops' : (upInit === 'PM' ? 'PM' : 'HUMAN');
+    const initiator = upInit === 'PM_OPS'
+      ? (projectName ? preferredReviewRole : 'PM_Ops')
+      : (upInit === 'PM' ? 'PM' : (rawInit === preferredReviewRole ? preferredReviewRole : 'HUMAN'));
     const reviewRoleId = resolveEffectiveReviewRoleId(p.reviewRoleId || p.reviewRole);
 
     state = makeInitialState();
@@ -1091,7 +1111,11 @@ function createAutoDriver(deps) {
     } catch (e) {}
 
     return {
+      slotId,
+      projectName,
       state: Object.assign({}, state, {
+        slotId,
+        projectName,
         effectiveMode: resolveEffectiveMode(state.mode, now),
         nightLogFile: nightFile,
       }),

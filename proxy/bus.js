@@ -5,7 +5,22 @@ const path = require('path');
 
 const VALID_STATUSES = new Set(['PENDING', 'DISPATCHED', 'DONE', 'REJECTED']);
 const STATUS_ORDER = { PENDING: 0, DISPATCHED: 1, DONE: 2, REJECTED: 3 };
-const SAFE_ROLE_RE = /^[A-Za-z0-9_-]{1,40}$/;
+const SAFE_ROLE_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const SAFE_PROJECT_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+function resolveInboxDirForProject(coreInboxDir, projectName) {
+  const base = String(coreInboxDir || '').trim();
+  const prj = String(projectName || '').trim();
+  if (!prj || prj.toLowerCase() === 'core') return base;
+  if (!SAFE_PROJECT_RE.test(prj)) {
+    throw new Error('非法子项目名（仅允许字母/数字/下划线/短横线）：' + prj);
+  }
+  if (!base) return '';
+  const norm = path.resolve(base);
+  const parent = path.dirname(norm);
+  const studioRoot = /^simplefilebrain/i.test(path.basename(parent)) ? path.dirname(parent) : parent;
+  return path.join(studioRoot, 'SimpleFileBrain_' + prj, 'Agent_Inbox');
+}
 const TICKET_HEADER_RE = /^###\s+\[(PENDING|DISPATCHED|DONE|REJECTED)\]\s+([A-Za-z0-9_-]+)\s*\|\s*(.+?)\s*$/;
 const FIELD_RE = /^-\s+\*\*([a-zA-Z0-9_-]+)\*\*\s*:\s*(.*)$/;
 
@@ -290,7 +305,8 @@ function updateTicketStatus(inboxDir, ticketId, opts) {
   return refreshed || Object.assign({}, target, { status: newStatus || target.status });
 }
 
-function buildDispatchPrompt(ticket, inboxFileDisplay) {
+function buildDispatchPrompt(ticket, inboxFileDisplay, brainFolderName) {
+  const brainDir = String(brainFolderName || 'SimpleFileBrain').trim() || 'SimpleFileBrain';
   return [
     '【跨 Agent 工单派发】你收到一条已批准执行的协作工单，请立即处理：',
     '- **工单编号**：`' + ticket.id + '`',
@@ -303,7 +319,7 @@ function buildDispatchPrompt(ticket, inboxFileDisplay) {
     '',
     '完成后请务必执行收尾闭环：',
     '1. 将 `' + inboxFileDisplay + '` 中本工单 `' + ticket.id + '` 的标题状态从 `[DISPATCHED]` 改为 `[DONE]`，并在 `reply` 字段写明结果摘要与验证情况。',
-    '2. 同步更新本项目的 `SimpleFileBrain/Human_AI_Sync_Info/Agent同步状态-*.md`。',
+    '2. 同步更新本项目的 `' + brainDir + '/Human_AI_Sync_Info/Agent同步状态-*.md`。',
   ].filter(Boolean).join('\n');
 }
 
@@ -313,4 +329,6 @@ module.exports = {
   createTicket,
   updateTicketStatus,
   buildDispatchPrompt,
+  resolveInboxDirForProject,
+  SAFE_PROJECT_RE,
 };
