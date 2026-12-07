@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const { spawn, execFile } = require('child_process');
 const { URL } = require('url');
 const bus = require('./bus');
@@ -92,13 +93,70 @@ function readJsonBody(req, maxBytes) {
   });
 }
 
+const UPLOAD_IMAGE_EXT_BY_MIME = Object.freeze({
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+});
+const MAX_UPLOAD_IMAGE_BYTES = 10 * 1024 * 1024;
+const COMPRESS_MIN_BYTES = 1024;
+
+function negotiateEncoding(req) {
+  const ae = req && req.headers && req.headers['accept-encoding'] ? String(req.headers['accept-encoding']).toLowerCase() : '';
+  if (!ae) return '';
+  if (ae.includes('br') && typeof zlib.brotliCompressSync === 'function') return 'br';
+  if (ae.includes('gzip') && typeof zlib.gzipSync === 'function') return 'gzip';
+  return '';
+}
+
+function sendCompressed(req, res, statusCode, contentType, payload, extraHeaders) {
+  const rawBuf = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload || ''), 'utf8');
+  const headers = Object.assign({
+    'Content-Type': contentType,
+  }, extraHeaders || {});
+  const enc = rawBuf.length >= COMPRESS_MIN_BYTES ? negotiateEncoding(req) : '';
+  if (enc === 'br') {
+    const out = zlib.brotliCompressSync(rawBuf, {
+      params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+    });
+    headers['Content-Encoding'] = 'br';
+    headers['Vary'] = 'Accept-Encoding';
+    headers['Content-Length'] = String(out.length);
+    res.writeHead(statusCode, headers);
+    res.end(out);
+    return;
+  }
+  if (enc === 'gzip') {
+    const out = zlib.gzipSync(rawBuf, { level: 6 });
+    headers['Content-Encoding'] = 'gzip';
+    headers['Vary'] = 'Accept-Encoding';
+    headers['Content-Length'] = String(out.length);
+    res.writeHead(statusCode, headers);
+    res.end(out);
+    return;
+  }
+  if (typeof payload === 'string') {
+    res.writeHead(statusCode, headers);
+    res.end(payload);
+    return;
+  }
+  headers['Content-Length'] = String(rawBuf.length);
+  res.writeHead(statusCode, headers);
+  res.end(rawBuf);
+}
+
 function sendJson(res, statusCode, data) {
   const body = JSON.stringify(data);
-  res.writeHead(statusCode, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-  });
-  res.end(body);
+  sendCompressed(
+    res && res.__req,
+    res,
+    statusCode,
+    'application/json; charset=utf-8',
+    body,
+    { 'Cache-Control': 'no-store' }
+  );
 }
 
 function parseModelsOutput(stdout) {
@@ -570,6 +628,7 @@ function createAntigravityAdapter(options) {
   let cachedVersion = null;
   let cachedUiHtml = null;
   let cachedUiMtime = -1;
+  let cachedUiBundle = null;
 
   function loadConfig() {
     try {
@@ -1922,16 +1981,31 @@ function createAntigravityAdapter(options) {
     return userMsg;
   }
 
-  function readUiHtml() {
+  function readUiBundle() {
     try {
       const st = fs.statSync(uiFile);
-      if (cachedUiHtml && st.mtimeMs === cachedUiMtime) return cachedUiHtml;
-      cachedUiHtml = fs.readFileSync(uiFile, 'utf8');
+      if (cachedUiBundle && st.mtimeMs === cachedUiMtime) return cachedUiBundle;
+      const html = fs.readFileSync(uiFile, 'utf8');
+      const rawBuf = Buffer.from(html, 'utf8');
+      const etag = 'W/"' + Math.floor(st.mtimeMs).toString(36) + '-' + rawBuf.length.toString(36) + '"';
+      const brBuf = typeof zlib.brotliCompressSync === 'function'
+        ? zlib.brotliCompressSync(rawBuf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 6 } })
+        : null;
+      const gzipBuf = typeof zlib.gzipSync === 'function'
+        ? zlib.gzipSync(rawBuf, { level: 6 })
+        : null;
+      cachedUiHtml = html;
       cachedUiMtime = st.mtimeMs;
-      return cachedUiHtml;
+      cachedUiBundle = { html, rawBuf, brBuf, gzipBuf, etag };
+      return cachedUiBundle;
     } catch (e) {
-      return '<!doctype html><html><body style="background:#0f1219;color:#fff;font-family:sans-serif;padding:24px"><h2>antigravity.html 缺失</h2></body></html>';
+      const fallback = '<!doctype html><html><body style="background:#0f1219;color:#fff;font-family:sans-serif;padding:24px"><h2>antigravity.html 缺失</h2></body></html>';
+      return { html: fallback, rawBuf: Buffer.from(fallback, 'utf8'), brBuf: null, gzipBuf: null, etag: '' };
     }
+  }
+
+  function readUiHtml() {
+    return readUiBundle().html;
   }
 
   function getInboxDir() {
@@ -2326,16 +2400,15 @@ ${cards}
   loadPersistedSessions();
 
   async function handleRequest(req, res) {
+    if (res && typeof res === 'object') res.__req = req;
     const u = new URL(req.url, 'http://x');
     const p = u.pathname;
 
     if (p === '/hub' || p === '/hub/') {
       res.__tag = 'ag-hub';
-      res.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8',
+      sendCompressed(req, res, 200, 'text/html; charset=utf-8', renderHubHtml(), {
         'Cache-Control': 'no-store',
       });
-      res.end(renderHubHtml());
       return true;
     }
 
@@ -2344,11 +2417,40 @@ ${cards}
     try {
       if ((p === '/ag' || p === '/ag/') && req.method === 'GET') {
         res.__tag = 'ag-ui';
-        res.writeHead(200, {
+        const bundle = readUiBundle();
+        const inm = req && req.headers && req.headers['if-none-match'] ? String(req.headers['if-none-match']).trim() : '';
+        if (bundle.etag && inm && inm === bundle.etag) {
+          res.writeHead(304, {
+            'ETag': bundle.etag,
+            'Cache-Control': 'no-cache',
+            'Vary': 'Accept-Encoding',
+          });
+          res.end();
+          return true;
+        }
+        const enc = negotiateEncoding(req);
+        const baseHeaders = {
           'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'no-store',
-        });
-        res.end(readUiHtml());
+          'Cache-Control': 'no-cache',
+          'Vary': 'Accept-Encoding',
+        };
+        if (bundle.etag) baseHeaders['ETag'] = bundle.etag;
+        if (enc === 'br' && bundle.brBuf) {
+          baseHeaders['Content-Encoding'] = 'br';
+          baseHeaders['Content-Length'] = String(bundle.brBuf.length);
+          res.writeHead(200, baseHeaders);
+          res.end(bundle.brBuf);
+          return true;
+        }
+        if (enc === 'gzip' && bundle.gzipBuf) {
+          baseHeaders['Content-Encoding'] = 'gzip';
+          baseHeaders['Content-Length'] = String(bundle.gzipBuf.length);
+          res.writeHead(200, baseHeaders);
+          res.end(bundle.gzipBuf);
+          return true;
+        }
+        res.writeHead(200, baseHeaders);
+        res.end(bundle.html);
         return true;
       }
 
@@ -2836,7 +2938,7 @@ ${cards}
         return true;
       }
 
-      const m = /^\/ag\/api\/sessions\/([a-zA-Z0-9_-]+)(?:\/(events|message|messages|search|cancel|interrupt-send|release|settings|sync-desktop|sync-doc|handoff))?$/.exec(p);
+      const m = /^\/ag\/api\/sessions\/([a-zA-Z0-9_-]+)(?:\/(events|message|messages|search|cancel|interrupt-send|upload-image|release|settings|sync-desktop|sync-doc|handoff))?$/.exec(p);
       if (m) {
         const sid = m[1];
         const action = m[2] || '';
@@ -2958,6 +3060,49 @@ ${cards}
           }
           const msg = sendUserMessage(s, content);
           sendJson(res, 200, { ok: true, interrupted: wasRunning, message: msg, session: serializeSessionSummary(s) });
+          return true;
+        }
+
+        if (action === 'upload-image' && req.method === 'POST') {
+          res.__tag = 'ag-api';
+          const body = await readJsonBody(req, 15 * 1024 * 1024);
+          let rawB64 = String((body && (body.dataBase64 || body.dataUrl)) || '').trim();
+          let mimeType = String((body && body.mimeType) || '').trim().toLowerCase();
+          const dataUrlMatch = /^data:(image\/[a-z0-9.+-]+);base64,([\s\S]+)$/i.exec(rawB64);
+          if (dataUrlMatch) {
+            mimeType = mimeType || dataUrlMatch[1].toLowerCase();
+            rawB64 = dataUrlMatch[2];
+          }
+          const ext = UPLOAD_IMAGE_EXT_BY_MIME[mimeType];
+          if (!ext) {
+            sendJson(res, 400, { error: '仅支持 PNG / JPG / WebP / GIF 图片格式' });
+            return true;
+          }
+          const buf = Buffer.from(rawB64, 'base64');
+          if (!buf.length || buf.length > MAX_UPLOAD_IMAGE_BYTES) {
+            sendJson(res, 400, { error: '图片为空或超过 10MB 限制' });
+            return true;
+          }
+          const baseRoot = s.cwd && fs.existsSync(s.cwd) ? s.cwd : ROOT_DIR;
+          const uploadDir = path.join(baseRoot, 'tmp', 'web-uploads');
+          fs.mkdirSync(uploadDir, { recursive: true });
+          const now = new Date();
+          const pad = (n) => (n < 10 ? '0' + n : String(n));
+          const stamp = '' + now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate()) + '_' + pad(now.getHours()) + pad(now.getMinutes()) + pad(now.getSeconds());
+          const fileName = 'img_' + stamp + '_' + crypto.randomBytes(3).toString('hex') + ext;
+          const absPath = path.join(uploadDir, fileName);
+          fs.writeFileSync(absPath, buf);
+          const relPath = 'tmp/web-uploads/' + fileName;
+          const rawUrl = '/ag/api/sessions/' + encodeURIComponent(s.id) + '/files/raw?root=0&path=' + encodeURIComponent(relPath);
+          sendJson(res, 200, {
+            ok: true,
+            name: String((body && body.name) || fileName).slice(0, 80),
+            fileName,
+            absPath,
+            relPath,
+            rawUrl,
+            size: buf.length,
+          });
           return true;
         }
 

@@ -1749,3 +1749,92 @@ test('T-033: atomic interrupt-send kills active process, marks old turn CANCELED
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('T-20261207-001: Brotli/Gzip compression + ETag 304 on /ag & API, image upload endpoint, and v0.0.4.7 UI syntax', async () => {
+  const zlib = require('node:zlib');
+  const { Readable } = require('node:stream');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-v0047-'));
+  const projDir = path.join(tmpDir, 'proj');
+  fs.mkdirSync(projDir, { recursive: true });
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: { projects: [{ id: 'ToolsDev', name: '工具开发', cwd: projDir }] },
+  }));
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    disablePersistence: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+  });
+
+  async function callReq(method, url, headers, body) {
+    const req = body !== undefined ? Readable.from([JSON.stringify(body)]) : Readable.from([]);
+    req.method = method;
+    req.url = url;
+    req.headers = headers || {};
+    let status = 0;
+    let resHeaders = {};
+    const chunks = [];
+    await adapter.handleRequest(req, {
+      writeHead(c, h) { status = c; resHeaders = h || {}; },
+      end(b) { if (b) chunks.push(Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8')); },
+    });
+    return { status, headers: resHeaders, body: Buffer.concat(chunks) };
+  }
+
+  // 1. /ag 返回 Brotli 压缩 + ETag，携带 If-None-Match 返回 304
+  const agBr = await callReq('GET', '/ag', { 'accept-encoding': 'gzip, deflate, br' });
+  assert.equal(agBr.status, 200);
+  assert.equal(agBr.headers['Content-Encoding'], 'br');
+  assert.ok(agBr.headers['ETag']);
+  const decompressedHtml = zlib.brotliDecompressSync(agBr.body).toString('utf8');
+  assert.ok(agBr.body.length < Buffer.byteLength(decompressedHtml) * 0.45);
+  assert.ok(decompressedHtml.includes('id="roleQuickList"'));
+  assert.ok(decompressedHtml.includes('id="btnUploadImg"'));
+  assert.ok(decompressedHtml.includes('md-table'));
+  assert.ok(decompressedHtml.includes('code-lines'));
+
+  const ag304 = await callReq('GET', '/ag', { 'accept-encoding': 'br', 'if-none-match': agBr.headers['ETag'] });
+  assert.equal(ag304.status, 304);
+  assert.equal(ag304.body.length, 0);
+
+  // 2. 大 JSON 响应支持透明 Gzip 压缩
+  const sess = adapter._internal.createSession({ projectId: 'ToolsDev', title: '压缩与传图验证' });
+  for (let i = 0; i < 20; i++) {
+    sess.messages.push({ id: 'm_' + i, role: 'assistant', text: '长文本压缩测试内容 '.repeat(20), ts: Date.now() + i });
+  }
+  const msgGz = await callReq('GET', '/ag/api/sessions/' + sess.id + '/messages?limit=20', { 'accept-encoding': 'gzip' });
+  assert.equal(msgGz.status, 200);
+  assert.equal(msgGz.headers['Content-Encoding'], 'gzip');
+  const parsedMsgs = JSON.parse(zlib.gunzipSync(msgGz.body).toString('utf8'));
+  assert.equal(parsedMsgs.messages.length, 20);
+
+  // 3. 图片上传接口：写入 <cwd>/tmp/web-uploads/，拒绝非法 MIME
+  const badMime = await callReq('POST', '/ag/api/sessions/' + sess.id + '/upload-image', {}, {
+    name: 'bad.txt',
+    mimeType: 'text/plain',
+    dataBase64: Buffer.from('hello').toString('base64'),
+  });
+  assert.equal(badMime.status, 400);
+
+  const png1x1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+  const up = await callReq('POST', '/ag/api/sessions/' + sess.id + '/upload-image', {}, {
+    name: 'bug-shot.png',
+    dataUrl: 'data:image/png;base64,' + png1x1,
+  });
+  assert.equal(up.status, 200);
+  const upJson = JSON.parse(up.body.toString('utf8'));
+  assert.equal(upJson.ok, true);
+  assert.ok(upJson.relPath.startsWith('tmp/web-uploads/img_'));
+  assert.equal(fs.existsSync(upJson.absPath), true);
+  assert.ok(upJson.rawUrl.includes('/files/raw'));
+
+  // 4. 验证 antigravity.html 内联 JS 语法完整通过
+  const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(decompressedHtml);
+  assert.ok(scriptMatch);
+  new Function(scriptMatch[1]);
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
