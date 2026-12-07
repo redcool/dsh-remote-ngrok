@@ -2882,12 +2882,140 @@ test('T-20261207-027: MoE federated studios discovery, create studio/subproject 
   assert.equal(arc2.subprojectBrains[0].writtenCount, 0);
   assert.equal(arc2.subprojectBrains[0].skippedExisting >= 2, true);
 
-  // 6. 前端包含 MoE 联邦二级树与新建子项目暗色弹窗，且 ES5 语法有效
+  // 6. 前端包含 MoE 联邦二级树（按决策 #23 KISS 收敛为导入工作室与按身份归属展示），且 ES5 语法有效
   const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
-  assert.ok(html.includes('id="btnNewSubproj"'));
-  assert.ok(html.includes('id="subprojModalMask"'));
+  assert.ok(html.includes('id="btnImportStudio"'));
+  assert.ok(html.includes('id="importStudioModalMask"'));
   assert.ok(html.includes('data-subproj-toggle='));
   assert.ok(html.includes('data-open-fed-role='));
+  const sm = /<script>([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(sm);
+  new Function(sm[1]);
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('T-20261207-032: POST /ag/api/studios/import 导入已有工作室、按身份归属与找回记忆口令', async () => {
+  const { Readable } = require('stream');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-import-kiss-'));
+  const defaultRoot = path.join(tmpDir, 'DefaultRoot');
+  const existingStudio = path.join(tmpDir, 'ExistingStudio');
+  const emptyDir = path.join(tmpDir, 'NoBrainDir');
+  fs.mkdirSync(path.join(defaultRoot, 'SimpleFileBrain', 'Agent_Inbox'), { recursive: true });
+  fs.mkdirSync(emptyDir, { recursive: true });
+
+  // 构造一个已存在的完整工作室目录（中台大脑 + 子项目大脑 SimpleFileBrain_FeiTuGameWorld）
+  fs.mkdirSync(path.join(existingStudio, 'SimpleFileBrain', 'Agent_Inbox'), { recursive: true });
+  fs.mkdirSync(path.join(existingStudio, 'SimpleFileBrain', 'Human_AI_Sync_Info'), { recursive: true });
+  fs.writeFileSync(
+    path.join(existingStudio, 'SimpleFileBrain', 'Agent_Inbox', 'README.md'),
+    '# 路由\n| `ToolsDev` | 工具开发 | Antigravity | `inbox-ToolsDev.md` |\n| `PM_Ops` | 执行PM | Antigravity | `inbox-PM_Ops.md` |\n',
+    'utf8'
+  );
+  const subBrain = path.join(existingStudio, 'SimpleFileBrain_FeiTuGameWorld');
+  fs.mkdirSync(path.join(subBrain, 'Agent_Inbox'), { recursive: true });
+  fs.writeFileSync(
+    path.join(subBrain, 'Agent_Inbox', 'README.md'),
+    '# 子项目大脑（废土大世界）\n| `Dev_FeiTuGameWorld` | 废土大世界研发 | Antigravity | `inbox-Dev_FeiTuGameWorld.md` |\n| `QA_FeiTuGameWorld` | 废土大世界测试 | Antigravity | `inbox-QA_FeiTuGameWorld.md` |\n',
+    'utf8'
+  );
+
+  const configPath = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(configPath, JSON.stringify({
+    workspaces: [{ id: 'default_ws', name: '默认根', cwd: defaultRoot }],
+    default_workspace: 'default_ws',
+    antigravity: {
+      projects: [{ id: 'ToolsDev', name: '工具开发', cwd: existingStudio, sync_file: '' }],
+    },
+  }), 'utf8');
+
+  const adapter = createAntigravityAdapter({
+    agyBin: process.execPath,
+    defaultCwd: defaultRoot,
+    configPath,
+    stateFile: path.join(tmpDir, 'ag_sessions.json'),
+    agyHome: path.join(tmpDir, 'agy_home'),
+    appDataDir: path.join(tmpDir, 'appdata'),
+    autoDriver: { stateFile: path.join(tmpDir, 'ad.json'), auditFile: path.join(tmpDir, 'ad.jsonl') },
+    disablePersistence: true,
+    disableReloadWatcher: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    deferAutoDriverFirstTick: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+  });
+
+  async function callApi(method, url, body) {
+    const req = body !== undefined ? Readable.from([JSON.stringify(body)]) : Readable.from([]);
+    req.method = method;
+    req.url = url;
+    req.headers = {};
+    let status = 0;
+    const chunks = [];
+    await adapter.handleRequest(req, {
+      writeHead(c) { status = c; },
+      end(b) { if (b) chunks.push(Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8')); },
+    });
+    return { status, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
+  }
+
+  // 1. 不存在的目录返回 400
+  const rMissing = await callApi('POST', '/ag/api/studios/import', {
+    cwd: path.join(tmpDir, 'NotExistStudio'),
+  });
+  assert.equal(rMissing.status, 400);
+  assert.match(rMissing.json.error, /不存在/);
+
+  // 2. 不含 SimpleFileBrain/ 的目录返回 400，且绝不污染 config.json
+  const rNoBrain = await callApi('POST', '/ag/api/studios/import', {
+    cwd: emptyDir,
+  });
+  assert.equal(rNoBrain.status, 400);
+  assert.match(rNoBrain.json.error, /SimpleFileBrain/);
+
+  // 3. 首次导入有效工作室目录返回 201，并自动扫描中台角色与子项目及找回记忆口令
+  const rImp = await callApi('POST', '/ag/api/studios/import', {
+    cwd: existingStudio,
+  });
+  assert.equal(rImp.status, 201);
+  assert.equal(rImp.json.ok, true);
+  assert.equal(rImp.json.alreadyImported, false);
+  assert.ok(rImp.json.studio);
+  assert.equal(rImp.json.studio.subprojects.length, 1);
+  assert.equal(rImp.json.studio.subprojects[0].id, 'FeiTuGameWorld');
+
+  const coreTools = rImp.json.studio.coreRoles.find((r) => r.id === 'ToolsDev');
+  assert.ok(coreTools, '应识别中台角色 ToolsDev');
+  assert.equal(coreTools.brainName, 'SimpleFileBrain');
+  assert.match(coreTools.recoveryPrompt, /【按身份找回记忆】/);
+  assert.match(coreTools.recoveryPrompt, /inbox-ToolsDev\.md/);
+
+  const subDev = rImp.json.studio.subprojects[0].roles.find((r) => r.id === 'Dev_FeiTuGameWorld');
+  assert.ok(subDev, '应识别子项目角色 Dev_FeiTuGameWorld');
+  assert.equal(subDev.brainName, 'SimpleFileBrain_FeiTuGameWorld');
+  assert.match(subDev.recoveryPrompt, /SimpleFileBrain_FeiTuGameWorld/);
+  assert.match(subDev.recoveryPrompt, /inbox-Dev_FeiTuGameWorld\.md/);
+
+  // 4. 重复导入同一工作室目录保持幂等（200, alreadyImported=true, 工作区不重复）
+  const wsCountAfterFirst = rImp.json.workspaces.length;
+  const rImpAgain = await callApi('POST', '/ag/api/studios/import', {
+    cwd: existingStudio,
+  });
+  assert.equal(rImpAgain.status, 200);
+  assert.equal(rImpAgain.json.alreadyImported, true);
+  assert.equal(rImpAgain.json.workspaces.length, wsCountAfterFirst);
+
+  // 5. 前端 KISS 收敛断言：保留极简导入与找回记忆入口，移除厚重新建弹窗，且严格符合 ES5
+  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  assert.ok(html.includes('id="btnImportStudio"'));
+  assert.ok(html.includes('id="btnScanStudios"'));
+  assert.ok(html.includes('id="importStudioModalMask"'));
+  assert.ok(html.includes('/ag/api/studios/import'));
+  assert.ok(html.includes('data-recover-role='));
+  assert.ok(html.includes('data-sess-menu-action="recover-memory"'));
+  assert.equal(html.includes('id="subprojModalMask"'), false);
   const sm = /<script>([\s\S]*?)<\/script>/.exec(html);
   assert.ok(sm);
   new Function(sm[1]);

@@ -273,6 +273,10 @@ details.tool summary::-webkit-details-marker{display:none}
 .fed-role-row.active{background:#1d2b48;border-color:#4b77f5;color:#fff}
 .fed-role-left{display:flex;align-items:center;gap:6px;min-width:0;flex:1;overflow:hidden}
 .fed-role-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fed-role-right{display:flex;align-items:center;gap:4px;flex:0 0 auto}
+.fed-role-recover{opacity:0;pointer-events:none;transition:opacity .12s ease;width:20px;height:20px;font-size:12px}
+.fed-role-row:hover .fed-role-recover,.fed-role-row.active .fed-role-recover{opacity:1;pointer-events:auto}
+@media (hover:none){.fed-role-recover{opacity:.82;pointer-events:auto}}
 .fed-role-tag{font-size:10px;color:#7b8ead;flex:0 0 auto}
 .ws-menu-pop{position:fixed;z-index:70;min-width:190px;background:#161d2d;border:1px solid #304060;border-radius:10px;padding:5px;box-shadow:0 10px 28px rgba(0,0,0,.58);display:none;flex-direction:column;gap:2px}
 .ws-menu-pop.open{display:flex}
@@ -467,8 +471,8 @@ details.sec-group summary::-webkit-details-marker{display:none}
         <div class="ws-bar">
           <span class="ws-bar-title"><span>🏢 工作室</span><span class="sec-count" id="cntProj"></span></span>
           <div style="display:flex;gap:4px">
-            <button class="btn sm" id="btnNewWs" type="button" style="padding:3px 7px;font-size:11px" title="新建工作室 / 挂载工作区">+ 工作室</button>
-            <button class="btn sm primary" id="btnNewSubproj" type="button" style="padding:3px 7px;font-size:11px" title="新建 MoE 子项目（含独立 Git 大脑与 5 席）">+ 子项目</button>
+            <button class="btn sm primary" id="btnImportStudio" type="button" style="padding:3px 7px;font-size:11px" title="导入已有工作室目录（含 SimpleFileBrain）并按角色与子项目扫描归类">📂 导入工作室</button>
+            <button class="btn sm" id="btnScanStudios" type="button" style="padding:3px 7px;font-size:11px" title="重新扫描工作室记忆大脑与会话归属">↻ 刷新</button>
           </div>
         </div>
         <div id="wsTree"></div>
@@ -617,58 +621,22 @@ details.sec-group summary::-webkit-details-marker{display:none}
     </div>
   </div>
 
-  <div class="modal-mask center-modal" id="wsModalMask">
+  <div class="modal-mask center-modal" id="importStudioModalMask">
     <div class="modal">
       <div class="modal-head">
-        <strong>新建工作区（指定目录）</strong>
-        <button class="btn sm" id="btnCloseWsModal" type="button">关闭</button>
+        <strong>📂 导入已有工作室目录</strong>
+        <button class="btn sm" id="btnCloseImportModal" type="button">关闭</button>
       </div>
       <div class="modal-body">
+        <div class="item-sub">输入或浏览已包含 <code>SimpleFileBrain/</code> 的工作室根目录，自动扫描中台大脑与全部 <code>SimpleFileBrain_*</code> 子项目，将 AG 会话按 Agent 身份与项目归属展示（只读扫描，绝不改写磁盘目录）。</div>
+        <input class="modal-input" id="importStudioCwdInput" type="text" placeholder="工作室根目录绝对路径（例如 H:\aiworks\openGamePrj）">
         <div style="display:flex;gap:6px;align-items:center">
-          <button class="btn sm" id="btnWsDrives" type="button">盘符</button>
-          <button class="btn sm" id="btnWsUp" type="button">↑ 上级</button>
-          <span id="wsBrowsePath" style="font-size:12px;color:#9cc2ff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1"></span>
+          <button class="btn sm" id="btnImportDrives" type="button">盘符</button>
+          <button class="btn sm" id="btnImportUp" type="button">↑ 上级</button>
+          <span id="importBrowsePath" style="font-size:12px;color:#9cc2ff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1"></span>
         </div>
-        <div class="ws-browser" id="wsDirList"></div>
-        <input class="modal-input" id="wsCwdInput" type="text" placeholder="工作区绝对路径（例如 H:\aiworks\openGamePrj\FTEngine）">
-        <div style="display:flex;gap:8px">
-          <input class="modal-input" id="wsNameInput" type="text" placeholder="显示名称（如 FT 引擎）" style="flex:1">
-          <input class="modal-input" id="wsIdInput" type="text" placeholder="ID（英文，留空自动）" style="flex:1">
-        </div>
-        <input class="modal-input" id="wsSyncInput" type="text" placeholder="可选：记忆同步文档路径（Agent同步状态-*.md）">
-        <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:#9eb0cc;cursor:pointer">
-          <input type="checkbox" id="wsCreateDirChk"> 目录不存在时自动创建
-        </label>
-        <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:#9eb0cc;cursor:pointer">
-          <input type="checkbox" id="wsInitBrainChk"> 同时初始化工作室记忆大脑（SimpleFileBrain，跳过克隆）
-        </label>
-        <button class="btn primary" id="btnSubmitWs" type="button" style="padding:10px">创建工作室 / 工作区并立即打开</button>
-      </div>
-    </div>
-  </div>
-
-  <div class="modal-mask center-modal" id="subprojModalMask">
-    <div class="modal">
-      <div class="modal-head">
-        <strong>🎮 新建子项目（MoE 5 席独立大脑）</strong>
-        <button class="btn sm" id="btnCloseSubprojModal" type="button">关闭</button>
-      </div>
-      <div class="modal-body">
-        <div class="item-sub">自动创建独立本地 Git 记忆大脑 <code>SimpleFileBrain_&lt;项目名&gt;</code> 与标准 5 席（执行PM / 策划 / 艺术 / 研发 / 测试），默认休眠零算力消耗。</div>
-        <label class="field" style="justify-content:space-between">
-          <span>所属工作室</span>
-          <select id="subprojStudioSel" style="flex:1;max-width:none"></select>
-        </label>
-        <input class="modal-input" id="subprojIdInput" type="text" placeholder="项目英文 ID（必填，如 FeiTuNewGame，仅字母/数字/_/-）">
-        <input class="modal-input" id="subprojLabelInput" type="text" placeholder="中文显示名（如 废土新纪元，留空默认同英文 ID）">
-        <input class="modal-input" id="subprojPortInput" type="text" placeholder="可选：本地预览端口（如 5176）">
-        <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:#9eb0cc;cursor:pointer">
-          <input type="checkbox" id="subprojInitGitChk" checked> 初始化独立本地 Git 仓（main 分支）
-        </label>
-        <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:#9eb0cc;cursor:pointer">
-          <input type="checkbox" id="subprojSpawnChk" checked> 自动生成 5 席去重会话（执行PM / 策划 / 艺术 / 研发 / 测试）
-        </label>
-        <button class="btn primary" id="btnSubmitSubproj" type="button" style="padding:10px">创建子项目大脑与 5 席小队</button>
+        <div class="ws-browser" id="importDirList"></div>
+        <button class="btn primary" id="btnSubmitImportStudio" type="button" style="padding:10px">📂 导入并扫描工作室</button>
       </div>
     </div>
   </div>
@@ -806,6 +774,9 @@ details.sec-group summary::-webkit-details-marker{display:none}
     studios: [],
     subprojExpanded: {},
     coreCollapsed: {},
+    roleRecoveryMap: {},
+    roleRecoveryBySess: {},
+    roleRecoveryByConv: {},
     deltaFlush: {
       timer: null,
       msgId: '',
@@ -908,23 +879,11 @@ details.sec-group summary::-webkit-details-marker{display:none}
   var elBtnFileEditToggle = document.getElementById('btnFileEditToggle');
   var elBtnFileMdToggle = document.getElementById('btnFileMdToggle');
   var elBtnFileSave = document.getElementById('btnFileSave');
-  var elWsModalMask = document.getElementById('wsModalMask');
-  var elWsBrowsePath = document.getElementById('wsBrowsePath');
-  var elWsDirList = document.getElementById('wsDirList');
-  var elWsCwdInput = document.getElementById('wsCwdInput');
-  var elWsNameInput = document.getElementById('wsNameInput');
-  var elWsIdInput = document.getElementById('wsIdInput');
-  var elWsSyncInput = document.getElementById('wsSyncInput');
-  var elWsCreateDirChk = document.getElementById('wsCreateDirChk');
-  var elWsInitBrainChk = document.getElementById('wsInitBrainChk');
-  var elSubprojModalMask = document.getElementById('subprojModalMask');
-  var elSubprojStudioSel = document.getElementById('subprojStudioSel');
-  var elSubprojIdInput = document.getElementById('subprojIdInput');
-  var elSubprojLabelInput = document.getElementById('subprojLabelInput');
-  var elSubprojPortInput = document.getElementById('subprojPortInput');
-  var elSubprojInitGitChk = document.getElementById('subprojInitGitChk');
-  var elSubprojSpawnChk = document.getElementById('subprojSpawnChk');
-  var elBtnSubmitSubproj = document.getElementById('btnSubmitSubproj');
+  var elImportStudioModalMask = document.getElementById('importStudioModalMask');
+  var elImportBrowsePath = document.getElementById('importBrowsePath');
+  var elImportDirList = document.getElementById('importDirList');
+  var elImportStudioCwdInput = document.getElementById('importStudioCwdInput');
+  var elBtnSubmitImportStudio = document.getElementById('btnSubmitImportStudio');
   var elBtnBus = document.getElementById('btnBus');
   var elBusBadge = document.getElementById('busBadge');
   var elBusMask = document.getElementById('busMask');
@@ -2846,9 +2805,46 @@ details.sec-group summary::-webkit-details-marker{display:none}
     '</div>';
   }
 
+  function rebuildRoleRecoveryIndex() {
+    state.roleRecoveryMap = {};
+    state.roleRecoveryBySess = {};
+    state.roleRecoveryByConv = {};
+    var studios = Array.isArray(state.studios) ? state.studios : [];
+    function indexRole(r, fallbackCwd) {
+      if (!r || !r.id) return;
+      var rec = {
+        id: r.id,
+        label: r.label || r.shortLabel || r.id,
+        shortLabel: r.shortLabel || r.label || r.id,
+        title: r.title || r.label || r.id,
+        brainName: r.brainName || 'SimpleFileBrain',
+        recoveryPrompt: r.recoveryPrompt || '',
+        cwd: r.cwd || fallbackCwd || '',
+        platform: r.platform || 'Antigravity',
+        sessionId: r.sessionId || '',
+        conversationId: r.conversationId || '',
+        source: r.source || 'cli'
+      };
+      state.roleRecoveryMap[rec.id] = rec;
+      if (rec.sessionId) state.roleRecoveryBySess[rec.sessionId] = rec;
+      if (rec.conversationId) state.roleRecoveryByConv[rec.conversationId] = rec;
+    }
+    for (var si = 0; si < studios.length; si++) {
+      var st = studios[si];
+      var cores = Array.isArray(st.coreRoles) ? st.coreRoles : [];
+      for (var ci = 0; ci < cores.length; ci++) indexRole(cores[ci], st.cwd);
+      var sps = Array.isArray(st.subprojects) ? st.subprojects : [];
+      for (var pi = 0; pi < sps.length; pi++) {
+        var spRoles = Array.isArray(sps[pi].roles) ? sps[pi].roles : [];
+        for (var ri = 0; ri < spRoles.length; ri++) indexRole(spRoles[ri], st.cwd);
+      }
+    }
+  }
+
   function renderDrawerLists() {
     updateRoleActivityTracker();
     state.sessMenuMap = {};
+    rebuildRoleRecoveryIndex();
     var workspaces = getWorkspacesList();
     var wsMap = buildWorkspaceSessionMap(workspaces);
     var defaultWs = null;
@@ -2961,7 +2957,10 @@ details.sec-group summary::-webkit-details-marker{display:none}
                     'data-fed-platform="' + escHtml(rr.platform || 'Antigravity') + '" ' +
                     'title="' + escHtml(rr.label + ' (' + rr.id + ') · 点击激活或续聊') + '">' +
                     '<span class="fed-role-left"><span class="' + rDot + '"></span><span class="fed-role-name">' + escHtml(rr.shortLabel || rr.label) + '</span></span>' +
-                    '<span class="fed-role-tag">' + (rr.isRunning ? '执行中' : (rr.hasSession ? '就绪' : '按需')) + '</span>' +
+                    '<span class="fed-role-right">' +
+                      '<button class="ws-icon-btn fed-role-recover" type="button" data-recover-role="' + escHtml(rr.id) + '" title="按身份找回记忆（预填口令，不自动发送）">🧠</button>' +
+                      '<span class="fed-role-tag">' + (rr.isRunning ? '执行中' : (rr.hasSession ? '就绪' : '按需')) + '</span>' +
+                    '</span>' +
                   '</div>';
                 }
                 rolesHtml += '</div>';
@@ -3508,6 +3507,82 @@ details.sec-group summary::-webkit-details-marker{display:none}
     elWsMenuPop.style.top = Math.round(top) + 'px';
   }
 
+  function findRoleRecoveryInfo(item) {
+    if (!item) return null;
+    if (item.projectId && state.roleRecoveryMap && state.roleRecoveryMap[item.projectId]) {
+      return state.roleRecoveryMap[item.projectId];
+    }
+    if (item.sessionId && state.roleRecoveryBySess && state.roleRecoveryBySess[item.sessionId]) {
+      return state.roleRecoveryBySess[item.sessionId];
+    }
+    if (item.conversationId && state.roleRecoveryByConv && state.roleRecoveryByConv[item.conversationId]) {
+      return state.roleRecoveryByConv[item.conversationId];
+    }
+    return null;
+  }
+
+  function fillRecoveryPromptIntoInput(promptText, roleLabel) {
+    if (!elInput) return;
+    elInput.value = String(promptText || '');
+    autoResize();
+    updateComposerButtons();
+    if (state.activeId) saveSessionDraft(state.activeId);
+    try {
+      elInput.focus();
+      if (typeof elInput.setSelectionRange === 'function') {
+        var len = elInput.value.length;
+        elInput.setSelectionRange(len, len);
+      }
+    } catch (e) {}
+    showToast('已为「' + (roleLabel || '当前身份') + '」预填记忆恢复口令（未自动发送，请确认后发送）', 3600);
+  }
+
+  function buildFallbackRecoveryPrompt(roleId, label, brainName) {
+    var brain = brainName || 'SimpleFileBrain';
+    return '【按身份找回记忆】你的角色身份是「' + (label || roleId) + '」（RoleId: ' + roleId + '）。' +
+      '请先阅读 ' + brain + '/Human_AI_Sync_Info/ 下的 Agent同步状态-*.md、' +
+      brain + '/Agent_Inbox/inbox-' + roleId + '.md 以及 ' +
+      brain + '/Human_AI_Sync_Info/agents/' + roleId + '/ 最新任务单与工作列表，' +
+      '用 3~5 条简明要点汇报当前进度、待办与阻塞后，再等待我确认下一步指令。';
+  }
+
+  function triggerRoleMemoryRecovery(roleId, sessOverride) {
+    var rec = (roleId && state.roleRecoveryMap && state.roleRecoveryMap[roleId]) ? state.roleRecoveryMap[roleId] : null;
+    var label = (rec && (rec.label || rec.shortLabel)) || (sessOverride && sessOverride.title) || roleId || '当前身份';
+    var promptText = (rec && rec.recoveryPrompt) || buildFallbackRecoveryPrompt(roleId || 'Agent', label, rec && rec.brainName);
+    var targetSessId = (sessOverride && sessOverride.sessionId) || (rec && rec.sessionId) || '';
+    var targetConvId = (sessOverride && sessOverride.conversationId) || (rec && rec.conversationId) || '';
+    var targetSrc = (rec && rec.source) || 'cli';
+    var targetCwd = (rec && rec.cwd) || '';
+    var targetTitle = (rec && rec.title) || label;
+
+    openDrawer(false);
+    if (targetSessId) {
+      acknowledgeSessionAlerts(targetSessId);
+      if (targetSessId !== state.activeId) {
+        connectSession(targetSessId);
+      }
+      fillRecoveryPromptIntoInput(promptText, label);
+      renderDrawerLists();
+      return;
+    }
+    if (roleId && rec) {
+      createAndOpenSession({
+        projectId: rec.id,
+        cwd: targetCwd,
+        conversationId: targetConvId,
+        source: targetSrc === 'app' ? 'app' : 'cli',
+        title: targetTitle,
+        model: elSelModel.value,
+        mode: elSelMode.value
+      }).then(function(sess) {
+        if (sess) fillRecoveryPromptIntoInput(promptText, label);
+      });
+      return;
+    }
+    fillRecoveryPromptIntoInput(promptText, label);
+  }
+
   function openSessMoreMenu(menuKey, anchorEl) {
     if (!elWsMenuPop) return;
     if (state.openMenuSessKey === menuKey && elWsMenuPop.className.indexOf('open') >= 0) {
@@ -3521,10 +3596,15 @@ details.sec-group summary::-webkit-details-marker{display:none}
     var rowEl = anchorEl ? anchorEl.closest('.ws-sess-row') : null;
     if (rowEl && rowEl.className.indexOf('menu-open') < 0) rowEl.className += ' menu-open';
     var hideKey = item.conversationId || item.sessionId || '';
+    var recRole = findRoleRecoveryInfo(item);
     var html = '';
     if (item.isHidden && hideKey) {
       html += '<button class="ws-menu-item" type="button" data-sess-menu-action="unhide" data-conv-id="' + escHtml(hideKey) + '"><span>👁 恢复显示该会话</span></button>';
     } else {
+      if (recRole) {
+        html += '<button class="ws-menu-item" type="button" data-sess-menu-action="recover-memory" data-role-id="' + escHtml(recRole.id) + '" data-sess-id="' + escHtml(item.sessionId || '') + '" data-conv-id="' + escHtml(item.conversationId || '') + '" data-cur-title="' + escHtml(item.title) + '"><span>🧠 按身份找回记忆</span></button>';
+        html += '<div class="ws-menu-sep"></div>';
+      }
       if (item.wsId && menuKey) {
         var wsSessKeys = (state.sessOrder && Array.isArray(state.sessOrder[item.wsId])) ? state.sessOrder[item.wsId] : [];
         var sIdx = wsSessKeys.indexOf(menuKey);
@@ -3569,7 +3649,6 @@ details.sec-group summary::-webkit-details-marker{display:none}
     } else {
       html += '<button class="ws-menu-item" type="button" data-ws-menu-action="default" data-ws-id="' + escHtml(ws.id) + '"><span>☆ 设为默认工作区</span></button>';
     }
-    html += '<button class="ws-menu-item" type="button" data-ws-menu-action="new-subproj" data-ws-id="' + escHtml(ws.id) + '" data-ws-name="' + escHtml(ws.name) + '"><span>🎮 ＋ 新建子项目</span></button>';
     html += '<button class="ws-menu-item" type="button" data-ws-menu-action="open-dir" data-ws-id="' + escHtml(ws.id) + '" data-ws-name="' + escHtml(ws.name) + '"><span>📂 打开工作区目录</span></button>';
     html += '<button class="ws-menu-item" type="button" data-ws-menu-action="toggle-internal"><span>👁 显示内部/已隐藏会话</span><span>' + (state.showInternalConvs ? '✓' : '') + '</span></button>';
     if (workspaces.length > 1) {
@@ -4175,18 +4254,14 @@ details.sec-group summary::-webkit-details-marker{display:none}
     });
   }
 
-  // ===== 新建工作区弹窗 =====
+  // ===== 导入已有工作室目录弹窗（KISS 极简） =====
   function browseHostDirs(dirPath) {
     api('GET', '/ag/api/fs/browse?path=' + encodeURIComponent(dirPath || '')).then(function(d) {
       state.wsBrowseCurrent = d.current || '';
       state.wsBrowseParent = d.parent || '';
-      elWsBrowsePath.textContent = d.current || '本机磁盘列表';
-      if (d.current) {
-        elWsCwdInput.value = d.current;
-        var parts = d.current.replace(/[\\/]+$/, '').split(/[\\/]/);
-        var base = parts[parts.length - 1] || '';
-        if (base && !state.wsNameTouched) elWsNameInput.value = base;
-        if (base && !state.wsIdTouched) elWsIdInput.value = base.replace(/[^A-Za-z0-9_-]/g, '_');
+      if (elImportBrowsePath) elImportBrowsePath.textContent = d.current || '本机磁盘列表';
+      if (d.current && elImportStudioCwdInput) {
+        elImportStudioCwdInput.value = d.current;
       }
       var html = '';
       var entries = d.entries || [];
@@ -4194,23 +4269,22 @@ details.sec-group summary::-webkit-details-marker{display:none}
         var e = entries[i];
         html += '<div class="ws-dir-row" data-ws-dir="' + escHtml(e.path) + '"><span>' + (e.isDrive ? '💽' : '📁') + '</span><span>' + escHtml(e.name) + '</span></div>';
       }
-      elWsDirList.innerHTML = html || '<div class="item-sub" style="padding:8px">（此目录下无子目录，可直接选中当前路径）</div>';
+      if (elImportDirList) {
+        elImportDirList.innerHTML = html || '<div class="item-sub" style="padding:8px">（此目录下无子目录，可直接选中当前路径）</div>';
+      }
     }).catch(function(err) {
       showToast('浏览目录失败：' + err.message, 3000);
     });
   }
 
-  function openWsModal(open) {
-    elWsModalMask.className = open ? 'modal-mask center-modal open' : 'modal-mask center-modal';
+  function openImportStudioModal(open) {
+    if (!elImportStudioModalMask) return;
+    elImportStudioModalMask.className = open ? 'modal-mask center-modal open' : 'modal-mask center-modal';
     if (!open) return;
-    state.wsNameTouched = false;
-    state.wsIdTouched = false;
-    elWsNameInput.value = '';
-    elWsIdInput.value = '';
-    elWsSyncInput.value = '';
-    elWsCreateDirChk.checked = false;
     var startPath = (state.activeSession && state.activeSession.cwd) ? state.activeSession.cwd : '';
+    if (elImportStudioCwdInput && startPath) elImportStudioCwdInput.value = startPath;
     browseHostDirs(startPath);
+    if (elImportStudioCwdInput) setTimeout(function() { elImportStudioCwdInput.focus(); }, 60);
   }
 
   function loadHandoffDoc() {
@@ -4277,122 +4351,86 @@ details.sec-group summary::-webkit-details-marker{display:none}
     renderDrawerLists();
   });
 
-  function openSubprojModal(open, preferredStudioId) {
-    if (!elSubprojModalMask) return;
-    elSubprojModalMask.className = open ? 'modal-mask center-modal open' : 'modal-mask center-modal';
-    if (!open) return;
-    var workspaces = getWorkspacesList();
-    var optsHtml = '';
-    for (var i = 0; i < workspaces.length; i++) {
-      optsHtml += '<option value="' + escHtml(workspaces[i].id) + '">' + escHtml(workspaces[i].name + ' (' + workspaces[i].cwd + ')') + '</option>';
-    }
-    if (elSubprojStudioSel) {
-      elSubprojStudioSel.innerHTML = optsHtml;
-      if (preferredStudioId) elSubprojStudioSel.value = preferredStudioId;
-      else if (state.defaultWorkspaceId) elSubprojStudioSel.value = state.defaultWorkspaceId;
-    }
-    if (elSubprojIdInput) elSubprojIdInput.value = '';
-    if (elSubprojLabelInput) elSubprojLabelInput.value = '';
-    if (elSubprojPortInput) elSubprojPortInput.value = '';
-    if (elSubprojInitGitChk) elSubprojInitGitChk.checked = true;
-    if (elSubprojSpawnChk) elSubprojSpawnChk.checked = true;
-    if (elSubprojIdInput) setTimeout(function() { elSubprojIdInput.focus(); }, 60);
-  }
-
-  // 新建工作室 / 工作区 与 新建子项目事件
-  document.getElementById('btnNewWs').addEventListener('click', function(e){
-    e.preventDefault();
-    e.stopPropagation();
-    openWsModal(true);
-  });
-  var elBtnNewSubproj = document.getElementById('btnNewSubproj');
-  if (elBtnNewSubproj) {
-    elBtnNewSubproj.addEventListener('click', function(e){
+  // 导入已有工作室目录与刷新扫描事件（决策 #23 KISS 极简收敛）
+  var elBtnImportStudio = document.getElementById('btnImportStudio');
+  if (elBtnImportStudio) {
+    elBtnImportStudio.addEventListener('click', function(e){
       e.preventDefault();
       e.stopPropagation();
-      openSubprojModal(true, state.defaultWorkspaceId || '');
+      openImportStudioModal(true);
     });
   }
-  var elBtnCloseSubproj = document.getElementById('btnCloseSubprojModal');
-  if (elBtnCloseSubproj) elBtnCloseSubproj.addEventListener('click', function(){ openSubprojModal(false); });
-  if (elSubprojModalMask) elSubprojModalMask.addEventListener('click', function(e){ if (e.target === elSubprojModalMask) openSubprojModal(false); });
-  if (elBtnSubmitSubproj) {
-    elBtnSubmitSubproj.addEventListener('click', function(){
-      var studioId = elSubprojStudioSel ? elSubprojStudioSel.value : '';
-      var projId = elSubprojIdInput ? elSubprojIdInput.value.trim() : '';
-      var label = elSubprojLabelInput ? elSubprojLabelInput.value.trim() : '';
-      var port = elSubprojPortInput ? elSubprojPortInput.value.trim() : '';
-      if (!studioId) { showToast('请先选择所属工作室'); return; }
-      if (!projId || !/^[A-Za-z0-9_-]+$/.test(projId)) {
-        showToast('项目英文 ID 仅允许字母/数字/下划线/短横线（如 FeiTuNewGame）', 3500);
-        return;
-      }
-      elBtnSubmitSubproj.disabled = true;
-      elBtnSubmitSubproj.textContent = '正在初始化子项目大脑...';
-      api('POST', '/ag/api/studios/' + encodeURIComponent(studioId) + '/subprojects', {
-        project: projId,
-        label: label || projId,
-        port: port,
-        initGit: Boolean(elSubprojInitGitChk && elSubprojInitGitChk.checked),
-        spawnSessions: Boolean(elSubprojSpawnChk && elSubprojSpawnChk.checked)
-      }).then(function(d){
-        elBtnSubmitSubproj.disabled = false;
-        elBtnSubmitSubproj.textContent = '创建子项目大脑与 5 席小队';
-        if (Array.isArray(d.studios)) state.studios = d.studios;
-        state.subprojExpanded[studioId + '::' + projId] = true;
-        saveSubprojExpanded();
-        openSubprojModal(false);
-        renderDrawerLists();
-        refreshLists();
-        showToast('已新建子项目「' + (d.label || projId) + '」（' + (d.brainName || ('SimpleFileBrain_' + projId)) + '）', 4000);
-      }).catch(function(err){
-        elBtnSubmitSubproj.disabled = false;
-        elBtnSubmitSubproj.textContent = '创建子项目大脑与 5 席小队';
-        showToast('新建子项目失败：' + err.message, 4000);
+  var elBtnScanStudios = document.getElementById('btnScanStudios');
+  if (elBtnScanStudios) {
+    elBtnScanStudios.addEventListener('click', function(e){
+      e.preventDefault();
+      e.stopPropagation();
+      refreshLists().then(function() {
+        showToast('已重新扫描工作室大脑与会话归属');
       });
     });
   }
-  document.getElementById('btnCloseWsModal').addEventListener('click', function(){ openWsModal(false); });
-  elWsModalMask.addEventListener('click', function(e){ if (e.target === elWsModalMask) openWsModal(false); });
-  document.getElementById('btnWsDrives').addEventListener('click', function(){ browseHostDirs(''); });
-  document.getElementById('btnWsUp').addEventListener('click', function(){ browseHostDirs(state.wsBrowseParent || ''); });
-  elWsDirList.addEventListener('click', function(e){
-    var t = e.target;
-    while (t && t !== elWsDirList) {
-      if (t.getAttribute && t.getAttribute('data-ws-dir')) {
-        browseHostDirs(t.getAttribute('data-ws-dir'));
-        return;
+  var elBtnCloseImport = document.getElementById('btnCloseImportModal');
+  if (elBtnCloseImport) elBtnCloseImport.addEventListener('click', function(){ openImportStudioModal(false); });
+  if (elImportStudioModalMask) elImportStudioModalMask.addEventListener('click', function(e){ if (e.target === elImportStudioModalMask) openImportStudioModal(false); });
+  var elBtnImportDrives = document.getElementById('btnImportDrives');
+  if (elBtnImportDrives) elBtnImportDrives.addEventListener('click', function(){ browseHostDirs(''); });
+  var elBtnImportUp = document.getElementById('btnImportUp');
+  if (elBtnImportUp) elBtnImportUp.addEventListener('click', function(){ browseHostDirs(state.wsBrowseParent || ''); });
+  if (elImportDirList) {
+    elImportDirList.addEventListener('click', function(e){
+      var t = e.target;
+      while (t && t !== elImportDirList) {
+        if (t.getAttribute && t.getAttribute('data-ws-dir')) {
+          browseHostDirs(t.getAttribute('data-ws-dir'));
+          return;
+        }
+        t = t.parentNode;
       }
-      t = t.parentNode;
+    });
+  }
+  function submitImportStudio() {
+    var cwd = elImportStudioCwdInput ? elImportStudioCwdInput.value.trim() : '';
+    if (!cwd) { showToast('请输入或选择已有工作室根目录（需包含 SimpleFileBrain/）'); return; }
+    if (elBtnSubmitImportStudio) {
+      elBtnSubmitImportStudio.disabled = true;
+      elBtnSubmitImportStudio.textContent = '正在扫描工作室大脑...';
     }
-  });
-  elWsNameInput.addEventListener('input', function(){ state.wsNameTouched = Boolean(elWsNameInput.value.trim()); });
-  elWsIdInput.addEventListener('input', function(){ state.wsIdTouched = Boolean(elWsIdInput.value.trim()); });
-  document.getElementById('btnSubmitWs').addEventListener('click', function(){
-    var cwd = elWsCwdInput.value.trim();
-    if (!cwd) { showToast('请填写或选择工作区目录'); return; }
-    var initBrain = Boolean(elWsInitBrainChk && elWsInitBrainChk.checked);
-    api('POST', initBrain ? '/ag/api/studios' : '/ag/api/projects', {
-      cwd: cwd,
-      name: elWsNameInput.value.trim(),
-      id: elWsIdInput.value.trim(),
-      syncFile: elWsSyncInput.value.trim(),
-      createIfMissing: elWsCreateDirChk.checked,
-      initBrain: initBrain
-    }).then(function(d){
-      state.projects = d.projects || state.projects;
+    api('POST', '/ag/api/studios/import', { cwd: cwd }).then(function(d){
+      if (elBtnSubmitImportStudio) {
+        elBtnSubmitImportStudio.disabled = false;
+        elBtnSubmitImportStudio.textContent = '📂 导入并扫描工作室';
+      }
+      if (Array.isArray(d.projects)) state.projects = d.projects;
       if (Array.isArray(d.workspaces)) state.workspaces = d.workspaces;
       if (d.defaultWorkspaceId) state.defaultWorkspaceId = d.defaultWorkspaceId;
       if (Array.isArray(d.studios)) state.studios = d.studios;
-      openWsModal(false);
+      if (d.studio && d.studio.id) state.wsExpanded[d.studio.id] = true;
+      openImportStudioModal(false);
       renderDrawerLists();
-      var created = d.studio || d.project;
-      showToast('已创建工作室：' + (created ? created.name : cwd));
-      if (created && created.id) createAndOpenSession({ projectId: created.id, model: elSelModel.value, mode: elSelMode.value });
+      refreshLists();
+      var spCnt = (d.studio && Array.isArray(d.studio.subprojects)) ? d.studio.subprojects.length : 0;
+      var sName = (d.studio && d.studio.name) ? d.studio.name : cwd;
+      showToast((d.alreadyImported ? '已刷新已有工作室「' : '已导入工作室「') + sName + '」（中台 + ' + spCnt + ' 个子项目）', 3800);
     }).catch(function(err){
-      showToast('创建失败：' + err.message, 4000);
+      if (elBtnSubmitImportStudio) {
+        elBtnSubmitImportStudio.disabled = false;
+        elBtnSubmitImportStudio.textContent = '📂 导入并扫描工作室';
+      }
+      showToast('导入工作室失败：' + err.message, 4200);
     });
-  });
+  }
+  if (elBtnSubmitImportStudio) {
+    elBtnSubmitImportStudio.addEventListener('click', submitImportStudio);
+  }
+  if (elImportStudioCwdInput) {
+    elImportStudioCwdInput.addEventListener('keydown', function(e){
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitImportStudio();
+      }
+    });
+  }
 
   // 左侧工作区栏左右拖动缩放（PC 端 >=960px，宽度持久化 localStorage）
   try {
@@ -4451,12 +4489,15 @@ details.sec-group summary::-webkit-details-marker{display:none}
           var sAct = t.getAttribute('data-sess-menu-action');
           var sId = t.getAttribute('data-sess-id') || '';
           var cId = t.getAttribute('data-conv-id') || '';
+          var sRoleId = t.getAttribute('data-role-id') || '';
           var sWsId = t.getAttribute('data-ws-id') || '';
           var sConvKey = t.getAttribute('data-conv-key') || '';
           var curT = t.getAttribute('data-cur-title') || t.getAttribute('data-title') || '';
           var sProj = t.getAttribute('data-proj') || '';
           closeWsMoreMenu();
-          if (sAct === 'move-top' && sWsId && sConvKey) {
+          if (sAct === 'recover-memory' && sRoleId) {
+            triggerRoleMemoryRecovery(sRoleId, { sessionId: sId, conversationId: cId, title: curT });
+          } else if (sAct === 'move-top' && sWsId && sConvKey) {
             moveSessionBy(sWsId, sConvKey, 'top');
           } else if (sAct === 'move-up' && sWsId && sConvKey) {
             moveSessionBy(sWsId, sConvKey, -1);
@@ -4522,8 +4563,6 @@ details.sec-group summary::-webkit-details-marker{display:none}
               renderDrawerLists();
               showToast('已设「' + wsName + '」为默认工作区（同步至角色直达）');
             }).catch(function(err) { showToast('设置默认工作区失败：' + err.message, 3500); });
-          } else if (act === 'new-subproj' && wsId) {
-            openSubprojModal(true, wsId);
           } else if (act === 'open-dir' && wsId) {
             openWorkspaceInHostExplorer(wsId, wsName);
           } else if (act === 'toggle-internal') {
@@ -5275,6 +5314,12 @@ details.sec-group summary::-webkit-details-marker{display:none}
           state.subprojExpanded[subToggle] = !state.subprojExpanded[subToggle];
           saveSubprojExpanded();
           renderDrawerLists();
+          return;
+        }
+        var recoverRole = t.getAttribute('data-recover-role');
+        if (recoverRole) {
+          e.stopPropagation();
+          triggerRoleMemoryRecovery(recoverRole);
           return;
         }
         var fedRole = t.getAttribute('data-open-fed-role');

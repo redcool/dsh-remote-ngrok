@@ -2428,6 +2428,27 @@ function createAntigravityAdapter(options) {
     return null;
   }
 
+  function buildMemoryRecoveryPrompt(role, brainName, projectName, projectLabel) {
+    const rid = String((role && role.id) || '').trim();
+    const label = String((role && role.label) || rid).trim();
+    const brain = String(brainName || 'SimpleFileBrain').trim() || 'SimpleFileBrain';
+    const syncRel = brain + '/Human_AI_Sync_Info/' + ((role && role.syncFile) || ('Agent同步状态-' + label + '.md'));
+    const inboxRel = brain + '/Agent_Inbox/' + ((role && role.inboxFile) || ('inbox-' + rid + '.md'));
+    const agentsRel = brain + '/Human_AI_Sync_Info/agents/' + rid + '/';
+    if (projectName) {
+      return '【按身份找回记忆】你好！你是子项目「' + (projectLabel || projectName) + '（' + projectName + '）」专职「' + label + '」（角色 ID：' + rid + '）。' +
+        '请立即按顺序重读：1) 中台 SimpleFileBrain/docsRules/（Agent工作纪律.md 含中台PM单口网关纪律）；' +
+        '2) 本项目大脑 ' + brain + '/Readme.md 与 ' + brain + '/Agent_Inbox/board.md；' +
+        '3) 你的同步档案 ' + syncRel + '、收件箱 ' + inboxRel + ' 及工单目录 ' + agentsRel + '。' +
+        '读完后请简述你当前状态与待办事项，无缝接续工作！';
+    }
+    return '【按身份找回记忆】你好！你是本工作室专职「' + label + '」（角色 ID：' + rid + '）。' +
+      '请立即按顺序重读：1) SimpleFileBrain/Readme.txt 与 SimpleFileBrain/docsRules/（Agent工作纪律.md、Agent代码工程纪律.md）；' +
+      '2) 全局看板 SimpleFileBrain/Agent_Inbox/board.md 与你的同步档案 ' + syncRel + '；' +
+      '3) 你的收件箱 ' + inboxRel + ' 及工单目录 ' + agentsRel + '。' +
+      '读完后请简述你当前状态与待办事项，无缝接续工作！';
+  }
+
   function discoverFederatedStudios(preloadedDesktopConvs, preloadedCliConvs) {
     const wsBundle = buildWorkspacesList();
     const desktopConvs = preloadedDesktopConvs || listDesktopConversations();
@@ -2437,7 +2458,34 @@ function createAntigravityAdapter(options) {
     for (const ws of wsBundle.workspaces) {
       const brains = memoryArchiveMod.discoverStudioBrains(ws.cwd);
       const coreBrain = brains.find((b) => b.isCore) || null;
-      const coreRoles = coreBrain ? parseBrainRolesMarkdown(path.join(coreBrain.dir, 'Agent_Inbox', 'README.md')) : [];
+      const coreRolesRaw = coreBrain ? parseBrainRolesMarkdown(path.join(coreBrain.dir, 'Agent_Inbox', 'README.md')) : [];
+      const coreRoles = coreRolesRaw.map((r) => {
+        let activeSess = null;
+        for (const s of sessions.values()) {
+          if (s.projectId === r.id) {
+            if (!activeSess || s.updatedAt > activeSess.updatedAt) activeSess = s;
+          }
+        }
+        const matchedConv = matchConversationForRoleId(r.id, r.label, desktopConvs, cliConvs, r.id);
+        return {
+          id: r.id,
+          label: r.label,
+          shortLabel: r.shortLabel,
+          platform: r.platform,
+          inboxFile: r.inboxFile,
+          syncFile: r.syncFile,
+          brainName: 'SimpleFileBrain',
+          cwd: ws.cwd,
+          sessionId: activeSess ? activeSess.id : '',
+          conversationId: (activeSess && activeSess.conversationId) || (matchedConv && matchedConv.id) || '',
+          source: (activeSess && activeSess.originSource) || (matchedConv && matchedConv.source) || 'cli',
+          title: (activeSess && activeSess.title) || (matchedConv && matchedConv.title) || ('_' + r.id + '_ ' + r.label),
+          isRunning: Boolean(activeSess && activeSess.status === 'running'),
+          hasSession: Boolean(activeSess || (matchedConv && matchedConv.id)),
+          hasError: Boolean(activeSess && activeSess.status !== 'running' && (activeSess.status === 'error' || serializeSessionSummary(activeSess).hasError)),
+          recoveryPrompt: buildMemoryRecoveryPrompt(r, 'SimpleFileBrain', '', ''),
+        };
+      });
       const subBrains = brains.filter((b) => !b.isCore);
       const subprojects = [];
 
@@ -2483,6 +2531,7 @@ function createAntigravityAdapter(options) {
             platform: r.platform,
             inboxFile: r.inboxFile,
             syncFile: r.syncFile,
+            brainName: sb.name,
             cwd: projDirExists ? projDir : ws.cwd,
             sessionId: activeSess ? activeSess.id : '',
             conversationId: (activeSess && activeSess.conversationId) || (matchedConv && matchedConv.id) || '',
@@ -2491,6 +2540,7 @@ function createAntigravityAdapter(options) {
             isRunning,
             hasSession,
             hasError: Boolean(activeSess && activeSess.status !== 'running' && (activeSess.status === 'error' || serializeSessionSummary(activeSess).hasError)),
+            recoveryPrompt: buildMemoryRecoveryPrompt(r, sb.name, sb.project, label),
           };
         });
 
@@ -2531,6 +2581,7 @@ function createAntigravityAdapter(options) {
         hasCoreBrain: Boolean(coreBrain),
         coreBrainDir: coreBrain ? coreBrain.dir : '',
         coreRoleCount: coreRoles.length,
+        coreRoles,
         subprojects,
       });
     }
@@ -3874,6 +3925,66 @@ ${cards}
           studios: discoverFederatedStudios(),
           workspaces: wsBundle.workspaces,
           defaultWorkspaceId: wsBundle.defaultWorkspaceId,
+        });
+        return true;
+      }
+
+      // 极简导入已有工作室目录（决策 #23 KISS 定案：脚本先造好工作室，Web 版 AG 只做极简导入与按目录树展示）
+      if (p === '/ag/api/studios/import' && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const body = await readJsonBody(req);
+        const rawCwd = String((body && (body.cwd || body.path || body.dir)) || '').trim();
+        if (!rawCwd) {
+          sendJson(res, 400, { error: '请输入已有工作室根目录路径' });
+          return true;
+        }
+        const resolvedCwd = path.resolve(rawCwd);
+        if (!fs.existsSync(resolvedCwd) || !fs.statSync(resolvedCwd).isDirectory()) {
+          sendJson(res, 400, { error: '工作室目录不存在：' + resolvedCwd });
+          return true;
+        }
+        const coreBrainDir = path.join(resolvedCwd, 'SimpleFileBrain');
+        if (!fs.existsSync(coreBrainDir) || !fs.statSync(coreBrainDir).isDirectory()) {
+          sendJson(res, 400, { error: '该目录下未找到中台大脑 SimpleFileBrain/，请先通过脚本初始化后再导入：' + resolvedCwd });
+          return true;
+        }
+        const cwdKey = normalizeCwdKey(resolvedCwd);
+        const existingWs = buildWorkspacesList().workspaces.find((w) => normalizeCwdKey(w.cwd) === cwdKey);
+        let alreadyImported = Boolean(existingWs);
+        let studioId = existingWs ? existingWs.id : '';
+        if (!existingWs) {
+          const baseName = path.basename(resolvedCwd) || 'Studio';
+          const customName = String((body && body.name) || baseName).trim() || baseName;
+          const rawId = String((body && body.id) || baseName).trim() || baseName;
+          const cleanId = rawId.replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48) || ('studio_' + crypto.randomBytes(3).toString('hex'));
+          mutateAntigravityConfig((ag) => {
+            if (!Array.isArray(ag.workspaces)) ag.workspaces = [];
+            const existsInCfg = ag.workspaces.some((w) => w && normalizeCwdKey(w.cwd) === cwdKey);
+            if (!existsInCfg) {
+              let finalId = cleanId;
+              if (ag.workspaces.some((w) => w && String(w.id).toLowerCase() === finalId.toLowerCase())) {
+                finalId = cleanId + '_' + crypto.randomBytes(2).toString('hex');
+              }
+              ag.workspaces.push({ id: finalId, name: customName, cwd: resolvedCwd });
+              studioId = finalId;
+            }
+            if (!ag.projects.some((pr) => pr && String(pr.id).toLowerCase() === (studioId || cleanId).toLowerCase())) {
+              ag.projects.push({ id: studioId || cleanId, name: customName, cwd: resolvedCwd });
+            }
+          });
+          log('[ag] imported existing studio: ' + (studioId || cleanId) + ' -> ' + resolvedCwd);
+        }
+        const wsBundle = buildWorkspacesList();
+        const studios = discoverFederatedStudios();
+        const importedStudio = studios.find((st) => normalizeCwdKey(st.cwd) === cwdKey) || null;
+        sendJson(res, alreadyImported ? 200 : 201, {
+          ok: true,
+          alreadyImported,
+          studio: importedStudio,
+          projects: getProjects(),
+          workspaces: wsBundle.workspaces,
+          defaultWorkspaceId: wsBundle.defaultWorkspaceId,
+          studios,
         });
         return true;
       }
