@@ -137,6 +137,7 @@ test('adapter streams NDJSON deltas, tools, and result over SSE', async () => {
 });
 
 
+
 test('parsePbtxtTitle handles UTF-8 and octal escaped protobuf text titles', () => {
   assert.equal(parsePbtxtTitle('title:"废土要塞<FeiTuFortress>"  last_user_view_time:{seconds:123}'), '废土要塞<FeiTuFortress>');
   assert.equal(parsePbtxtTitle('title:"\\345\\272\\237\\345\\234\\237"'), '废土');
@@ -235,6 +236,7 @@ test('adapter scans desktop conversations, imports .db read-only, and hydrates h
 });
 
 
+
 test('adapter handoff quick mode appends markdown to configured sync_file and returns desktop prompt', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-handoff-'));
   const projDir = path.join(tmpDir, 'FeiTuFortress');
@@ -284,6 +286,7 @@ test('adapter handoff quick mode appends markdown to configured sync_file and re
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
 
 
 test('bus.js creates, parses, updates status, and dispatches Markdown tickets cleanly', async () => {
@@ -373,6 +376,7 @@ test('bus.js creates, parses, updates status, and dispatches Markdown tickets cl
 });
 
 
+
 test('adapter filters desktop-only update_focus tool errors and injects one-time CLI hint for imported app sessions', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-focus-'));
   const desktopDir = path.join(tmpDir, 'desktop');
@@ -445,6 +449,7 @@ test('adapter filters desktop-only update_focus tool errors and injects one-time
 });
 
 
+
 test('adapter merges desktop and CLI transcripts chronologically and never wipes CLI turns on reopen', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-merge-'));
   const desktopDir = path.join(tmpDir, 'desktop');
@@ -511,6 +516,7 @@ test('adapter merges desktop and CLI transcripts chronologically and never wipes
 });
 
 
+
 test('loadTranscriptMessages sorts interleaved desktop and CLI turns strictly by timestamp and serves PWA assets', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-sort-'));
   const desktopDir = path.join(tmpDir, 'desktop');
@@ -563,6 +569,7 @@ test('loadTranscriptMessages sorts interleaved desktop and CLI turns strictly by
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
 
 
 test('fs-explorer blocks path traversal, browses host dirs, and moves deleted files to .trash', () => {
@@ -672,6 +679,7 @@ test('adapter workspace APIs add/remove projects cleanly and preserve unrelated 
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
 
 
 test('adapter session file tree, preview, edit conflict detection, create, rename, and trash APIs work end-to-end', async () => {
@@ -812,6 +820,7 @@ test('adapter session file tree, preview, edit conflict detection, create, renam
 });
 
 
+
 test('T-016: discovers antigravity-cli top-level conversations (e.g. _QA_) by title/ft-role tag and binds /hub & dispatch', async () => {
   const { parsePbtxtTags } = require('./antigravity');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-cli-disc-'));
@@ -878,6 +887,7 @@ test('T-016: discovers antigravity-cli top-level conversations (e.g. _QA_) by ti
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
 
 
 test('T-025: auto-driver converges via dispatch -> worker DONE -> PM GOAL_SATISFIED, enforces fuse & night log', async () => {
@@ -1062,6 +1072,7 @@ test('T-025 wave notify API maps roles, skips busy sessions, and handles DSH gra
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
 
 
 test('T-028: ignores historical detail STOP: GOAL_SATISFIED text and enforces runId-bound stop signals', () => {
@@ -1333,6 +1344,7 @@ test('T-014: supports 13th role ArtDirector discovery and dynamic role count in 
 });
 
 
+
 test('T-029: supports 14th role PM_Ops discovery, /hub reviewRoleId selector, and bus v2 ticket fields', async () => {
   const bus = require('./bus');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-t029-pmops-'));
@@ -1437,6 +1449,7 @@ test('T-029: supports 14th role PM_Ops discovery, /hub reviewRoleId selector, an
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
 
 
 test('T-029: auto-driver routes reviews to PM_Ops by default, scans both inboxes, and falls back to PM when unmapped', () => {
@@ -1677,6 +1690,7 @@ test('T-031: /ag session paging & search HTTP endpoints, windowed SSE snapshot, 
 });
 
 
+
 test('T-033: atomic interrupt-send kills active process, marks old turn CANCELED, and starts new turn', async () => {
   const { Readable } = require('node:stream');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-t033-int-'));
@@ -1767,6 +1781,7 @@ test('T-033: atomic interrupt-send kills active process, marks old turn CANCELED
 });
 
 
+
 test('T-20261207-001: Brotli/Gzip compression + ETag 304 on /ag & API, image upload endpoint, and v0.0.4.7 UI syntax', async () => {
   const zlib = require('node:zlib');
   const { Readable } = require('node:stream');
@@ -1855,6 +1870,7 @@ test('T-20261207-001: Brotli/Gzip compression + ETag 304 on /ag & API, image upl
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
 
 
 test('T-20261207-003: persisted RUNNING sanitization, Q&A outline API, graceful idle reload, and UI rail', async () => {
@@ -1983,6 +1999,7 @@ test('T-20261207-003: persisted RUNNING sanitization, Q&A outline API, graceful 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+
 test('T-20261207-005: instant RUNNING assistant placeholder, close status sync, tool-only INTERRUPTED transcript, and watchdog -KeepProxyIfUp', async () => {
   const { EventEmitter } = require('events');
   const { PassThrough } = require('stream');
@@ -2109,6 +2126,7 @@ test('T-20261207-005: instant RUNNING assistant placeholder, close status sync, 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+
 test('T-20261205-027: zero-token daily memory auto-archive hook, night-stop trigger, weekly PM reminder, and /hub UI', async () => {
   const { Readable } = require('node:stream');
   const memoryArchive = require('./memory-archive');
@@ -2234,6 +2252,7 @@ test('T-20261205-027: zero-token daily memory auto-archive hook, night-stop trig
 });
 
 
+
 test('T-20261207-008: workspace grouping by cwd, default workspace persistence, workspace file routes, and Projects tree UI', async () => {
   const { Readable } = require('node:stream');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-v00411-ws-'));
@@ -2325,12 +2344,307 @@ test('T-20261207-008: workspace grouping by cwd, default workspace persistence, 
   assert.ok(html.includes('id="tabProjects"'));
   assert.ok(html.includes('id="tabQuick"'));
   assert.ok(html.includes('id="btnQuickDefault"'));
-  assert.ok(html.includes('data-ws-default'));
-  assert.ok(html.includes('data-ws-open-dir'));
+  assert.ok(html.includes('data-ws-menu'));
+  assert.ok(html.includes('id="drawerResizer"'));
   const sm = /<script>([\s\S]*?)<\/script>/.exec(html);
   assert.ok(sm);
   new Function(sm[1]);
 
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+
+test('T-20261207-010: decoupled workspaces config, subdirectory rollup, internal/untitled ghost filtering, and drawer resizer + 2-button menu', async () => {
+  const { Readable } = require('node:stream');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-v00412-'));
+  const rootDir = path.join(tmpDir, 'openGamePrj');
+  const subDir = path.join(rootDir, 'FeiTuGameWorld');
+  const cliDir = path.join(tmpDir, 'cli');
+  const deskDir = path.join(tmpDir, 'desktop');
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.mkdirSync(path.join(cliDir, 'cache'), { recursive: true });
+  fs.mkdirSync(path.join(cliDir, 'conversations'), { recursive: true });
+  fs.mkdirSync(path.join(deskDir, 'conversations'), { recursive: true });
+  fs.mkdirSync(path.join(deskDir, 'annotations'), { recursive: true });
+
+  const realId = '44a85be7-1111-4111-8111-111111111111';
+  const ghostInternalId = '92977551-2222-4222-8222-222222222222';
+  const ghostCmdId = '6d16224b-3333-4333-8333-333333333333';
+  fs.writeFileSync(path.join(deskDir, 'conversations', realId + '.db'), Buffer.from('REAL'));
+  fs.writeFileSync(path.join(deskDir, 'annotations', realId + '.pbtxt'), 'title:"_项目经理_"\n');
+  fs.writeFileSync(path.join(deskDir, 'conversations', ghostInternalId + '.db'), Buffer.from('GHOST1'));
+  fs.writeFileSync(path.join(cliDir, 'conversations', ghostInternalId + '.db'), Buffer.from('GHOST1'));
+  fs.writeFileSync(path.join(cliDir, 'cache', 'conversation_metadata.json'), JSON.stringify({
+    conversations: {
+      [realId]: { is_internal: false, summary: { Title: '_项目经理_', WorkspaceURIs: ['file:///' + rootDir.replace(/\\/g, '/')] } },
+      [ghostInternalId]: { is_internal: true, summary: { Title: '', Preview: 'internal subagent' } },
+    },
+  }));
+
+  const sessionsFile = path.join(tmpDir, 'ag_sessions.json');
+  fs.writeFileSync(sessionsFile, JSON.stringify([
+    { id: 's_real', projectId: 'PM', cwd: rootDir, conversationId: realId, title: '_项目经理_', updatedAt: Date.now() },
+    { id: 's_ghost1', projectId: 'openGamePrj', cwd: rootDir, conversationId: ghostInternalId, title: '(未命名)', updatedAt: Date.now() - 100 },
+    { id: 's_ghost2', projectId: 'openGamePrj', cwd: rootDir, conversationId: ghostCmdId, title: 'Run powershell command: Get-ChildItem', updatedAt: Date.now() - 200 },
+  ]));
+
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      workspaces: [{ id: 'openGamePrj', name: 'openGamePrj', cwd: rootDir }],
+      projects: [
+        { id: 'PM', name: '项目经理', cwd: rootDir },
+        { id: 'FeiTuGameWorld', name: '废土中的正义', cwd: subDir },
+        { id: 'openGamePrj', name: 'openGamePrj 根目录', cwd: rootDir },
+      ],
+    },
+  }));
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    sessionsFile,
+    cliDataDir: cliDir,
+    desktopDataDir: deskDir,
+    execFileFn: (b, a, o, cb) => cb(null, '', ''),
+    disableReloadWatcher: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+  });
+
+  async function callApi(method, url) {
+    const req = Readable.from([]);
+    req.method = method;
+    req.url = url;
+    req.headers = {};
+    let status = 0;
+    const chunks = [];
+    await adapter.handleRequest(req, {
+      writeHead(c) { status = c; },
+      end(b) { if (b) chunks.push(Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8')); },
+    });
+    return { status, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
+  }
+
+  // 1. 仅返回 1 个真实项目 openGamePrj，子目录角色 FeiTuGameWorld 自动归口到其 roleIds
+  const wsRes = await callApi('GET', '/ag/api/workspaces');
+  assert.equal(wsRes.json.workspaces.length, 1);
+  assert.equal(wsRes.json.workspaces[0].id, 'openGamePrj');
+  assert.ok(wsRes.json.workspaces[0].roleIds.includes('FeiTuGameWorld'));
+  assert.ok(wsRes.json.workspaces[0].roleIds.includes('PM'));
+
+  // 2. 启动加载已自动清洗 2 条内部幽灵持久化会话，默认列表绝不出现 (未命名) 与 Run powershell command
+  const convDefault = await callApi('GET', '/ag/api/conversations');
+  assert.equal(convDefault.json.sessions.length, 1);
+  assert.equal(convDefault.json.sessions[0].id, 's_real');
+  assert.equal(convDefault.json.cliConversations.some((c) => c.id === ghostInternalId), false);
+  assert.equal(convDefault.json.desktopConversations.some((c) => c.id === ghostInternalId), false);
+
+  // 3. 显式 ?includeInternal=1 可按需展示内部会话
+  const convInc = await callApi('GET', '/ag/api/conversations?includeInternal=1');
+  assert.equal(convInc.json.cliConversations.some((c) => c.id === ghostInternalId), true);
+
+  // 4. 前端包含左侧拖拽缩放手柄与 ⋯ 弹出菜单
+  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  assert.ok(html.includes('id="drawerResizer"'));
+  assert.ok(html.includes('id="wsMenuPop"'));
+  assert.ok(html.includes('data-ws-menu-action="toggle-internal"'));
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+
+test('T-20261207-012: orphan brain filter, hide/unhide API without deleting db, error summary fields, and collapse rail + status dots UI', async () => {
+  const { Readable } = require('node:stream');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-v00413-'));
+  const rootDir = path.join(tmpDir, 'openGamePrj');
+  const cliDir = path.join(tmpDir, 'cli');
+  const deskDir = path.join(tmpDir, 'desktop');
+  const orphanId = '9e9e7e7f-d2b5-47d1-971f-ff8f1df51f6e';
+  const testDbId = '8201f7cc-74d9-419c-9772-5629dd803335';
+  fs.mkdirSync(rootDir, { recursive: true });
+  fs.mkdirSync(path.join(cliDir, 'brain', orphanId, '.system_generated', 'logs'), { recursive: true });
+  fs.mkdirSync(path.join(cliDir, 'brain', testDbId, '.system_generated', 'logs'), { recursive: true });
+  fs.mkdirSync(path.join(cliDir, 'conversations'), { recursive: true });
+
+  // 仅剩 brain/ 日志、无 .db 且无 .pbtxt 的孤儿测试残影（Reply with exactly: OK_AGY）
+  fs.writeFileSync(
+    path.join(cliDir, 'brain', orphanId, '.system_generated', 'logs', 'transcript.jsonl'),
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>\nReply with exactly: OK_AGY\n</USER_REQUEST>' }) + '\n'
+  );
+  // 带真实 .db 的早期测试会话（hi,说下当前的进展）
+  const testDbPath = path.join(cliDir, 'conversations', testDbId + '.db');
+  fs.writeFileSync(testDbPath, Buffer.from('REAL_TEST_DB'));
+  fs.writeFileSync(
+    path.join(cliDir, 'brain', testDbId, '.system_generated', 'logs', 'transcript.jsonl'),
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>\nhi,说下当前的进展\n</USER_REQUEST>' }) + '\n'
+  );
+
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      workspaces: [{ id: 'openGamePrj', name: 'openGamePrj', cwd: rootDir }],
+      projects: [{ id: 'ToolsDev', name: '工具开发', cwd: rootDir }, { id: 'openGamePrj', name: 'openGamePrj', cwd: rootDir }],
+    },
+  }));
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    cliDataDir: cliDir,
+    desktopDataDir: deskDir,
+    execFileFn: (b, a, o, cb) => cb(null, '', ''),
+    disablePersistence: true,
+    disableReloadWatcher: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+  });
+
+  async function callApi(method, url, body) {
+    const req = body !== undefined ? Readable.from([JSON.stringify(body)]) : Readable.from([]);
+    req.method = method;
+    req.url = url;
+    req.headers = {};
+    let status = 0;
+    const chunks = [];
+    await adapter.handleRequest(req, {
+      writeHead(c) { status = c; },
+      end(b) { if (b) chunks.push(Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8')); },
+    });
+    return { status, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
+  }
+
+  // 1. 无 .db 的孤儿 brain 残影被默认过滤，而有真实 .db 的会话保留
+  const c1 = await callApi('GET', '/ag/api/conversations');
+  assert.equal(c1.json.cliConversations.some((c) => c.id === orphanId), false);
+  assert.equal(c1.json.cliConversations.some((c) => c.id === testDbId), true);
+
+  // 2. 一键隐藏早期测试会话：列表消失、磁盘 .db 绝不删除、?includeInternal=1 可见 isHidden 并可恢复
+  const hideRes = await callApi('POST', '/ag/api/conversations/hide', { conversationId: testDbId, hidden: true });
+  assert.equal(hideRes.status, 200);
+  assert.equal(fs.existsSync(testDbPath), true);
+  const c2 = await callApi('GET', '/ag/api/conversations');
+  assert.equal(c2.json.cliConversations.some((c) => c.id === testDbId), false);
+  const c2Inc = await callApi('GET', '/ag/api/conversations?includeInternal=1');
+  const hiddenRow = c2Inc.json.cliConversations.find((c) => c.id === testDbId);
+  assert.ok(hiddenRow && hiddenRow.isHidden === true);
+
+  await callApi('POST', '/ag/api/conversations/hide', { conversationId: testDbId, hidden: false });
+  const c3 = await callApi('GET', '/ag/api/conversations');
+  assert.equal(c3.json.cliConversations.some((c) => c.id === testDbId), true);
+
+  // 3. 会话摘要准确暴露 hasError / lastTurnStatus 供小黄点通知使用
+  const sErr = adapter._internal.createSession({ projectId: 'ToolsDev', title: '_工具开发_' });
+  sErr.messages.push({ id: 'm_err', role: 'assistant', text: '', status: 'INTERRUPTED', error: '进程退出（code=1）', ts: Date.now() });
+  const c4 = await callApi('GET', '/ag/api/conversations');
+  const sSum = c4.json.sessions.find((x) => x.id === sErr.id);
+  assert.equal(sSum.hasError, true);
+  assert.equal(sSum.lastTurnStatus, 'INTERRUPTED');
+  assert.ok(sSum.lastTurnError.includes('code=1'));
+
+  // 4. 前端包含折叠按钮、1s 递进点动画、未读绿点与异常黄点，且内联 ES5 语法有效
+  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  assert.ok(html.includes('id="btnCollapseDrawer"'));
+  assert.ok(html.includes('@keyframes runDotsAnim'));
+  assert.ok(html.includes('.dot.unread'));
+  assert.ok(html.includes('.dot.warn'));
+  const sm = /<script>([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(sm);
+  new Function(sm[1]);
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('T-20261207-014: purge no-db orphan adapter sessions, disable SSE requestTimeout, topbar alert jump pill, click-to-clear badges, and hover-only ⋮ menu', async () => {
+  const { Readable } = require('node:stream');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-v00414-'));
+  const rootDir = path.join(tmpDir, 'openGamePrj');
+  const cliDir = path.join(tmpDir, 'cli');
+  const deskDir = path.join(tmpDir, 'desktop');
+  const realId = '789166ef-a46a-411d-8c1b-eaf21f41fe76';
+  const orphanSessConvId = '9e9e7e7f-d2b5-47d1-971f-ff8f1df51f6e';
+  fs.mkdirSync(rootDir, { recursive: true });
+  fs.mkdirSync(path.join(cliDir, 'conversations'), { recursive: true });
+  fs.writeFileSync(path.join(cliDir, 'conversations', realId + '.db'), Buffer.from('REAL_DB'));
+
+  const sessionsFile = path.join(tmpDir, 'ag_sessions.json');
+  fs.writeFileSync(sessionsFile, JSON.stringify([
+    { id: 's_real', projectId: 'ToolsDev', cwd: rootDir, conversationId: realId, title: '_工具开发_', updatedAt: Date.now() },
+    { id: 's_orphan', projectId: 'openGamePrj', cwd: rootDir, conversationId: orphanSessConvId, title: 'Reply with exactly: OK_AGY', updatedAt: Date.now() - 500 },
+  ]));
+
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      workspaces: [{ id: 'openGamePrj', name: 'openGamePrj', cwd: rootDir }],
+      projects: [{ id: 'ToolsDev', name: '工具开发', cwd: rootDir }, { id: 'openGamePrj', name: 'openGamePrj', cwd: rootDir }],
+    },
+  }));
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    sessionsFile,
+    cliDataDir: cliDir,
+    desktopDataDir: deskDir,
+    execFileFn: (b, a, o, cb) => cb(null, '', ''),
+    disableReloadWatcher: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+  });
+
+  // 1. 启动自动清洗 ag_sessions.json 中无 .db 的孤儿会话并落盘
+  const req = Readable.from([]);
+  req.method = 'GET';
+  req.url = '/ag/api/conversations';
+  req.headers = {};
+  const chunks = [];
+  await adapter.handleRequest(req, {
+    writeHead() {},
+    end(b) { if (b) chunks.push(Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8')); },
+  });
+  const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  assert.equal(payload.sessions.some((s) => s.id === 's_real'), true);
+  assert.equal(payload.sessions.some((s) => s.id === 's_orphan'), false);
+  const persistedAfter = JSON.parse(fs.readFileSync(sessionsFile, 'utf8'));
+  assert.equal(persistedAfter.some((s) => s.id === 's_orphan'), false);
+
+  // 2. server.js 禁用 Node.js 5 分钟 requestTimeout 保护 SSE 长流
+  const srvSrc = fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8');
+  assert.ok(srvSrc.includes('server.requestTimeout = 0'));
+
+  // 3. 前端包含顶栏跳转胶囊、点消黄绿徽标、悬停竖三点菜单、2.5s 防抖断连逻辑与 ↑/↓ 20 条输入历史且 ES5 语法有效
+  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  assert.ok(html.includes('id="btnNextAlert"'));
+  assert.ok(html.includes('acknowledgeSessionAlerts'));
+  assert.ok(html.includes('data-sess-menu='));
+  assert.ok(html.includes('scheduleServerDisconnected'));
+  assert.ok(html.includes('ag_input_history'));
+  assert.ok(html.includes('pushInputHistory'));
+  const sm = /<script>([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(sm);
+  new Function(sm[1]);
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('T-20261207-016: manual session & workspace ordering (no auto-jump) and idle session ignores cli active keepalive status', () => {
+  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  assert.ok(html.includes('ag_ws_order'));
+  assert.ok(html.includes('ag_sess_order'));
+  assert.ok(html.includes('applyManualOrder'));
+  assert.ok(html.includes('initDrawerDragSort'));
+  assert.ok(html.includes('data-drag-sess='));
+  assert.ok(html.includes('data-drag-ws='));
+  assert.equal(html.includes("isRunning: cc.status === 'active'"), false);
+  const sm = /<script>([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(sm);
+  new Function(sm[1]);
 });

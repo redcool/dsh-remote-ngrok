@@ -814,6 +814,13 @@ function createAntigravityAdapter(options) {
       const rootIdx = ag.projects.findIndex((p) => p && String(p.id).toLowerCase() === 'opengameprj');
       if (rootIdx >= 0) ag.projects.splice(rootIdx, 0, entry);
       else ag.projects.push(entry);
+      if (Array.isArray(ag.workspaces) && ag.workspaces.length > 0) {
+        const cwdKey = normalizeCwdKey(resolvedCwd);
+        const dupWs = ag.workspaces.some((w) => w && (String(w.id).toLowerCase() === id.toLowerCase() || normalizeCwdKey(w.cwd) === cwdKey));
+        if (!dupWs) {
+          ag.workspaces.push({ id, name, cwd: resolvedCwd });
+        }
+      }
     });
     log('[ag] added workspace project: ' + id + ' -> ' + resolvedCwd);
     return getProjects().find((p) => p.id === id) || entry;
@@ -843,60 +850,150 @@ function createAntigravityAdapter(options) {
     return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
   }
 
+  function extractWorkspaceCwdFromUris(uris) {
+    if (!Array.isArray(uris) || !uris.length) return '';
+    for (const raw of uris) {
+      let s = String(raw || '').trim();
+      if (!s) continue;
+      if (/^file:\/\//i.test(s)) {
+        try { s = decodeURIComponent(s); } catch (e) {}
+        s = s.replace(/^file:\/\/\//i, '').replace(/^file:\/\//i, '');
+        if (/^\/[A-Za-z]:/.test(s)) s = s.slice(1);
+      }
+      if (s) {
+        try { return path.resolve(s); } catch (e) { return s; }
+      }
+    }
+    return '';
+  }
+
+  function isGhostOrUntitledTitle(rawTitle) {
+    const t = String(rawTitle || '').trim();
+    if (!t) return true;
+    if (t === '(未命名)' || t === '(untitled)' || t.toLowerCase() === 'untitled') return true;
+    if (/^Run\s+(powershell|bash|shell|cmd)?\s*command\s*:/i.test(t)) return true;
+    return false;
+  }
+
+  function isOrphanConversationWithoutDb(convId) {
+    const cid = String(convId || '').trim();
+    if (!cid || !UUID_RE.test(cid)) return false;
+    return !getDbMtimeMs(cliDataDir, cid) && !getDbMtimeMs(desktopDataDir, cid);
+  }
+
+  function isSessionInternalGhost(s, metaMap) {
+    if (!s) return true;
+    if (s.status === 'running') return false;
+    const cid = String(s.conversationId || '');
+    if (cid && metaMap && metaMap[cid]) {
+      const me = metaMap[cid];
+      if (me.is_internal === true || (me.summary && me.summary.Internal === true)) return true;
+    }
+    if (cid && isOrphanConversationWithoutDb(cid)) return true;
+    if (isGhostOrUntitledTitle(s.title)) return true;
+    return false;
+  }
+
   function buildWorkspacesList() {
     const cfg = loadConfig();
     const projects = getProjects();
-    const byKey = new Map();
-    const orderedKeys = [];
-
-    for (const p of projects) {
-      if (!p || !p.cwd) continue;
-      const key = normalizeCwdKey(p.cwd);
-      if (!key) continue;
-      let grp = byKey.get(key);
-      if (!grp) {
-        grp = { key, cwd: path.resolve(p.cwd), exists: Boolean(p.exists), entries: [] };
-        byKey.set(key, grp);
-        orderedKeys.push(key);
-      }
-      if (p.exists) grp.exists = true;
-      grp.entries.push(p);
-    }
-
     const workspaces = [];
-    for (const key of orderedKeys) {
-      const grp = byKey.get(key);
-      const rootEntry = grp.entries.find((e) => e.id.toLowerCase() === 'opengameprj');
-      const dirName = path.basename(grp.cwd) || grp.cwd;
-      let wsId = '';
-      let wsName = '';
-      let defaultProjectId = '';
-      if (rootEntry) {
-        wsId = rootEntry.id;
-        wsName = dirName || rootEntry.name;
-        defaultProjectId = rootEntry.id;
-      } else if (grp.entries.length === 1) {
-        const only = grp.entries[0];
-        wsId = only.id;
-        wsName = only.name && only.name !== only.id ? (only.id + ' · ' + only.name) : (only.name || dirName);
-        defaultProjectId = only.id;
-      } else {
-        const primary = grp.entries.find((e) => e.id.toLowerCase() === dirName.toLowerCase()) || grp.entries[0];
-        wsId = primary.id;
-        wsName = dirName || primary.name;
-        defaultProjectId = primary.id;
+
+    if (Array.isArray(cfg.workspaces) && cfg.workspaces.length > 0) {
+      const seenWs = new Set();
+      for (const raw of cfg.workspaces) {
+        if (!raw || !raw.cwd) continue;
+        const resolved = path.resolve(String(raw.cwd));
+        const key = normalizeCwdKey(resolved);
+        if (!key || seenWs.has(key)) continue;
+        seenWs.add(key);
+        let exists = false;
+        try { exists = fs.existsSync(resolved) && fs.statSync(resolved).isDirectory(); } catch (e) {}
+        const dirName = path.basename(resolved) || resolved;
+        const wsId = String(raw.id || dirName).trim();
+        const wsName = String(raw.name || dirName).trim();
+        const exactProj = projects.find((p) => p && normalizeCwdKey(p.cwd) === key && p.id.toLowerCase() === wsId.toLowerCase())
+          || projects.find((p) => p && normalizeCwdKey(p.cwd) === key);
+        workspaces.push({
+          id: wsId,
+          name: wsName,
+          cwd: resolved,
+          cwdKey: key,
+          exists,
+          defaultProjectId: exactProj ? exactProj.id : wsId,
+          roleIds: [],
+          isStudioRoot: wsId.toLowerCase() === 'opengameprj',
+          isDefault: false,
+        });
       }
-      workspaces.push({
-        id: wsId,
-        name: wsName,
-        cwd: grp.cwd,
-        cwdKey: key,
-        exists: grp.exists,
-        defaultProjectId,
-        roleIds: grp.entries.map((e) => e.id),
-        isStudioRoot: Boolean(rootEntry),
-        isDefault: false,
-      });
+      // 将全部 projects 角色路由按最长目录前缀归口到最匹配的真实工作区
+      for (const p of projects) {
+        if (!p || !p.cwd) continue;
+        const pKey = normalizeCwdKey(p.cwd);
+        let best = null;
+        let bestLen = -1;
+        for (const ws of workspaces) {
+          if (pKey === ws.cwdKey || pKey.startsWith(ws.cwdKey + path.sep)) {
+            if (ws.cwdKey.length > bestLen) {
+              best = ws;
+              bestLen = ws.cwdKey.length;
+            }
+          }
+        }
+        if (best && !best.roleIds.includes(p.id)) {
+          best.roleIds.push(p.id);
+        }
+      }
+    } else {
+      const byKey = new Map();
+      const orderedKeys = [];
+      for (const p of projects) {
+        if (!p || !p.cwd) continue;
+        const key = normalizeCwdKey(p.cwd);
+        if (!key) continue;
+        let grp = byKey.get(key);
+        if (!grp) {
+          grp = { key, cwd: path.resolve(p.cwd), exists: Boolean(p.exists), entries: [] };
+          byKey.set(key, grp);
+          orderedKeys.push(key);
+        }
+        if (p.exists) grp.exists = true;
+        grp.entries.push(p);
+      }
+      for (const key of orderedKeys) {
+        const grp = byKey.get(key);
+        const rootEntry = grp.entries.find((e) => e.id.toLowerCase() === 'opengameprj');
+        const dirName = path.basename(grp.cwd) || grp.cwd;
+        let wsId = '';
+        let wsName = '';
+        let defaultProjectId = '';
+        if (rootEntry) {
+          wsId = rootEntry.id;
+          wsName = dirName || rootEntry.name;
+          defaultProjectId = rootEntry.id;
+        } else if (grp.entries.length === 1) {
+          const only = grp.entries[0];
+          wsId = only.id;
+          wsName = only.name && only.name !== only.id ? (only.id + ' · ' + only.name) : (only.name || dirName);
+          defaultProjectId = only.id;
+        } else {
+          const primary = grp.entries.find((e) => e.id.toLowerCase() === dirName.toLowerCase()) || grp.entries[0];
+          wsId = primary.id;
+          wsName = dirName || primary.name;
+          defaultProjectId = primary.id;
+        }
+        workspaces.push({
+          id: wsId,
+          name: wsName,
+          cwd: grp.cwd,
+          cwdKey: key,
+          exists: grp.exists,
+          defaultProjectId,
+          roleIds: grp.entries.map((e) => e.id),
+          isStudioRoot: Boolean(rootEntry),
+          isDefault: false,
+        });
+      }
     }
 
     // openGamePrj（工作室根目录）始终优先排在首位，作为开箱即用的第 1 个默认工作区
@@ -951,13 +1048,45 @@ function createAntigravityAdapter(options) {
       throw err;
     }
     mutateAntigravityConfig((ag) => {
-      ag.projects = ag.projects.filter((p) => !p || normalizeCwdKey(p.cwd) !== found.cwdKey);
+      if (Array.isArray(ag.workspaces) && ag.workspaces.length > 0) {
+        ag.workspaces = ag.workspaces.filter((w) => !w || (String(w.id) !== found.id && normalizeCwdKey(w.cwd) !== found.cwdKey));
+        ag.projects = ag.projects.filter((p) => !p || String(p.id) !== found.id);
+      } else {
+        ag.projects = ag.projects.filter((p) => !p || normalizeCwdKey(p.cwd) !== found.cwdKey);
+      }
       if (ag.default_workspace_id === found.id) {
         delete ag.default_workspace_id;
       }
     });
     log('[ag] removed workspace: ' + found.id + ' (' + found.cwd + ')');
     return buildWorkspacesList();
+  }
+
+  function getHiddenConversationSet() {
+    const cfg = loadConfig();
+    const list = Array.isArray(cfg.hidden_conversations) ? cfg.hidden_conversations : [];
+    return new Set(list.map((x) => String(x || '').trim()).filter(Boolean));
+  }
+
+  function setConversationHidden(convId, hidden) {
+    const cleanId = String(convId || '').trim();
+    if (!cleanId) {
+      const err = new Error('会话 ID 不能为空');
+      err.statusCode = 400;
+      throw err;
+    }
+    const hideFlag = hidden !== false;
+    let nextList = [];
+    mutateAntigravityConfig((ag) => {
+      const cur = Array.isArray(ag.hidden_conversations) ? ag.hidden_conversations.map((x) => String(x || '').trim()).filter(Boolean) : [];
+      const set = new Set(cur);
+      if (hideFlag) set.add(cleanId);
+      else set.delete(cleanId);
+      nextList = Array.from(set);
+      ag.hidden_conversations = nextList;
+    });
+    log('[ag] ' + (hideFlag ? 'hidden' : 'unhidden') + ' conversation: ' + cleanId);
+    return { conversationId: cleanId, hidden: hideFlag, hiddenConversations: nextList };
   }
 
   function getSessionFileRoots(s) {
@@ -1259,10 +1388,12 @@ function createAntigravityAdapter(options) {
     return { messages: [], totalMessages: 0, truncatedCount: 0, source: '' };
   }
 
-  function listDesktopConversations() {
+  function listDesktopConversations(listOpts) {
+    const includeInternal = Boolean(listOpts && listOpts.includeInternal);
     const convDir = path.join(desktopDataDir, 'conversations');
     if (!fs.existsSync(convDir)) return [];
     const projects = getProjects();
+    const metaMap = readCliMetadataCache();
     const out = [];
     let entries = [];
     try {
@@ -1275,13 +1406,16 @@ function createAntigravityAdapter(options) {
       if (!name.endsWith('.db')) continue;
       const convId = name.slice(0, -3);
       if (!UUID_RE.test(convId)) continue;
+      const metaEntry = metaMap[convId] || null;
+      const metaSummary = (metaEntry && metaEntry.summary) || {};
       const tp = getTranscriptPaths(desktopDataDir, convId);
       const hasTranscript = fs.existsSync(tp.compact);
       const annFile = path.join(desktopDataDir, 'annotations', convId + '.pbtxt');
+      const hasAnnFile = fs.existsSync(annFile);
       let title = '';
       let tags = [];
       try {
-        if (fs.existsSync(annFile)) {
+        if (hasAnnFile) {
           const annRaw = fs.readFileSync(annFile, 'utf8');
           title = parsePbtxtTitle(annRaw);
           tags = parsePbtxtTags(annRaw);
@@ -1290,13 +1424,21 @@ function createAntigravityAdapter(options) {
       const preview = hasTranscript ? readFirstPromptPreview(desktopDataDir, convId) : '';
       // 跳过无标题且无用户记录的内部/空会话
       if (!title && !preview) continue;
-      if (!title) title = preview.slice(0, 48) || '(未命名)';
+      const resolvedTitle = title || preview.slice(0, 48) || '(未命名)';
+      const isInternal = Boolean(
+        (metaEntry && metaEntry.is_internal === true) ||
+        metaSummary.Internal === true ||
+        (!hasAnnFile && isGhostOrUntitledTitle(resolvedTitle))
+      );
+      if (!includeInternal && isInternal) continue;
+      title = resolvedTitle;
 
       const appMtimeMs = getDbMtimeMs(desktopDataDir, convId);
       const cliMtimeMs = getDbMtimeMs(cliDataDir, convId);
       const importedToCli = cliMtimeMs > 0;
       const desktopNewer = importedToCli && appMtimeMs > cliMtimeMs + 2000;
       const matchedProj = matchProjectForText(title, preview, projects, tags);
+      const wsUriCwd = extractWorkspaceCwdFromUris(metaSummary.WorkspaceURIs);
       const totalSize = getDbTotalSize(desktopDataDir, convId);
 
       out.push({
@@ -1307,7 +1449,8 @@ function createAntigravityAdapter(options) {
         tags,
         projectId: matchedProj ? matchedProj.id : '',
         projectName: matchedProj ? matchedProj.name : '',
-        cwd: matchedProj ? matchedProj.cwd : '',
+        cwd: wsUriCwd || (matchedProj ? matchedProj.cwd : ''),
+        isInternal,
         size: formatBytes(totalSize),
         modified: formatLocalTime(appMtimeMs || Date.now()),
         modifiedMs: appMtimeMs,
@@ -1336,7 +1479,8 @@ function createAntigravityAdapter(options) {
 
   // 直接扫描 C:\Users\<user>\.gemini\antigravity-cli 下全部顶层会话（conversations + brain + annotations + metadata cache）
   // 零子进程开销，确保 ConversationService / spawn-studio-sessions.mjs 新建的 _QA_ 等会话立即可被 /hub 与 /ag 发现
-  function listCliDiskConversations() {
+  function listCliDiskConversations(listOpts) {
+    const includeInternal = Boolean(listOpts && listOpts.includeInternal);
     const projects = getProjects();
     const metaMap = readCliMetadataCache();
     const idSet = new Set();
@@ -1360,9 +1504,9 @@ function createAntigravityAdapter(options) {
     const out = [];
     for (const convId of idSet) {
       const metaEntry = metaMap[convId] || null;
-      if (metaEntry && metaEntry.is_internal === true) continue;
       const summary = (metaEntry && metaEntry.summary) || {};
-      if (summary.Internal === true) continue;
+      const flaggedInternal = Boolean((metaEntry && metaEntry.is_internal === true) || summary.Internal === true);
+      if (!includeInternal && flaggedInternal) continue;
 
       const cliDbMt = getDbMtimeMs(cliDataDir, convId);
       const appDbMt = getDbMtimeMs(desktopDataDir, convId);
@@ -1373,20 +1517,29 @@ function createAntigravityAdapter(options) {
       if (!cliDbMt && !hasTranscript && summary.AppDataDir === 'antigravity') continue;
 
       let title = '';
+      let hasExplicitTitle = false;
+      let hasAnnFile = false;
       let tags = [];
       for (const base of [cliDataDir, desktopDataDir]) {
         const annFile = path.join(base, 'annotations', convId + '.pbtxt');
         try {
           if (fs.existsSync(annFile)) {
+            hasAnnFile = true;
             const annRaw = fs.readFileSync(annFile, 'utf8');
-            if (!title) title = parsePbtxtTitle(annRaw);
+            if (!title) {
+              title = parsePbtxtTitle(annRaw);
+              if (title) hasExplicitTitle = true;
+            }
             const parsedTags = parsePbtxtTags(annRaw);
             for (const t of parsedTags) if (!tags.includes(t)) tags.push(t);
           }
         } catch (e) {}
       }
+      // 无任何 .db 且无 .pbtxt 的孤儿 brain/ 日志目录（如早期已删测试会话残影），默认跳过
+      if (!includeInternal && !cliDbMt && !appDbMt && !hasAnnFile) continue;
       if (!title && typeof summary.Title === 'string' && summary.Title.trim()) {
         title = summary.Title.trim();
+        hasExplicitTitle = true;
       }
       if (Array.isArray(summary.Tags)) {
         for (const t of summary.Tags) if (t && !tags.includes(String(t))) tags.push(String(t));
@@ -1399,8 +1552,10 @@ function createAntigravityAdapter(options) {
         preview = readFirstPromptPreview(cliDataDir, convId);
       }
 
-      if (!title && !preview) continue;
+      if (!title && !preview && !includeInternal) continue;
       if (!title) title = preview.slice(0, 48) || '(未命名)';
+      const isInternal = flaggedInternal || (!hasExplicitTitle && isGhostOrUntitledTitle(title));
+      if (!includeInternal && isInternal) continue;
 
       let modifiedMs = cliDbMt;
       if (!modifiedMs && hasTranscript) {
@@ -1414,6 +1569,7 @@ function createAntigravityAdapter(options) {
       }
 
       const matchedProj = matchProjectForText(title, preview, projects, tags);
+      const wsUriCwd = extractWorkspaceCwdFromUris(summary.WorkspaceURIs);
       const totalSize = getDbTotalSize(cliDataDir, convId);
 
       out.push({
@@ -1425,7 +1581,8 @@ function createAntigravityAdapter(options) {
         tags,
         projectId: matchedProj ? matchedProj.id : '',
         projectName: matchedProj ? matchedProj.name : '',
-        cwd: matchedProj ? matchedProj.cwd : '',
+        cwd: wsUriCwd || (matchedProj ? matchedProj.cwd : ''),
+        isInternal,
         size: formatBytes(totalSize),
         modified: formatLocalTime(modifiedMs || Date.now()),
         modifiedMs: modifiedMs || 0,
@@ -1439,15 +1596,21 @@ function createAntigravityAdapter(options) {
     return out;
   }
 
-  async function listCliConversations() {
+  async function listCliConversations(listOpts) {
+    const includeInternal = Boolean(listOpts && listOpts.includeInternal);
     const projects = getProjects();
-    const diskList = listCliDiskConversations();
+    const metaMap = readCliMetadataCache();
+    const diskList = listCliDiskConversations({ includeInternal });
     const byId = new Map();
     for (const item of diskList) byId.set(item.id, item);
 
     try {
       const r = await execAgy(['conversations', 'list', '--limit', '50'], 10000);
       for (const c of parseConversationsOutput(r.stdout)) {
+        const metaEntry = metaMap[c.id] || null;
+        const metaSummary = (metaEntry && metaEntry.summary) || {};
+        const flaggedInternal = Boolean((metaEntry && metaEntry.is_internal === true) || metaSummary.Internal === true);
+        if (!includeInternal && flaggedInternal) continue;
         const existing = byId.get(c.id);
         if (existing) {
           if (c.status) existing.status = c.status;
@@ -1460,9 +1623,13 @@ function createAntigravityAdapter(options) {
         const hasTranscript = fs.existsSync(tp.compact);
         const preview = hasTranscript ? readFirstPromptPreview(cliDataDir, c.id) : '';
         const cleanTitle = (c.title && c.title !== '(untitled)') ? c.title : (preview.slice(0, 48) || '(未命名)');
+        const isInternal = flaggedInternal || isGhostOrUntitledTitle(cleanTitle);
+        if (!includeInternal && isInternal) continue;
         const matchedProj = matchProjectForText(cleanTitle, preview, projects, []);
+        const wsUriCwd = extractWorkspaceCwdFromUris(metaSummary.WorkspaceURIs);
         const appMtimeMs = getDbMtimeMs(desktopDataDir, c.id);
         const cliMtimeMs = getDbMtimeMs(cliDataDir, c.id);
+        if (!includeInternal && !cliMtimeMs && !appMtimeMs) continue;
         byId.set(c.id, Object.assign({}, c, {
           source: 'cli',
           title: cleanTitle,
@@ -1470,6 +1637,8 @@ function createAntigravityAdapter(options) {
           tags: [],
           projectId: matchedProj ? matchedProj.id : '',
           projectName: matchedProj ? matchedProj.name : '',
+          cwd: wsUriCwd || (matchedProj ? matchedProj.cwd : ''),
+          isInternal,
           modifiedMs: cliMtimeMs || Date.parse(c.modified) || 0,
           hasTranscript,
           hasDesktopOrigin: appMtimeMs > 0,
@@ -1614,8 +1783,14 @@ function createAntigravityAdapter(options) {
       const raw = fs.readFileSync(sessionsFile, 'utf8');
       const arr = JSON.parse(raw);
       if (!Array.isArray(arr)) return;
+      const metaMap = readCliMetadataCache();
+      let skippedInternal = 0;
       for (const item of arr) {
         if (!item || !item.id || !item.cwd) continue;
+        if (isSessionInternalGhost(item, metaMap)) {
+          skippedInternal++;
+          continue;
+        }
         const s = {
           id: String(item.id),
           projectId: String(item.projectId || ''),
@@ -1644,6 +1819,10 @@ function createAntigravityAdapter(options) {
           currentAssistantMsg: null,
         };
         sessions.set(s.id, s);
+      }
+      if (skippedInternal > 0) {
+        log('[ag] purged ' + skippedInternal + ' internal/orphan ghost sessions on startup');
+        persistSessions();
       }
       log('[ag] restored ' + sessions.size + ' adapter sessions');
     } catch (e) {
@@ -1707,6 +1886,26 @@ function createAntigravityAdapter(options) {
       desktopNewer = hasDesktopOrigin && appMt > cliMt + 2000;
     }
     const syncFile = getSyncFileForSession(s);
+    let lastAssistant = null;
+    if (Array.isArray(s.messages)) {
+      for (let i = s.messages.length - 1; i >= 0; i--) {
+        if (s.messages[i] && s.messages[i].role === 'assistant') {
+          lastAssistant = s.messages[i];
+          break;
+        }
+      }
+    }
+    const lastTurnStatus = lastAssistant ? String(lastAssistant.status || '') : '';
+    const lastTurnError = (lastAssistant && lastAssistant.error) ? String(lastAssistant.error).slice(0, 140) : '';
+    const lastTurnTs = lastAssistant ? (Number(lastAssistant.ts) || 0) : 0;
+    const hasError = Boolean(
+      s.status !== 'running' &&
+      (s.status === 'error' ||
+        Boolean(lastTurnError) ||
+        lastTurnStatus === 'ERROR' ||
+        lastTurnStatus === 'INTERRUPTED' ||
+        lastTurnStatus === 'CANCELED')
+    );
     return {
       id: s.id,
       projectId: s.projectId,
@@ -1724,6 +1923,10 @@ function createAntigravityAdapter(options) {
       mode: s.mode,
       permissionMode: s.permissionMode,
       status: s.status,
+      hasError,
+      lastTurnStatus,
+      lastTurnError,
+      lastTurnTs,
       processActive: s.processActive,
       createdAt: s.createdAt,
       updatedAt: s.updatedAt,
@@ -3312,13 +3515,38 @@ ${cards}
         return true;
       }
 
+      if (p === '/ag/api/conversations/hide' && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const body = await readJsonBody(req);
+        const result = setConversationHidden(body && body.conversationId, body && body.hidden);
+        sendJson(res, 200, Object.assign({ ok: true }, result));
+        return true;
+      }
+
       if (p === '/ag/api/conversations' && req.method === 'GET') {
         res.__tag = 'ag-api';
-        const cliConversations = await listCliConversations();
-        const desktopConversations = listDesktopConversations();
-        const adapterSessions = Array.from(sessions.values())
-          .sort((a, b) => b.updatedAt - a.updatedAt)
-          .map(serializeSessionSummary);
+        const includeInternal = u.searchParams.get('includeInternal') === '1' || u.searchParams.get('includeInternal') === 'true';
+        const metaMap = readCliMetadataCache();
+        const hiddenSet = getHiddenConversationSet();
+        const markOrFilter = (list, getCid) => {
+          const out = [];
+          for (const item of list) {
+            const cid = getCid(item);
+            const isHidden = Boolean(cid && hiddenSet.has(cid));
+            if (!includeInternal && isHidden) continue;
+            out.push(isHidden ? Object.assign({}, item, { isHidden: true }) : item);
+          }
+          return out;
+        };
+        const cliConversations = markOrFilter(await listCliConversations({ includeInternal }), (c) => c.id);
+        const desktopConversations = markOrFilter(listDesktopConversations({ includeInternal }), (c) => c.id);
+        const adapterSessions = markOrFilter(
+          Array.from(sessions.values())
+            .filter((s) => includeInternal || !isSessionInternalGhost(s, metaMap))
+            .sort((a, b) => b.updatedAt - a.updatedAt)
+            .map(serializeSessionSummary),
+          (s) => s.conversationId || s.id
+        );
         const wsBundle = buildWorkspacesList();
         sendJson(res, 200, {
           sessions: adapterSessions,
@@ -3326,6 +3554,8 @@ ${cards}
           cliConversations,
           workspaces: wsBundle.workspaces,
           defaultWorkspaceId: wsBundle.defaultWorkspaceId,
+          includeInternal,
+          hiddenCount: hiddenSet.size,
           // 兼容旧字段名
           savedConversations: cliConversations,
         });
@@ -3549,6 +3779,8 @@ ${cards}
 
         if (action === 'events' && req.method === 'GET') {
           res.__tag = 'ag-sse';
+          if (req.socket && typeof req.socket.setTimeout === 'function') req.socket.setTimeout(0);
+          if (typeof res.setTimeout === 'function') res.setTimeout(0);
           ensureLatestHistoryLoaded(s);
           const rawLimit = u.searchParams.get('limit');
           const snapPayload = u.searchParams.get('full') === '1'
