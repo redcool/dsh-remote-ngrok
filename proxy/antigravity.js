@@ -12,6 +12,7 @@ const fsExplorer = require('./fs-explorer');
 const autoDriverMod = require('./auto-driver');
 const memoryArchiveMod = require('./memory-archive');
 const htmlTemplates = require('./templates/html-templates');
+const retryPolicy = require('./retry-policy');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const CONFIG_FILE = path.join(ROOT_DIR, 'config.json');
@@ -786,6 +787,146 @@ function createAntigravityAdapter(options) {
   let cachedUiHtml = null;
   let cachedUiMtime = -1;
   let cachedUiBundle = null;
+  let cachedCliConvList = null;
+  let cachedCliConvListAt = 0;
+  let cachedCliConvListInflight = null;
+  const CLI_LIST_CACHE_TTL_MS = opts.cliListCacheTtlMs != null ? Number(opts.cliListCacheTtlMs) : 20000;
+  let persistTimer = null;
+  let persistInFlight = false;
+  let persistDirty = false;
+  const disableAutoRetry = Boolean(opts.disableAutoRetry);
+  const autoRetryMaxRetries = opts.autoRetryMaxRetries != null ? Number(opts.autoRetryMaxRetries) : retryPolicy.DEFAULT_MAX_RETRIES;
+  const autoRetryDelaysMs = Array.isArray(opts.autoRetryDelaysMs) && opts.autoRetryDelaysMs.length
+    ? opts.autoRetryDelaysMs
+    : retryPolicy.DEFAULT_RETRY_DELAYS_MS;
+
+  function isSessionManagedByAutoDriver(sid) {
+    if (!sid) return false;
+    try {
+      const checkSlot = (drv) => {
+        if (!drv || typeof drv.getStatus !== 'function') return false;
+        const st = drv.getStatus().state;
+        if (!st || st.status !== 'RUNNING' || !Array.isArray(st.activeDispatches)) return false;
+        return st.activeDispatches.some((d) => d && d.sessionId === sid);
+      };
+      if (typeof autoDriver !== 'undefined' && checkSlot(autoDriver)) return true;
+      if (typeof projectDriverSlots !== 'undefined') {
+        for (const drv of projectDriverSlots.values()) {
+          if (checkSlot(drv)) return true;
+        }
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function ensureRetryState(s) {
+    if (!s._retryState) {
+      s._retryState = { failures: [], timer: null, nextRetryAt: 0, pendingAttempt: 0 };
+    }
+    return s._retryState;
+  }
+
+  function cancelPendingAutoRetry(s, resetFailures) {
+    if (!s || !s._retryState) return false;
+    const hadTimer = Boolean(s._retryState.timer);
+    if (s._retryState.timer) {
+      clearTimeout(s._retryState.timer);
+      s._retryState.timer = null;
+    }
+    s._retryState.nextRetryAt = 0;
+    s._retryState.pendingAttempt = 0;
+    if (resetFailures) {
+      s._retryState.failures = [];
+    }
+    return hadTimer;
+  }
+
+  function maybeScheduleDirectAutoRetry(s, rawErrorText, ctx) {
+    if (!s || disableAutoRetry || autoRetryMaxRetries <= 0) return null;
+    if (!s._hasUserTurn || s._userCanceled) return null;
+    if (isSessionManagedByAutoDriver(s.id)) return null;
+    const rs = ensureRetryState(s);
+    if (rs.timer) return null;
+    const cls = retryPolicy.classifyFailureReason(rawErrorText || s._lastStderr || '', ctx || {});
+    const decision = retryPolicy.evaluateRetryDecision(rs.failures, cls, {
+      maxRetries: autoRetryMaxRetries,
+      delaysMs: autoRetryDelaysMs,
+    });
+    rs.failures = decision.history;
+
+    if (!decision.shouldRetry) {
+      if (decision.giveUpKind === 'SAME_REASON_EXHAUSTED' || decision.giveUpKind === 'MAX_RETRIES_EXHAUSTED' || decision.giveUpKind === 'NON_RETRYABLE') {
+        if (decision.giveUpKind !== 'NON_RETRYABLE' || rs.failures.length > 1) {
+          const stopMsg = {
+            id: 'm_' + crypto.randomBytes(6).toString('hex'),
+            role: 'system',
+            text: '🛑 ' + decision.summary,
+            ts: Date.now(),
+          };
+          appendMessage(s, stopMsg);
+          broadcast(s, 'status', {
+            status: s.status,
+            processActive: false,
+            autoRetry: { pending: false, exhausted: true, giveUpKind: decision.giveUpKind, reasonCode: cls.code },
+            message: stopMsg,
+            session: serializeSessionSummary(s),
+          });
+          persistSessions();
+        }
+      }
+      cancelPendingAutoRetry(s, true);
+      return decision;
+    }
+
+    rs.pendingAttempt = decision.retryAttempt;
+    rs.nextRetryAt = Date.now() + decision.delayMs;
+    const delaySec = Math.max(1, Math.round(decision.delayMs / 1000));
+    const noticeMsg = {
+      id: 'm_' + crypto.randomBytes(6).toString('hex'),
+      role: 'system',
+      text: '⏳ ' + decision.summary + '（等待 ' + delaySec + 's · 点击「停止」或发新消息可取消）',
+      ts: Date.now(),
+    };
+    appendMessage(s, noticeMsg);
+    broadcast(s, 'status', {
+      status: s.status,
+      processActive: false,
+      autoRetry: {
+        pending: true,
+        attempt: decision.retryAttempt,
+        maxRetries: decision.maxRetries,
+        delayMs: decision.delayMs,
+        nextRetryAt: rs.nextRetryAt,
+        reasonCode: cls.code,
+        reasonLabel: cls.label,
+      },
+      message: noticeMsg,
+      session: serializeSessionSummary(s),
+    });
+    persistSessions();
+
+    rs.timer = setTimeout(() => {
+      rs.timer = null;
+      rs.nextRetryAt = 0;
+      if (!sessions.has(s.id) || s.status === 'running' || s._userCanceled || isSessionManagedByAutoDriver(s.id)) {
+        return;
+      }
+      const resumePrompt = retryPolicy.buildRetryResumePrompt({
+        retryAttempt: decision.retryAttempt,
+        maxRetries: decision.maxRetries,
+        classification: decision.classification,
+        sameReasonCount: decision.sameReasonCount,
+      });
+      try {
+        log('[ag] auto-retry #' + decision.retryAttempt + '/' + decision.maxRetries + ' [' + s.id + '] reason=' + cls.code);
+        sendUserMessage(s, resumePrompt, { isAutoRetry: true });
+      } catch (retryErr) {
+        log('[ag] auto-retry dispatch error [' + s.id + ']: ' + (retryErr && retryErr.message));
+      }
+    }, decision.delayMs);
+    if (rs.timer && typeof rs.timer.unref === 'function') rs.timer.unref();
+    return decision;
+  }
 
   function loadConfig() {
     try {
@@ -1648,8 +1789,25 @@ function createAntigravityAdapter(options) {
     for (const item of diskList) byId.set(item.id, item);
 
     try {
-      const r = await execAgy(['conversations', 'list', '--limit', '50'], 10000);
-      for (const c of parseConversationsOutput(r.stdout)) {
+      let cliRows = null;
+      if (CLI_LIST_CACHE_TTL_MS > 0 && cachedCliConvList && Date.now() - cachedCliConvListAt < CLI_LIST_CACHE_TTL_MS) {
+        cliRows = cachedCliConvList;
+      } else {
+        if (!cachedCliConvListInflight) {
+          cachedCliConvListInflight = execAgy(['conversations', 'list', '--limit', '50'], 10000)
+            .then((r) => {
+              const parsed = parseConversationsOutput(r.stdout);
+              cachedCliConvList = parsed;
+              cachedCliConvListAt = Date.now();
+              return parsed;
+            })
+            .finally(() => {
+              cachedCliConvListInflight = null;
+            });
+        }
+        cliRows = await cachedCliConvListInflight;
+      }
+      for (const c of cliRows) {
         const metaEntry = metaMap[c.id] || null;
         const metaSummary = (metaEntry && metaEntry.summary) || {};
         const flaggedInternal = Boolean((metaEntry && metaEntry.is_internal === true) || metaSummary.Internal === true);
@@ -1748,9 +1906,25 @@ function createAntigravityAdapter(options) {
     return { imported: true, alreadyExists: false };
   }
 
-  function hydrateSessionFromTranscript(s, preferredSource) {
+  function getTranscriptFingerprint(convId) {
+    if (!convId || !UUID_RE.test(convId)) return '';
+    const cliTp = getTranscriptPaths(cliDataDir, convId);
+    const appTp = getTranscriptPaths(desktopDataDir, convId);
+    const parts = [];
+    for (const fp of [cliTp.compact, cliTp.full, appTp.compact, appTp.full]) {
+      try {
+        const st = fs.statSync(fp);
+        parts.push(Math.floor(st.mtimeMs) + ':' + st.size);
+      } catch (e) {
+        parts.push('0:0');
+      }
+    }
+    return parts.join('|');
+  }
+
+  function hydrateSessionFromTranscript(s, preferredSource, preloaded) {
     if (!s.conversationId || !UUID_RE.test(s.conversationId)) return false;
-    const loaded = loadTranscriptMessages(s.conversationId, preferredSource, DEFAULT_HISTORY_LIMIT);
+    const loaded = preloaded || loadTranscriptMessages(s.conversationId, preferredSource, DEFAULT_HISTORY_LIMIT);
     if (!loaded.messages.length) return false;
     const msgs = [];
     if (loaded.truncatedCount > 0) {
@@ -1776,12 +1950,20 @@ function createAntigravityAdapter(options) {
     });
     s.messages = msgs.slice(-MAX_MESSAGES_PER_SESSION);
     s.historyLoaded = true;
+    if (!preferredSource || preferredSource === 'merged') {
+      s._transcriptFingerprint = getTranscriptFingerprint(s.conversationId);
+    }
     return true;
   }
 
   function ensureLatestHistoryLoaded(s) {
     if (!s || !s.conversationId || !UUID_RE.test(s.conversationId) || s.status === 'running') return false;
+    const fp = getTranscriptFingerprint(s.conversationId);
+    if (fp && s._transcriptFingerprint === fp && Array.isArray(s.messages) && s.messages.length > 0) {
+      return false;
+    }
     const loaded = loadTranscriptMessages(s.conversationId, 'merged', DEFAULT_HISTORY_LIMIT);
+    s._transcriptFingerprint = fp;
     const diskMsgs = loaded.messages.filter((m) => m.role !== 'system');
     const memMsgs = (s.messages || []).filter((m) => m.role !== 'system');
     // 若磁盘消息更多，或内存消息尚未按时间有序排列（旧版拼接顺序），自动按时间戳重排恢复
@@ -1793,30 +1975,74 @@ function createAntigravityAdapter(options) {
       }
     }
     if (diskMsgs.length > memMsgs.length || (outOfOrder && diskMsgs.length >= memMsgs.length)) {
-      hydrateSessionFromTranscript(s, 'merged');
+      hydrateSessionFromTranscript(s, 'merged', loaded);
       persistSessions();
       return true;
     }
     return false;
   }
 
-  function persistSessions() {
-    if (opts.disablePersistence) return;
+  function buildPersistedSessionsJson() {
+    const list = Array.from(sessions.values())
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, MAX_SESSIONS)
+      .map((s) => {
+        const obj = serializeSession(s);
+        if (Array.isArray(obj.messages) && obj.messages.length > MAX_PERSISTED_MESSAGES) {
+          obj.messages = obj.messages.slice(-MAX_PERSISTED_MESSAGES);
+        }
+        return obj;
+      });
+    return JSON.stringify(list);
+  }
+
+  function flushPersistAsync() {
+    if (opts.disablePersistence || persistInFlight) return;
+    persistInFlight = true;
+    persistDirty = false;
+    let payload = '';
     try {
-      const list = Array.from(sessions.values())
-        .sort((a, b) => b.updatedAt - a.updatedAt)
-        .slice(0, MAX_SESSIONS)
-        .map((s) => {
-          const obj = serializeSession(s);
-          if (Array.isArray(obj.messages) && obj.messages.length > MAX_PERSISTED_MESSAGES) {
-            obj.messages = obj.messages.slice(-MAX_PERSISTED_MESSAGES);
-          }
-          return obj;
-        });
-      fs.writeFileSync(sessionsFile, JSON.stringify(list, null, 2), 'utf8');
+      payload = buildPersistedSessionsJson();
     } catch (e) {
-      log('[ag] persistSessions error: ' + e.message);
+      persistInFlight = false;
+      log('[ag] persistSessions serialize error: ' + e.message);
+      return;
     }
+    fs.promises.writeFile(sessionsFile, payload, 'utf8')
+      .catch((e) => {
+        log('[ag] persistSessions error: ' + (e && e.message));
+      })
+      .finally(() => {
+        persistInFlight = false;
+        if (persistDirty) {
+          persistDirty = false;
+          flushPersistAsync();
+        }
+      });
+  }
+
+  function persistSessions(immediate) {
+    if (opts.disablePersistence) return;
+    if (immediate) {
+      if (persistTimer) {
+        clearTimeout(persistTimer);
+        persistTimer = null;
+      }
+      persistDirty = false;
+      try {
+        fs.writeFileSync(sessionsFile, buildPersistedSessionsJson(), 'utf8');
+      } catch (e) {
+        log('[ag] persistSessions error: ' + e.message);
+      }
+      return;
+    }
+    persistDirty = true;
+    if (persistTimer) return;
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      flushPersistAsync();
+    }, 250);
+    if (persistTimer && typeof persistTimer.unref === 'function') persistTimer.unref();
   }
 
   function loadPersistedSessions() {
@@ -1865,7 +2091,7 @@ function createAntigravityAdapter(options) {
       }
       if (skippedInternal > 0) {
         log('[ag] purged ' + skippedInternal + ' internal/orphan ghost sessions on startup');
-        persistSessions();
+        persistSessions(true);
       }
       log('[ag] restored ' + sessions.size + ' adapter sessions');
     } catch (e) {
@@ -1979,11 +2205,43 @@ function createAntigravityAdapter(options) {
     };
   }
 
-  function serializeSession(s) {
+  function summarizeToolsForWire(tools) {
+    if (!Array.isArray(tools) || tools.length === 0) return null;
+    let runningName = '';
+    let permBlocked = false;
+    for (let i = 0; i < tools.length; i++) {
+      const t = tools[i];
+      if (!t || typeof t !== 'object') continue;
+      const st = String(t.state || '').toUpperCase();
+      if (st && st !== 'DONE' && st !== 'INTERRUPTED' && st !== 'CANCELED' && !t.error) {
+        runningName = String(t.name || '');
+      }
+      if (!permBlocked && t.error) {
+        const errText = typeof t.error === 'string' ? t.error : JSON.stringify(t.error);
+        if (errText && errText.indexOf('permission check failed') >= 0) permBlocked = true;
+      }
+    }
+    return {
+      count: tools.length,
+      runningName,
+      permBlocked,
+    };
+  }
+
+  function compactMessageForWire(m) {
+    if (!m || typeof m !== 'object' || m.role !== 'assistant') return m;
+    const summary = m.toolSummary || summarizeToolsForWire(m.tools);
+    const out = Object.assign({}, m, { tools: [] });
+    if (summary) out.toolSummary = summary;
+    return out;
+  }
+
+  function serializeSession(s, serOpts) {
+    const compactTools = Boolean(serOpts && serOpts.compactTools);
     return Object.assign(serializeSessionSummary(s), {
       historyLoaded: Boolean(s.historyLoaded),
       cliEnvHintSent: Boolean(s.cliEnvHintSent),
-      messages: s.messages,
+      messages: compactTools ? s.messages.map(compactMessageForWire) : s.messages,
       totalMessages: s.messages.length,
       windowStart: 0,
       windowEnd: s.messages.length,
@@ -1992,12 +2250,13 @@ function createAntigravityAdapter(options) {
     });
   }
 
-  function serializeSessionWindow(s, windowLimit) {
+  function serializeSessionWindow(s, windowLimit, serOpts) {
+    const compactTools = Boolean(serOpts && serOpts.compactTools);
     const sliced = sliceSessionMessages(s.messages, { limit: windowLimit || DEFAULT_WINDOW_LIMIT });
     return Object.assign(serializeSessionSummary(s), {
       historyLoaded: Boolean(s.historyLoaded),
       cliEnvHintSent: Boolean(s.cliEnvHintSent),
-      messages: sliced.messages,
+      messages: compactTools ? sliced.messages.map(compactMessageForWire) : sliced.messages,
       totalMessages: sliced.totalMessages,
       windowStart: sliced.windowStart,
       windowEnd: sliced.windowEnd,
@@ -2163,6 +2422,11 @@ function createAntigravityAdapter(options) {
         session: serializeSessionSummary(s),
       });
       persistSessions();
+      if (msg.status === 'ERROR') {
+        maybeScheduleDirectAutoRetry(s, msg.error || s._lastStderr, { exitCode: null });
+      } else {
+        cancelPendingAutoRetry(s, true);
+      }
     }
   }
 
@@ -2217,6 +2481,7 @@ function createAntigravityAdapter(options) {
     proc.stderr.on('data', (chunk) => {
       const text = String(chunk || '').trim();
       if (!text) return;
+      s._lastStderr = truncateStr((s._lastStderr ? (s._lastStderr + '\n') : '') + text, 1000);
       log('[ag] stderr [' + s.id + ']: ' + text.slice(0, 300));
       broadcast(s, 'stderr', { text: truncateStr(text, 1500), ts: Date.now() });
     });
@@ -2236,6 +2501,7 @@ function createAntigravityAdapter(options) {
       s.currentAssistantMsg = null;
       broadcast(s, 'status', { status: s.status, processActive: false, error: err.message, message: sysMsg });
       persistSessions();
+      maybeScheduleDirectAutoRetry(s, err && err.message, { exitCode: -1 });
     });
 
     proc.on('close', (code, signal) => {
@@ -2248,8 +2514,9 @@ function createAntigravityAdapter(options) {
       }
       s.processActive = false;
       if (s.proc === proc) s.proc = null;
+      const wasRunning = s.status === 'running';
       let closedAssistantMsg = null;
-      if (s.status === 'running') {
+      if (wasRunning) {
         if (s.currentAssistantMsg) {
           closedAssistantMsg = s.currentAssistantMsg;
           closedAssistantMsg.status = code === 0 ? 'DONE' : 'INTERRUPTED';
@@ -2264,7 +2531,9 @@ function createAntigravityAdapter(options) {
             });
           }
           if (code && code !== 0 && !closedAssistantMsg.error) {
-            closedAssistantMsg.error = '进程退出（code=' + code + (signal ? ', signal=' + signal : '') + '）';
+            closedAssistantMsg.error = s._lastStderr
+              ? ('进程退出（code=' + code + '）：' + truncateStr(s._lastStderr, 240))
+              : ('进程退出（code=' + code + (signal ? ', signal=' + signal : '') + '）');
           }
           s.currentAssistantMsg = null;
         }
@@ -2279,6 +2548,9 @@ function createAntigravityAdapter(options) {
         session: serializeSessionSummary(s),
       });
       persistSessions();
+      if (wasRunning && code && code !== 0 && !s._userCanceled) {
+        maybeScheduleDirectAutoRetry(s, (closedAssistantMsg && closedAssistantMsg.error) || s._lastStderr || ('进程退出 code=' + code), { exitCode: code });
+      }
     });
 
     broadcast(s, 'status', {
@@ -2548,12 +2820,27 @@ function createAntigravityAdapter(options) {
         const busSummary = bus.listAllTickets(subInboxDir);
 
         let slotState = null;
-        if (projectDriverSlots.has(sb.project)) {
-          slotState = projectDriverSlots.get(sb.project).getStatus().state;
+        const liveSlot = projectDriverSlots.get(sb.project) || null;
+        if (liveSlot) {
+          slotState = liveSlot.getStatus().state;
         } else {
           try {
             const sf = path.join(subInboxDir, 'auto-driver-state.json');
-            if (fs.existsSync(sf)) slotState = JSON.parse(fs.readFileSync(sf, 'utf8'));
+            if (fs.existsSync(sf)) {
+              const diskState = JSON.parse(fs.readFileSync(sf, 'utf8'));
+              // 服务重启后内存无活跃槽位时，自动将磁盘残留的 RUNNING 修正为安全暂停，避免项目长期误报「工作中」
+              if (diskState && diskState.status === 'RUNNING') {
+                diskState.status = 'STOPPED_BY_HUMAN';
+                diskState.stoppedAt = Date.now();
+                diskState.updatedAt = diskState.stoppedAt;
+                diskState.stopReason = '服务重启，已自动安全暂停，等待 PM 或人类按需重新启动';
+                diskState.activeDispatches = [];
+                try {
+                  fs.writeFileSync(sf, JSON.stringify(diskState, null, 2), 'utf8');
+                } catch (e) {}
+              }
+              slotState = diskState;
+            }
           } catch (e) {}
         }
 
@@ -2600,11 +2887,11 @@ function createAntigravityAdapter(options) {
           };
         });
 
-        const slotRunning = Boolean(slotState && slotState.status === 'RUNNING');
+        const slotRunning = Boolean(liveSlot && slotState && slotState.status === 'RUNNING');
         const openTickets = ((busSummary.counts && busSummary.counts.PENDING) || 0) + ((busSummary.counts && busSummary.counts.DISPATCHED) || 0);
-        const moState = (runningCount > 0 || slotRunning)
+        const moState = runningCount > 0
           ? 'running'
-          : ((activeCount > 0 || openTickets > 0) ? 'active' : 'dormant');
+          : ((activeCount > 0 || openTickets > 0 || slotRunning) ? 'active' : 'dormant');
 
         subprojects.push({
           id: sb.project,
@@ -2775,12 +3062,19 @@ function createAntigravityAdapter(options) {
     return s;
   }
 
-  function sendUserMessage(s, text) {
+  function sendUserMessage(s, text, sendOpts) {
     const prompt = String(text || '').trim();
     if (!prompt) throw new Error('消息不能为空');
     if (s.status === 'running') {
       throw new Error('当前回合仍在执行中，请等待完成或先点击停止');
     }
+    const isAutoRetry = Boolean(sendOpts && sendOpts.isAutoRetry);
+    if (!isAutoRetry) {
+      cancelPendingAutoRetry(s, true);
+    }
+    s._userCanceled = false;
+    s._lastStderr = '';
+    s._hasUserTurn = true;
     const proc = ensureProcess(s);
     const userMsg = {
       id: 'm_' + crypto.randomBytes(6).toString('hex'),
@@ -4050,7 +4344,17 @@ function createAntigravityAdapter(options) {
         if (body && typeof body.initialPrompt === 'string' && body.initialPrompt.trim()) {
           sendUserMessage(s, body.initialPrompt);
         }
-        sendJson(res, 201, { session: serializeSession(s) });
+        const compactTools = Boolean(body && body.compactTools);
+        const winLim = body && body.windowLimit ? Number(body.windowLimit) : 0;
+        const payload = {
+          session: winLim > 0
+            ? serializeSessionWindow(s, winLim, { compactTools })
+            : serializeSession(s, { compactTools }),
+        };
+        if (body && body.withOutline) {
+          payload.outline = buildSessionOutline(s.messages);
+        }
+        sendJson(res, 201, payload);
         return true;
       }
 
@@ -4187,20 +4491,28 @@ function createAntigravityAdapter(options) {
           res.__tag = 'ag-api';
           ensureLatestHistoryLoaded(s);
           const rawLimit = u.searchParams.get('limit');
-          const sessionObj = rawLimit ? serializeSessionWindow(s, rawLimit) : serializeSession(s);
-          sendJson(res, 200, { session: sessionObj });
+          const compactTools = u.searchParams.get('compactTools') === '1' || u.searchParams.get('compactTools') === 'true';
+          const withOutline = u.searchParams.get('withOutline') === '1' || u.searchParams.get('withOutline') === 'true';
+          const sessionObj = rawLimit
+            ? serializeSessionWindow(s, rawLimit, { compactTools })
+            : serializeSession(s, { compactTools });
+          const payload = { session: sessionObj };
+          if (withOutline) payload.outline = buildSessionOutline(s.messages);
+          sendJson(res, 200, payload);
           return true;
         }
 
         if (action === 'messages' && req.method === 'GET') {
           res.__tag = 'ag-api';
           ensureLatestHistoryLoaded(s);
+          const compactTools = u.searchParams.get('compactTools') === '1' || u.searchParams.get('compactTools') === 'true';
           const sliced = sliceSessionMessages(s.messages, {
             before: u.searchParams.get('before'),
             after: u.searchParams.get('after'),
             around: u.searchParams.get('around'),
             limit: u.searchParams.get('limit') || DEFAULT_WINDOW_LIMIT,
           });
+          if (compactTools) sliced.messages = sliced.messages.map(compactMessageForWire);
           sendJson(res, 200, Object.assign({ ok: true, sessionId: s.id }, sliced));
           return true;
         }
@@ -4226,14 +4538,21 @@ function createAntigravityAdapter(options) {
 
         if (!action && req.method === 'DELETE') {
           res.__tag = 'ag-api';
+          const shouldHide = u.searchParams.get('hide') === '1' || u.searchParams.get('hide') === 'true';
+          const convIdToHide = shouldHide && s.conversationId ? s.conversationId : '';
+          s._userCanceled = true;
+          cancelPendingAutoRetry(s, true);
           releaseProcess(s, false);
           for (const client of s.sseClients) {
             try { client.end(); } catch (e) {}
           }
           s.sseClients.clear();
           sessions.delete(sid);
+          if (convIdToHide) {
+            setConversationHidden(convIdToHide, true);
+          }
           persistSessions();
-          sendJson(res, 200, { ok: true });
+          sendJson(res, 200, { ok: true, hidden: Boolean(convIdToHide) });
           return true;
         }
 
@@ -4241,11 +4560,8 @@ function createAntigravityAdapter(options) {
           res.__tag = 'ag-sse';
           if (req.socket && typeof req.socket.setTimeout === 'function') req.socket.setTimeout(0);
           if (typeof res.setTimeout === 'function') res.setTimeout(0);
-          ensureLatestHistoryLoaded(s);
-          const rawLimit = u.searchParams.get('limit');
-          const snapPayload = u.searchParams.get('full') === '1'
-            ? serializeSession(s)
-            : serializeSessionWindow(s, rawLimit || DEFAULT_WINDOW_LIMIT);
+          const skipSnapshot = u.searchParams.get('skipSnapshot') === '1' || u.searchParams.get('skipSnapshot') === 'true';
+          const compactTools = u.searchParams.get('compactTools') === '1' || u.searchParams.get('compactTools') === 'true';
           res.writeHead(200, {
             'Content-Type': 'text/event-stream; charset=utf-8',
             'Cache-Control': 'no-cache, no-transform',
@@ -4253,7 +4569,14 @@ function createAntigravityAdapter(options) {
             'X-Accel-Buffering': 'no',
           });
           res.write('retry: 3000\n\n');
-          res.write('event: snapshot\ndata: ' + JSON.stringify(snapPayload) + '\n\n');
+          if (!skipSnapshot) {
+            ensureLatestHistoryLoaded(s);
+            const rawLimit = u.searchParams.get('limit');
+            const snapPayload = u.searchParams.get('full') === '1'
+              ? serializeSession(s, { compactTools })
+              : serializeSessionWindow(s, rawLimit || DEFAULT_WINDOW_LIMIT, { compactTools });
+            res.write('event: snapshot\ndata: ' + JSON.stringify(snapPayload) + '\n\n');
+          }
           s.sseClients.add(res);
           req.on('close', () => {
             s.sseClients.delete(res);
@@ -4271,6 +4594,8 @@ function createAntigravityAdapter(options) {
 
         if (action === 'cancel' && req.method === 'POST') {
           res.__tag = 'ag-api';
+          s._userCanceled = true;
+          const canceledRetry = cancelPendingAutoRetry(s, true);
           releaseProcess(s, true);
           s.status = 'idle';
           let canceledMsg = null;
@@ -4289,9 +4614,19 @@ function createAntigravityAdapter(options) {
             }
             s.currentAssistantMsg = null;
           }
-          broadcast(s, 'status', { status: 'idle', processActive: false, canceled: true, assistantMessage: canceledMsg, session: serializeSessionSummary(s) });
+          let retryCancelNotice = null;
+          if (canceledRetry) {
+            retryCancelNotice = {
+              id: 'm_' + crypto.randomBytes(6).toString('hex'),
+              role: 'system',
+              text: '⏹ 已手动取消待执行的自动重试。',
+              ts: Date.now(),
+            };
+            appendMessage(s, retryCancelNotice);
+          }
+          broadcast(s, 'status', { status: 'idle', processActive: false, canceled: true, assistantMessage: canceledMsg, message: retryCancelNotice, session: serializeSessionSummary(s) });
           persistSessions();
-          sendJson(res, 200, { ok: true, assistantMessage: canceledMsg, session: serializeSessionSummary(s) });
+          sendJson(res, 200, { ok: true, canceledRetry, assistantMessage: canceledMsg, session: serializeSessionSummary(s) });
           return true;
         }
 
@@ -4303,6 +4638,8 @@ function createAntigravityAdapter(options) {
             sendJson(res, 400, { error: '插话内容不能为空' });
             return true;
           }
+          s._userCanceled = true;
+          cancelPendingAutoRetry(s, true);
           const wasRunning = s.status === 'running' || Boolean(s.proc);
           if (wasRunning) {
             await releaseProcess(s, true);
@@ -4559,9 +4896,10 @@ function createAntigravityAdapter(options) {
     if (reloadTimer) clearInterval(reloadTimer);
     if (reloadSettleTimer) clearTimeout(reloadSettleTimer);
     for (const s of sessions.values()) {
+      cancelPendingAutoRetry(s, true);
       releaseProcess(s, false);
     }
-    persistSessions();
+    persistSessions(true);
   }
 
   return {

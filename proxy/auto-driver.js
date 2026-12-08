@@ -4,13 +4,14 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const bus = require('./bus');
+const retryPolicy = require('./retry-policy');
 
 const DEFAULT_POLL_MS = 12000;
 const DEFAULT_CMD_POLL_MS = 2500;
-const DEFAULT_MAX_RETRIES_PER_TICKET = 2;
-const DEFAULT_MAX_TOTAL_DISPATCHES = 8;
+const DEFAULT_MAX_RETRIES_PER_TICKET = 4; // 首轮 + 最多 3 次渐进退避断点续跑
+const DEFAULT_MAX_TOTAL_DISPATCHES = 10;
 const DEFAULT_MAX_CONCURRENCY = 1;
-const DEFAULT_MAX_CONSECUTIVE_FAILURES = 2;
+const DEFAULT_MAX_CONSECUTIVE_FAILURES = 4;
 
 const ACTIVE_STATES = new Set(['RUNNING']);
 const TERMINAL_STATES = new Set(['IDLE', 'GOAL_SATISFIED', 'PAUSED_WAITING_HUMAN', 'STOPPED_BY_HUMAN', 'FUSE_TRIPPED', 'REDLINE_STOP']);
@@ -198,6 +199,10 @@ function createAutoDriver(deps) {
   let lastReviewHint = '';
   let lastDispatchKind = '';
   let dispatchedWorkerRoles = new Set();
+  const retryDelaysMs = Array.isArray(deps.retryDelaysMs) && deps.retryDelaysMs.length
+    ? deps.retryDelaysMs
+    : retryPolicy.DEFAULT_RETRY_DELAYS_MS;
+  let pendingFatalStop = null;
 
   function isReviewRoleAvailable(roleId) {
     if (!roleId) return false;
@@ -297,6 +302,7 @@ function createAutoDriver(deps) {
         consecutiveFailures: 0,
         pmReviewDispatches: 0,
         ticketAttempts: {},
+        ticketRetryMeta: {},
       },
       activeDispatches: [], // [{ sessionId, roleId, ticketId, cwd, startedAt, kind }]
     };
@@ -474,12 +480,21 @@ function createAutoDriver(deps) {
     ].filter(Boolean).join('\n');
   }
 
-  function buildWorkerBoundedPrompt(ticket) {
+  function buildWorkerBoundedPrompt(ticket, retryMeta) {
     const reviewer = getActiveReviewRoleId();
     const inboxDisplay = brainFolder + '/Agent_Inbox/inbox-' + (ticket.to || ticket.inboxRole) + '.md';
     const reviewInboxDisplay = brainFolder + '/Agent_Inbox/inbox-' + reviewer + '.md';
+    const retryBanner = (retryMeta && retryMeta.lastDecision && retryMeta.lastDecision.retryAttempt > 0)
+      ? (retryPolicy.buildRetryResumePrompt({
+          retryAttempt: retryMeta.lastDecision.retryAttempt,
+          maxRetries: retryMeta.lastDecision.maxRetries,
+          classification: retryMeta.lastDecision.classification,
+          sameReasonCount: retryMeta.lastDecision.sameReasonCount,
+          ticketId: ticket.id,
+        }) + '\n\n')
+      : '';
     return [
-      bus.buildDispatchPrompt(ticket, inboxDisplay, brainFolder),
+      retryBanner + bus.buildDispatchPrompt(ticket, inboxDisplay, brainFolder),
       '',
       '【有界自治模式附加约束】',
       '- 本任务由「有界自治驱动器」自动唤醒（驱动 ID：`' + state.runId + '` · 槽位：`' + slotId + '` · 验收执行角色：`' + reviewer + '`）。',
@@ -587,10 +602,26 @@ function createAutoDriver(deps) {
     return true;
   }
 
+  function extractSessionFailureDetail(sess) {
+    if (!sess) return '';
+    if (sess._lastStderr && String(sess._lastStderr).trim()) return String(sess._lastStderr).trim();
+    if (sess.lastTurnError && String(sess.lastTurnError).trim()) return String(sess.lastTurnError).trim();
+    if (Array.isArray(sess.messages)) {
+      for (let i = sess.messages.length - 1; i >= 0; i--) {
+        const m = sess.messages[i];
+        if (m && m.role === 'assistant' && m.error) return String(m.error);
+      }
+    }
+    return '';
+  }
+
   function reconcileActiveDispatches(allTickets) {
     if (!state.activeDispatches.length) return;
     const byId = new Map();
     for (const t of allTickets) byId.set(t.id, t);
+    if (!state.counters.ticketRetryMeta || typeof state.counters.ticketRetryMeta !== 'object') {
+      state.counters.ticketRetryMeta = {};
+    }
 
     const stillActive = [];
     for (const item of state.activeDispatches) {
@@ -608,6 +639,7 @@ function createAutoDriver(deps) {
         const done = Boolean(ticket && ticket.status === 'DONE');
         if (done) {
           state.counters.consecutiveFailures = 0;
+          if (item.ticketId) delete state.counters.ticketRetryMeta[item.ticketId];
           needsPmReview = true;
           lastReviewHint = '角色 ' + item.roleId + ' 已完成工单 ' + item.ticketId + '（[DONE]），请立刻验收并决定下一波动作';
           appendAudit('WORKER_DONE', {
@@ -618,13 +650,76 @@ function createAutoDriver(deps) {
           });
         } else if (sessError || (ticket && ticket.status === 'DISPATCHED')) {
           state.counters.consecutiveFailures = (state.counters.consecutiveFailures || 0) + 1;
+          const rawErr = extractSessionFailureDetail(sess);
+          const cls = retryPolicy.classifyFailureReason(rawErr, { incomplete: !sessError });
+          const prevMeta = (item.ticketId && state.counters.ticketRetryMeta[item.ticketId]) || { failures: [] };
+          const maxRetriesAllowed = Math.max(0, (state.limits.maxRetriesPerTicket || DEFAULT_MAX_RETRIES_PER_TICKET) - 1);
+          const decision = retryPolicy.evaluateRetryDecision(prevMeta.failures, cls, {
+            maxRetries: maxRetriesAllowed,
+            delaysMs: retryDelaysMs,
+            now: nowFn(),
+          });
+          if (item.ticketId) {
+            state.counters.ticketRetryMeta[item.ticketId] = {
+              failures: decision.history,
+              nextRetryAt: decision.shouldRetry ? (nowFn() + decision.delayMs) : 0,
+              lastDecision: {
+                shouldRetry: decision.shouldRetry,
+                giveUpKind: decision.giveUpKind,
+                retryAttempt: decision.retryAttempt,
+                maxRetries: decision.maxRetries,
+                delayMs: decision.delayMs,
+                sameReasonCount: decision.sameReasonCount,
+                classification: decision.classification,
+                summary: decision.summary,
+              },
+            };
+          }
           appendAudit('WORKER_INCOMPLETE', {
             role: item.roleId,
             ticketId: item.ticketId,
             durationMs,
             status: sessError ? 'ERROR' : 'STILL_DISPATCHED',
-            reason: sessError ? '会话执行报错' : '会话结束但工单仍为 DISPATCHED',
+            reasonCode: cls.code,
+            reasonLabel: cls.label,
+            reason: cls.detail,
           });
+          if (decision.shouldRetry) {
+            appendAudit('WORKER_RETRY_SCHEDULED', {
+              role: item.roleId,
+              ticketId: item.ticketId,
+              retryAttempt: decision.retryAttempt,
+              maxRetries: decision.maxRetries,
+              delayMs: decision.delayMs,
+              reasonCode: cls.code,
+              reasonLabel: cls.label,
+              sameReasonCount: decision.sameReasonCount,
+            });
+          } else {
+            appendAudit('WORKER_RETRY_EXHAUSTED', {
+              role: item.roleId,
+              ticketId: item.ticketId,
+              giveUpKind: decision.giveUpKind,
+              reasonCode: cls.code,
+              reasonLabel: cls.label,
+              sameReasonCount: decision.sameReasonCount,
+              summary: decision.summary,
+            });
+            pendingFatalStop = {
+              reason: '工单 ' + (item.ticketId || item.roleId) + ' ' + decision.summary,
+              notice: '⚠️ 工单 ' + (item.ticketId || item.roleId) + '：' + decision.summary,
+            };
+            if (state.effectiveMode === 'night' && state.nightLogFile) {
+              try {
+                appendNightDecisionRecord(state.nightLogFile, {
+                  ticketId: item.ticketId || '',
+                  problem: '角色 ' + item.roleId + ' 执行异常（' + cls.code + '：' + cls.label + '）',
+                  analysis: decision.summary,
+                  decision: '触发有界自动重试熔断，放弃继续重试，留待晨间人工排查。',
+                });
+              } catch (e) {}
+            }
+          }
         }
       } else {
         const revRole = item.roleId || getActiveReviewRoleId();
@@ -725,6 +820,13 @@ function createAutoDriver(deps) {
       // 2. 结算已结束的运行中会话
       reconcileActiveDispatches(allTickets);
 
+      if (pendingFatalStop) {
+        const fatal = pendingFatalStop;
+        pendingFatalStop = null;
+        transitionStop('FUSE_TRIPPED', fatal.reason, fatal.notice);
+        return state;
+      }
+
       // 结算后再复查一次停机信号
       if (checkExternalStopSignal(allTickets)) {
         return state;
@@ -810,7 +912,9 @@ function createAutoDriver(deps) {
         return state;
       }
 
-      // 7. 派发作用域内的 [DISPATCHED] 执行角色工单（排除 PM / PM_Ops / reviewRoleId 与 DSH FeiTuCart）
+      // 7. 派发作用域内的 [DISPATCHED] 执行角色工单（排除 PM / PM_Ops / reviewRoleId 与 DSH FeiTuCart；处于递增退避冷却期的工单延后派发）
+      const retryMetaMap = (state.counters && state.counters.ticketRetryMeta) || {};
+      const waitingBackoffTickets = [];
       const workerTickets = allTickets.filter((t) => {
         if (t.status !== 'DISPATCHED') return false;
         const roleId = t.to || t.inboxRole;
@@ -820,6 +924,11 @@ function createAutoDriver(deps) {
         if (activeRoles.has(roleId)) return false;
         const attempts = state.counters.ticketAttempts[t.id] || 0;
         if (attempts >= state.limits.maxRetriesPerTicket) return false;
+        const rMeta = retryMetaMap[t.id];
+        if (rMeta && rMeta.nextRetryAt && now < rMeta.nextRetryAt) {
+          waitingBackoffTickets.push(t);
+          return false;
+        }
         const cwdLow = String(projMap.get(roleId).cwd || '').toLowerCase();
         if (cwdLow && activeCwds.has(cwdLow)) return false;
         return true;
@@ -831,8 +940,9 @@ function createAutoDriver(deps) {
       if (workerTickets.length > 0 && state.counters.totalDispatches < state.limits.maxTotalDispatches) {
         const picked = workerTickets[0];
         const roleId = picked.to || picked.inboxRole;
+        const rMeta = retryMetaMap[picked.id] || null;
         try {
-          dispatchNow(roleId, buildWorkerBoundedPrompt(picked), 'worker', picked.id);
+          dispatchNow(roleId, buildWorkerBoundedPrompt(picked, rMeta), 'worker', picked.id);
         } catch (e) {
           state.counters.consecutiveFailures++;
           appendAudit('DISPATCH_ERROR', { role: roleId, ticketId: picked.id, reason: e.message });
@@ -859,8 +969,8 @@ function createAutoDriver(deps) {
         return state;
       }
 
-      // 9. 若仍有活跃子任务在跑，等待下一拍
-      if (state.activeDispatches.length > 0) {
+      // 9. 若仍有活跃子任务在跑，或有工单处于重试递增退避冷却期，等待下一拍
+      if (state.activeDispatches.length > 0 || waitingBackoffTickets.length > 0) {
         persistState();
         return state;
       }
@@ -964,15 +1074,16 @@ function createAutoDriver(deps) {
     state.updatedAt = now;
     state.nightLogFile = resolveNightLogFile(inboxDir, now);
     state.limits = {
-      maxRetriesPerTicket: clampInt(p.maxRetriesPerTicket, DEFAULT_MAX_RETRIES_PER_TICKET, 1, 5),
+      maxRetriesPerTicket: clampInt(p.maxRetriesPerTicket, DEFAULT_MAX_RETRIES_PER_TICKET, 1, 6),
       maxTotalDispatches: clampInt(p.maxTotalDispatches, DEFAULT_MAX_TOTAL_DISPATCHES, 1, 20),
       maxConcurrency: clampInt(p.maxConcurrency, DEFAULT_MAX_CONCURRENCY, 1, 2),
-      maxConsecutiveFailures: clampInt(p.maxConsecutiveFailures, DEFAULT_MAX_CONSECUTIVE_FAILURES, 1, 5),
+      maxConsecutiveFailures: clampInt(p.maxConsecutiveFailures, DEFAULT_MAX_CONSECUTIVE_FAILURES, 1, 6),
       pollIntervalMs: clampInt(p.pollIntervalMs, DEFAULT_POLL_MS, 2000, 60000),
     };
     needsPmReview = false;
     lastReviewHint = '';
     lastDispatchKind = '';
+    pendingFatalStop = null;
     dispatchedWorkerRoles = new Set();
 
     persistState();

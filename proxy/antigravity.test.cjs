@@ -3443,3 +3443,425 @@ test('T-20261208-004: Web AG 前端零 MoE 与子项目小队文案，统一极�
   assert.ok(clientJs.includes(" 个项目）'"), '导入提示应简洁显示「个项目」');
   new Function(clientJs);
 });
+
+test('会话切换性能优化：compactTools+withOutline 单次 Brotli 压缩拉取、skipSnapshot 轻量 SSE、transcript mtime 缓存与前端状态胶囊', async () => {
+  const { Readable } = require('node:stream');
+  const zlib = require('node:zlib');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-fast-switch-'));
+  const projDir = path.join(tmpDir, 'proj');
+  const cliDir = path.join(tmpDir, 'cli');
+  const deskDir = path.join(tmpDir, 'desktop');
+  fs.mkdirSync(projDir, { recursive: true });
+  const convId = '11111111-2222-3333-4444-555555555555';
+  const logDir = path.join(cliDir, 'brain', convId, '.system_generated', 'logs');
+  fs.mkdirSync(logDir, { recursive: true });
+  fs.mkdirSync(path.join(cliDir, 'conversations'), { recursive: true });
+  fs.writeFileSync(path.join(cliDir, 'conversations', convId + '.db'), 'db');
+
+  const hugeArg = 'X'.repeat(1800);
+  const lines = [];
+  for (let i = 0; i < 6; i++) {
+    const ts = new Date(Date.now() - (20 - i) * 1000).toISOString();
+    lines.push(JSON.stringify({ step_index: i * 2 + 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: ts, content: '问题 ' + i }));
+    lines.push(JSON.stringify({
+      step_index: i * 2 + 2,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: ts,
+      content: '回答 ' + i,
+      tool_calls: Array.from({ length: 12 }, (_, k) => ({ name: 'read_file', args: { Path: 'f' + k + '.js', blob: hugeArg } })),
+    }));
+  }
+  const compactPath = path.join(logDir, 'transcript.jsonl');
+  fs.writeFileSync(compactPath, lines.join('\n') + '\n', 'utf8');
+
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      workspaces: [{ id: 'proj', name: 'proj', cwd: projDir }],
+      projects: [{ id: 'proj', name: 'proj', cwd: projDir }],
+    },
+  }));
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    sessionsFile: path.join(tmpDir, 'ag_sessions.json'),
+    cliDataDir: cliDir,
+    desktopDataDir: deskDir,
+    disableReloadWatcher: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    deferAutoDriverFirstTick: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+  });
+
+  async function callApi(method, url, body, headers) {
+    const req = Readable.from(body ? [JSON.stringify(body)] : []);
+    req.method = method;
+    req.url = url;
+    req.headers = headers || {};
+    let status = 0;
+    let resHeaders = {};
+    const chunks = [];
+    await adapter.handleRequest(req, {
+      writeHead(c, h) { status = c; resHeaders = h || {}; },
+      end(b) { if (b) chunks.push(Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8')); },
+    });
+    const rawBuf = Buffer.concat(chunks);
+    const decoded = resHeaders['Content-Encoding'] === 'br'
+      ? zlib.brotliDecompressSync(rawBuf).toString('utf8')
+      : rawBuf.toString('utf8');
+    return { status, headers: resHeaders, rawLen: rawBuf.length, json: JSON.parse(decoded) };
+  }
+
+  // 1. POST /ag/api/sessions 支持 compactTools + windowLimit + withOutline 一次返回
+  const created = await callApi('POST', '/ag/api/sessions', {
+    projectId: 'proj',
+    conversationId: convId,
+    source: 'cli',
+    compactTools: true,
+    windowLimit: 30,
+    withOutline: true,
+  }, { 'accept-encoding': 'br, gzip' });
+  assert.equal(created.status, 201);
+  assert.ok(created.json.session && created.json.session.id);
+  assert.ok(created.json.outline && created.json.outline.turns.length === 6);
+  const aMsg = created.json.session.messages.find((m) => m.role === 'assistant');
+  assert.ok(aMsg);
+  assert.deepEqual(aMsg.tools, []);
+  assert.equal(aMsg.toolSummary.count, 12);
+
+  // 2. GET /ag/api/sessions/:id?limit=30&compactTools=1&withOutline=1 走 Brotli 且体量远小于全量 tools
+  const sid = created.json.session.id;
+  const fullRes = await callApi('GET', `/ag/api/sessions/${sid}?limit=30`, null, {});
+  const compactRes = await callApi('GET', `/ag/api/sessions/${sid}?limit=30&compactTools=1&withOutline=1`, null, { 'accept-encoding': 'br, gzip' });
+  assert.equal(compactRes.status, 200);
+  assert.equal(compactRes.headers['Content-Encoding'], 'br');
+  assert.ok(compactRes.rawLen < fullRes.rawLen * 0.25, `压缩精简包应显著小于原始全量包: ${compactRes.rawLen} vs ${fullRes.rawLen}`);
+  assert.equal(compactRes.json.outline.turns.length, 6);
+
+  // 3. GET /ag/api/sessions/:id/events?skipSnapshot=1 不下发大体积 snapshot
+  const sseChunks = [];
+  const sseReq = Readable.from([]);
+  sseReq.method = 'GET';
+  sseReq.url = `/ag/api/sessions/${sid}/events?skipSnapshot=1`;
+  sseReq.headers = {};
+  sseReq.socket = { setTimeout() {} };
+  await adapter.handleRequest(sseReq, {
+    setTimeout() {},
+    writeHead() {},
+    write(c) { sseChunks.push(String(c)); },
+    end() {},
+  });
+  assert.equal(sseChunks.some((x) => x.includes('event: snapshot')), false);
+  assert.equal(sseChunks.some((x) => x.includes('retry: 3000')), true);
+
+  // 4. 前端使用轻量 tool-status-bar 与 LRU sessionCache，且保持 ES5 兼容
+  const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+  assert.ok(clientJs.includes('tool-status-bar'));
+  assert.ok(clientJs.includes('skipSnapshot=1'));
+  assert.ok(clientJs.includes('compactTools=1&withOutline=1'));
+  assert.ok(clientJs.includes('sessionCache'));
+  assert.equal(/\b(?:const|let)\s+[a-zA-Z_$]/.test(clientJs), false);
+  assert.equal(/=>/.test(clientJs), false);
+  new Function(clientJs);
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('修复项目残留 RUNNING 误报「工作中」、中台去重项目角色及 DELETE ?hide=1 真正隐藏会话', async () => {
+  const { Readable } = require('node:stream');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-fix-slot-hide-'));
+  const studioDir = path.join(tmpDir, 'StudioFix');
+  const cliDir = path.join(tmpDir, 'cli');
+  const deskDir = path.join(tmpDir, 'desktop');
+  const rpgInbox = path.join(studioDir, 'FeiTuGamePrj_rpg', 'SimpleFileBrain', 'Agent_Inbox');
+  fs.mkdirSync(path.join(studioDir, 'SimpleFileBrain', 'Agent_Inbox'), { recursive: true });
+  fs.mkdirSync(rpgInbox, { recursive: true });
+  fs.writeFileSync(
+    path.join(rpgInbox, 'README.md'),
+    '# RPG\n| `QA_FeiTuGamePrj_rpg` | 测试 | Antigravity | `inbox-QA_FeiTuGamePrj_rpg.md` | `Agent同步状态-测试.md` |\n',
+    'utf8'
+  );
+  // 模拟服务重启后磁盘残留的 RUNNING 槽位状态
+  const staleStatePath = path.join(rpgInbox, 'auto-driver-state.json');
+  fs.writeFileSync(staleStatePath, JSON.stringify({
+    runId: 'ad_stale_01',
+    slotId: 'FeiTuGamePrj_rpg',
+    status: 'RUNNING',
+    activeDispatches: [{ sessionId: 'ag_old', roleId: 'QA_FeiTuGamePrj_rpg' }],
+  }), 'utf8');
+
+  // 准备一个带磁盘 .db 的会话用于验证 DELETE ?hide=1 不会反弹复活
+  const convId = '22222222-3333-4444-5555-666666666666';
+  fs.mkdirSync(path.join(cliDir, 'conversations'), { recursive: true });
+  fs.mkdirSync(path.join(cliDir, 'annotations'), { recursive: true });
+  fs.writeFileSync(path.join(cliDir, 'conversations', convId + '.db'), 'db');
+  fs.writeFileSync(path.join(cliDir, 'annotations', convId + '.pbtxt'), 'title: "_QA_FeiTuGamePrj_rpg_"\n');
+
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      inbox_dir: path.join(studioDir, 'SimpleFileBrain', 'Agent_Inbox'),
+      workspaces: [{ id: 'StudioFix', name: 'StudioFix', cwd: studioDir }],
+      projects: [{ id: 'StudioFix', name: 'StudioFix', cwd: studioDir }],
+    },
+  }));
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    sessionsFile: path.join(tmpDir, 'ag_sessions.json'),
+    cliDataDir: cliDir,
+    desktopDataDir: deskDir,
+    execFileFn: (b, a, o, cb) => cb(null, '', ''),
+    disableReloadWatcher: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    deferAutoDriverFirstTick: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+  });
+
+  // 1. 磁盘残留 RUNNING 必须自动修正为 STOPPED_BY_HUMAN，且项目 state 不得误报 running
+  const studios = adapter._internal.discoverFederatedStudios();
+  const sp = studios[0].subprojects[0];
+  assert.equal(sp.slotStatus, 'STOPPED_BY_HUMAN');
+  assert.notEqual(sp.state, 'running');
+  const healedDisk = JSON.parse(fs.readFileSync(staleStatePath, 'utf8'));
+  assert.equal(healedDisk.status, 'STOPPED_BY_HUMAN');
+  assert.deepEqual(healedDisk.activeDispatches, []);
+
+  // 2. DELETE /ag/api/sessions/:id?hide=1 删除内存会话并同步隐藏底层 conversationId，刷新不再复活
+  const s = adapter._internal.createSession({ projectId: 'StudioFix', conversationId: convId, source: 'cli', title: '_QA_FeiTuGamePrj_rpg_' });
+  async function callApi(method, url) {
+    const req = Readable.from([]);
+    req.method = method;
+    req.url = url;
+    req.headers = {};
+    let status = 0;
+    const chunks = [];
+    await adapter.handleRequest(req, {
+      writeHead(c) { status = c; },
+      end(b) { if (b) chunks.push(Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8')); },
+    });
+    return { status, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
+  }
+  const delRes = await callApi('DELETE', `/ag/api/sessions/${s.id}?hide=1`);
+  assert.equal(delRes.status, 200);
+  assert.equal(delRes.json.hidden, true);
+  const convRes = await callApi('GET', '/ag/api/conversations');
+  assert.equal(convRes.json.sessions.some((x) => x.id === s.id), false);
+  assert.equal(convRes.json.cliConversations.some((x) => x.id === convId), false);
+
+  // 3. 前端包含中台去重项目角色逻辑、项目状态不依赖陈旧 slotStatus 且移除带 ?hide=1
+  const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+  assert.ok(clientJs.includes('subRoleProjIds'));
+  assert.equal(clientJs.includes("sp.slotStatus === 'RUNNING'"), false);
+  assert.ok(clientJs.includes("? '?hide=1' : ''"));
+  assert.equal(/\b(?:const|let)\s+[a-zA-Z_$]/.test(clientJs), false);
+  assert.equal(/=>/.test(clientJs), false);
+  new Function(clientJs);
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('有界自动重试策略：根因归类、15s→30s→60s 递增退避、3 次同因彻底放弃（直连对话 + auto-driver）', async () => {
+  const { EventEmitter } = require('node:events');
+  const { PassThrough } = require('node:stream');
+  const retryPolicy = require('./retry-policy');
+  const { createAutoDriver } = require('./auto-driver');
+
+  // 1. 根因归类：硬错误不重试，瞬态错误递增退避并在 3 次同因后放弃
+  assert.equal(retryPolicy.classifyFailureReason('401 Invalid API key').retryable, false);
+  assert.equal(retryPolicy.classifyFailureReason('USER_CANCELED', { canceled: true }).retryable, false);
+  assert.equal(retryPolicy.classifyFailureReason('项目目录不存在：X:\\bad').retryable, false);
+  const netCls = retryPolicy.classifyFailureReason('fetch failed: ECONNRESET');
+  assert.equal(netCls.code, 'NETWORK_ERROR');
+  assert.equal(netCls.retryable, true);
+
+  let hist = [];
+  const d1 = retryPolicy.evaluateRetryDecision(hist, netCls);
+  assert.equal(d1.shouldRetry, true);
+  assert.equal(d1.retryAttempt, 1);
+  assert.equal(d1.delayMs, 15000);
+  hist = d1.history;
+
+  const d2 = retryPolicy.evaluateRetryDecision(hist, netCls);
+  assert.equal(d2.shouldRetry, true);
+  assert.equal(d2.retryAttempt, 2);
+  assert.equal(d2.delayMs, 30000);
+  hist = d2.history;
+
+  const d3 = retryPolicy.evaluateRetryDecision(hist, netCls);
+  assert.equal(d3.shouldRetry, true);
+  assert.equal(d3.retryAttempt, 3);
+  assert.equal(d3.delayMs, 60000);
+  hist = d3.history;
+
+  const d4 = retryPolicy.evaluateRetryDecision(hist, netCls);
+  assert.equal(d4.shouldRetry, false);
+  assert.equal(d4.giveUpKind, 'SAME_REASON_EXHAUSTED');
+  assert.ok(d4.summary.includes('均因同一原因失败'));
+
+  // 2. 直连对话：网络异常自动 3 次递增重试并带断点诊断，第 3 次重试仍同因失败后彻底放弃；401 硬错 0 重试
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-retry-test-'));
+  const projDir = path.join(tmpDir, 'proj');
+  fs.mkdirSync(projDir, { recursive: true });
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: { projects: [{ id: 'Eng', name: '引擎', cwd: projDir }] },
+  }));
+
+  const spawnTimes = [];
+  const sentPrompts = [];
+  let mode = 'net-fail';
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    sessionsFile: path.join(tmpDir, 'ag_sessions.json'),
+    disablePersistence: true,
+    disableReloadWatcher: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    deferAutoDriverFirstTick: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+    autoRetryDelaysMs: [20, 45, 80],
+    spawnFn: () => {
+      spawnTimes.push(Date.now());
+      const p = new EventEmitter();
+      p.stdout = new PassThrough();
+      p.stderr = new PassThrough();
+      p.stdin = new PassThrough();
+      p.stdin.on('data', (buf) => {
+        const line = String(buf).trim();
+        if (!line) return;
+        try {
+          const parsed = JSON.parse(line);
+          sentPrompts.push(parsed.message.content);
+        } catch {}
+        setTimeout(() => {
+          if (mode === 'net-fail') {
+            p.stderr.write('Error: read ECONNRESET socket hang up\n');
+            p.emit('close', 1, null);
+          } else if (mode === 'auth-fail') {
+            p.stderr.write('HTTP 401 Unauthorized: invalid api key\n');
+            p.emit('close', 1, null);
+          }
+        }, 5);
+      });
+      p.kill = () => {};
+      return p;
+    },
+  });
+
+  const s1 = adapter._internal.createSession({ projectId: 'Eng' });
+  adapter._internal.sendUserMessage(s1, '请修复渲染器 Bug');
+  await new Promise((r) => setTimeout(r, 320));
+
+  assert.equal(spawnTimes.length, 4, '应执行 1 次初始 + 3 次重试，绝不超限');
+  assert.equal(sentPrompts.length, 4);
+  assert.ok(sentPrompts[1].includes('第 1/3 次重试') && sentPrompts[1].includes('NETWORK_ERROR'));
+  assert.ok(sentPrompts[2].includes('第 2/3 次重试'));
+  assert.ok(sentPrompts[3].includes('第 3/3 次重试'));
+  const gap1 = spawnTimes[1] - spawnTimes[0];
+  const gap2 = spawnTimes[2] - spawnTimes[1];
+  const gap3 = spawnTimes[3] - spawnTimes[2];
+  assert.ok(gap3 > gap1, `重试间隔应递增: gap1=${gap1}ms, gap2=${gap2}ms, gap3=${gap3}ms`);
+  assert.ok(s1.messages.some((m) => m.role === 'system' && m.text.includes('均因同一原因失败')));
+
+  // 2b. 硬错（401）绝不自动重试
+  mode = 'auth-fail';
+  spawnTimes.length = 0;
+  const s2 = adapter._internal.createSession({ projectId: 'Eng' });
+  adapter._internal.sendUserMessage(s2, '检查登录态');
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(spawnTimes.length, 1, '认证错误应 0 次重试');
+
+  // 3. auto-driver 工单级 15s→30s→60s 递增退避 + 冷却期不误停 + 3 次同因熔断
+  const inboxDir = path.join(tmpDir, 'SimpleFileBrain', 'Agent_Inbox');
+  fs.mkdirSync(inboxDir, { recursive: true });
+  fs.writeFileSync(path.join(inboxDir, 'inbox-Eng.md'), [
+    '# inbox-Eng',
+    '',
+    '### [DISPATCHED] T-RETRY-001 | 引擎任务',
+    '- **from**: PM',
+    '- **to**: Eng',
+    '- **priority**: P0',
+    '- **created**: 2026-12-08 17:00',
+    '- **detail**: 测试 3 次递增退避',
+    '- **acceptance**: PASS',
+  ].join('\n'), 'utf8');
+
+  let fakeNow = 1000000;
+  let drvDispatches = [];
+  let fakeSess = { id: 's_drv', status: 'idle', messages: [] };
+  const drv = createAutoDriver({
+    rootDir: tmpDir,
+    getInboxDir: () => inboxDir,
+    getProjects: () => [{ id: 'Eng', name: '引擎', cwd: projDir }, { id: 'PM_Ops', name: 'PM_Ops', cwd: projDir }],
+    getSessionById: () => fakeSess,
+    dispatchRolePrompt: ({ roleId, prompt, ticketId }) => {
+      drvDispatches.push({ roleId, prompt, ticketId, at: fakeNow });
+      fakeSess = { id: 's_drv', status: 'running', messages: [], _lastStderr: '' };
+      return { sessionId: 's_drv', cwd: projDir };
+    },
+    nowFn: () => fakeNow,
+    disableTimer: true,
+    disableCmdWatcher: true,
+    retryDelaysMs: [15000, 30000, 60000],
+  });
+
+  drv.start({ mode: 'day', initiator: 'PM', ticketIds: ['T-RETRY-001'], maxRetriesPerTicket: 4, maxConsecutiveFailures: 5, maxTotalDispatches: 10 });
+  assert.equal(drvDispatches.length, 1);
+
+  // 初始失败 (503) -> 排第 1 次重试 (+15s)
+  fakeSess = { id: 's_drv', status: 'error', _lastStderr: '503 Service Unavailable', messages: [] };
+  drv.tick();
+  assert.equal(drv.getStatus().state.status, 'RUNNING');
+  fakeNow += 10000; // 仅过 10s，还在 15s 冷却期 -> 不派发、不误停
+  drv.tick();
+  assert.equal(drvDispatches.length, 1);
+  assert.equal(drv.getStatus().state.status, 'RUNNING');
+
+  fakeNow += 6000; // 到 16s -> 触发第 1 次重试，携带根因提示
+  drv.tick();
+  assert.equal(drvDispatches.length, 2);
+  assert.ok(drvDispatches[1].prompt.includes('第 1/3 次重试') && drvDispatches[1].prompt.includes('UPSTREAM_5XX'));
+
+  // 第 1 次重试仍 503 -> 排第 2 次重试 (+30s)
+  fakeSess = { id: 's_drv', status: 'error', _lastStderr: '503 Service Unavailable', messages: [] };
+  drv.tick();
+  fakeNow += 20000; // 20s < 30s -> 仍在冷却
+  drv.tick();
+  assert.equal(drvDispatches.length, 2);
+  fakeNow += 11000; // 31s -> 触发第 2 次重试
+  drv.tick();
+  assert.equal(drvDispatches.length, 3);
+  assert.ok(drvDispatches[2].prompt.includes('第 2/3 次重试'));
+
+  // 第 2 次重试仍 503 -> 排第 3 次重试 (+60s)
+  fakeSess = { id: 's_drv', status: 'error', _lastStderr: '503 Service Unavailable', messages: [] };
+  drv.tick();
+  fakeNow += 50000; // 50s < 60s -> 仍在冷却
+  drv.tick();
+  assert.equal(drvDispatches.length, 3);
+  fakeNow += 11000; // 61s -> 触发第 3 次重试
+  drv.tick();
+  assert.equal(drvDispatches.length, 4);
+  assert.ok(drvDispatches[3].prompt.includes('第 3/3 次重试'));
+
+  // 第 3 次重试仍同因 503 -> 彻底放弃并 FUSE_TRIPPED
+  fakeSess = { id: 's_drv', status: 'error', _lastStderr: '503 Service Unavailable', messages: [] };
+  drv.tick();
+  const finalSt = drv.getStatus().state;
+  assert.equal(finalSt.status, 'FUSE_TRIPPED');
+  assert.ok(finalSt.stopReason.includes('均因同一原因失败'));
+
+  drv.shutdown();
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

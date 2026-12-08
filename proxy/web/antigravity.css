@@ -165,6 +165,13 @@ details.tools-group[open]>summary .tg-caret{transform:rotate(90deg)}
 .tg-badge{font-size:11px;padding:1px 7px;border-radius:99px;background:#1b263d;color:#8eb3f0}
 .tg-badge.run{background:#18304d;color:#7cc4ff}
 .tg-badge.err{background:#4c1d27;color:#ff9aa6;font-weight:600}
+.tool-status-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;padding:5px 10px;border-radius:9px;background:#111622;border:1px solid #242f47;font-size:12px;color:#93a5c6}
+.tool-status-bar.running{border-color:#2d4a7a;background:#111c30;color:#b8d4ff}
+.chat-loading-skel{display:flex;flex-direction:column;gap:12px;padding:18px 6px}
+.skel-card{border-radius:12px;background:#141b2a;border:1px solid #202a40;padding:14px 16px}
+.skel-line{height:11px;border-radius:6px;background:linear-gradient(90deg,#1a2337 25%,#24314c 50%,#1a2337 75%);background-size:200% 100%;animation:skelShimmer 1.2s infinite linear;margin-bottom:9px}
+.skel-line:last-child{margin-bottom:0}
+@keyframes skelShimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
 .tg-copy-err{padding:2px 7px;border-radius:6px;border:1px solid #7f2d3d;background:#3a161e;color:#ffb4bd;font-size:11px;cursor:pointer}
 .tg-copy-err:hover{background:#521f2a;color:#fff}
 .msg-act-btn{padding:1px 7px;border-radius:6px;border:1px solid #2a3650;background:#141b2b;color:#9eb3d6;font-size:11px;cursor:pointer}
