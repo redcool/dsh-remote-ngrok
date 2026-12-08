@@ -191,6 +191,13 @@ $wdScript = Join-Path $toolsDir "watch-dsh-restart.ps1"
 if (Test-Path $wdScript) {
   $wdRunning = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -match 'watch-dsh-restart' } | Select-Object -First 1
+  if ($wdRunning -and -not $KeepProxyIfUp) {
+    # 手动双击重启时同步刷新 watchdog，确保 watchdog 与其拉起的 3200 均运行在当前交互主桌面（WinSta0\Default），避免遗留在隔离后台桌面导致资源管理器无法弹窗
+    Stop-Process -Id $wdRunning.ProcessId -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 400
+    Write-Host "[*] 已停旧 watchdog（PID $($wdRunning.ProcessId)），将在主桌面重新拉起" -ForegroundColor DarkGray
+    $wdRunning = $null
+  }
   if (-not $wdRunning) {
     try {
       Start-Process powershell.exe -ArgumentList "-NoProfile","-ExecutionPolicy","Bypass","-WindowStyle","Minimized","-File",$wdScript

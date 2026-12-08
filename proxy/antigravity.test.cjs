@@ -20,6 +20,18 @@ const {
   buildCleanAgyEnv,
 } = require('./antigravity');
 
+function readAgUiCombinedSource() {
+  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  const css = fs.readFileSync(path.join(__dirname, 'web', 'antigravity.css'), 'utf8');
+  const js = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+  return {
+    html,
+    css,
+    js,
+    all: html + '\n<style>\n' + css + '\n</style>\n<script>\n' + js + '\n</script>',
+  };
+}
+
 test('parseModelsOutput handles tab and space separated agy models output', () => {
   const sample = [
     'Fetching available models...',
@@ -1676,7 +1688,7 @@ test('T-031: /ag session paging & search HTTP endpoints, windowed SSE snapshot, 
   assert.equal(snapObj.hasMoreBefore, true);
   sseReq.emit('close');
 
-  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  const html = readAgUiCombinedSource().all;
   assert.ok(html.includes('var(--chat-width, 85%)'));
   assert.ok(html.includes('id="rngChatWidth"'));
   assert.ok(html.includes('id="chatSearchBar"'));
@@ -1768,7 +1780,7 @@ test('T-033: atomic interrupt-send kills active process, marks old turn CANCELED
   assert.ok(spawnedProcs[1].written.join('').includes('停下！先改这里'));
 
   // 前端 UI 含 tools-group 与 btnInterruptSend 且内联 JS 无语法错误
-  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  const html = readAgUiCombinedSource().all;
   assert.ok(html.includes('details.tools-group'));
   assert.ok(html.includes('id="btnInterruptSend"'));
   assert.ok(html.includes('/interrupt-send'));
@@ -1824,8 +1836,9 @@ test('T-20261207-001: Brotli/Gzip compression + ETag 304 on /ag & API, image upl
   assert.ok(agBr.body.length < Buffer.byteLength(decompressedHtml) * 0.45);
   assert.ok(decompressedHtml.includes('id="roleQuickList"'));
   assert.ok(decompressedHtml.includes('id="btnUploadImg"'));
-  assert.ok(decompressedHtml.includes('md-table'));
-  assert.ok(decompressedHtml.includes('code-lines'));
+  assert.ok(decompressedHtml.includes('/ag/assets/antigravity.css'));
+  assert.ok(readAgUiCombinedSource().css.includes('md-table'));
+  assert.ok(readAgUiCombinedSource().css.includes('code-lines'));
 
   const ag304 = await callReq('GET', '/ag', { 'accept-encoding': 'br', 'if-none-match': agBr.headers['ETag'] });
   assert.equal(ag304.status, 304);
@@ -1862,10 +1875,9 @@ test('T-20261207-001: Brotli/Gzip compression + ETag 304 on /ag & API, image upl
   assert.equal(fs.existsSync(upJson.absPath), true);
   assert.ok(upJson.rawUrl.includes('/files/raw'));
 
-  // 4. 验证 antigravity.html 内联 JS 语法完整通过
-  const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(decompressedHtml);
-  assert.ok(scriptMatch);
-  new Function(scriptMatch[1]);
+  // 4. 验证 antigravity.html 引用外置 JS 且外置 JS 语法完整通过
+  assert.ok(decompressedHtml.includes('/ag/assets/antigravity-client.js'));
+  new Function(readAgUiCombinedSource().js);
 
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -1987,7 +1999,7 @@ test('T-20261207-003: persisted RUNNING sanitization, Q&A outline API, graceful 
   assert.equal(flagAfter.forcedByTimeout, false);
 
   // 4. 前端 HTML 包含右侧问答轨控件与有效 ES5 脚本
-  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  const html = readAgUiCombinedSource().all;
   assert.ok(html.includes('id="qaRail"'));
   assert.ok(html.includes('id="qaPreviewCard"'));
   assert.ok(html.includes('上一回合已中断'));
@@ -2112,7 +2124,7 @@ test('T-20261207-005: instant RUNNING assistant placeholder, close status sync, 
   assert.ok(startPs1.includes('[switch]$KeepProxyIfUp'));
   assert.ok(watchPs1.includes('-KeepProxyIfUp'));
 
-  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  const html = readAgUiCombinedSource().all;
   assert.ok(html.includes('thinking-line'));
   assert.ok(html.includes('正在启动并思考...'));
   assert.ok(html.includes('该回合在工具调用后已中断，未生成最终正文'));
@@ -2243,9 +2255,9 @@ test('T-20261205-027: zero-token daily memory auto-archive hook, night-stop trig
   assert.ok(hubRes.raw.includes('id="memoryArchiveBox"'));
   assert.ok(hubRes.raw.includes('id="memRunBtn"'));
   assert.ok(hubRes.raw.includes('id="memWeeklyBtn"'));
-  const hubScript = /<script>([\s\S]*?)<\/script>/.exec(hubRes.raw);
-  assert.ok(hubScript);
-  new Function(hubScript[1]);
+  assert.ok(hubRes.raw.includes('/ag/assets/hub-client.js'));
+  const hubClientJs = fs.readFileSync(path.join(__dirname, 'web', 'hub-client.js'), 'utf8');
+  new Function(hubClientJs);
 
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -2339,7 +2351,7 @@ test('T-20261207-008: workspace grouping by cwd, default workspace persistence, 
   assert.equal(fs.existsSync(path.join(customDir, 'hello.txt')), true);
 
   // 5. 验证前端包含桌面 AG 工作区树结构与有效 ES5 脚本
-  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  const html = readAgUiCombinedSource().all;
   assert.ok(html.includes('id="wsTree"'));
   assert.ok(html.includes('id="tabProjects"'));
   assert.ok(html.includes('id="tabQuick"'));
@@ -2447,7 +2459,7 @@ test('T-20261207-010: decoupled workspaces config, subdirectory rollup, internal
   assert.equal(convInc.json.cliConversations.some((c) => c.id === ghostInternalId), true);
 
   // 4. 前端包含左侧拖拽缩放手柄与 ⋯ 弹出菜单
-  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  const html = readAgUiCombinedSource().all;
   assert.ok(html.includes('id="drawerResizer"'));
   assert.ok(html.includes('id="wsMenuPop"'));
   assert.ok(html.includes('data-ws-menu-action="toggle-internal"'));
@@ -2547,7 +2559,7 @@ test('T-20261207-012: orphan brain filter, hide/unhide API without deleting db, 
   assert.ok(sSum.lastTurnError.includes('code=1'));
 
   // 4. 前端包含折叠按钮、1s 递进点动画、未读绿点与异常黄点，且内联 ES5 语法有效
-  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  const html = readAgUiCombinedSource().all;
   assert.ok(html.includes('id="btnCollapseDrawer"'));
   assert.ok(html.includes('@keyframes runDotsAnim'));
   assert.ok(html.includes('.dot.unread'));
@@ -2620,7 +2632,7 @@ test('T-20261207-014: purge no-db orphan adapter sessions, disable SSE requestTi
   assert.ok(srvSrc.includes('server.requestTimeout = 0'));
 
   // 3. 前端包含顶栏跳转胶囊、点消黄绿徽标、悬停竖三点菜单、2.5s 防抖断连逻辑与 ↑/↓ 20 条输入历史且 ES5 语法有效
-  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  const html = readAgUiCombinedSource().all;
   assert.ok(html.includes('id="btnNextAlert"'));
   assert.ok(html.includes('acknowledgeSessionAlerts'));
   assert.ok(html.includes('data-sess-menu='));
@@ -2636,7 +2648,7 @@ test('T-20261207-014: purge no-db orphan adapter sessions, disable SSE requestTi
 });
 
 test('T-20261207-016: manual session & workspace ordering (no auto-jump) and idle session ignores cli active keepalive status', () => {
-  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  const html = readAgUiCombinedSource().all;
   assert.ok(html.includes('ag_ws_order'));
   assert.ok(html.includes('ag_sess_order'));
   assert.ok(html.includes('applyManualOrder'));
@@ -2697,7 +2709,7 @@ test('POST /ag/api/workspaces/:wsId/open-dir opens Windows Explorer on host and 
   const r404 = await callPost('/ag/api/workspaces/notExistWs/open-dir');
   assert.equal(r404.status, 404);
 
-  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  const html = readAgUiCombinedSource().all;
   assert.ok(html.includes('openWorkspaceInHostExplorer'));
   assert.ok(html.includes('isMobileClient'));
   assert.ok(html.includes('手机端无此本地目录'));
@@ -2885,7 +2897,7 @@ test('T-20261207-027: MoE federated studios discovery, create studio/subproject 
   assert.equal(arc2.subprojectBrains[0].skippedExisting >= 2, true);
 
   // 6. 前端包含 MoE 联邦二级树（按决策 #23 KISS 收敛为导入工作室与按身份归属展示），且 ES5 语法有效
-  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  const html = readAgUiCombinedSource().all;
   assert.ok(html.includes('id="btnImportStudio"'));
   assert.ok(html.includes('id="importStudioModalMask"'));
   assert.ok(html.includes('data-subproj-toggle='));
@@ -2925,17 +2937,17 @@ test('T-20261207-032: POST /ag/api/studios/import 导入已有工作室、按身
 
   const configPath = path.join(tmpDir, 'config.json');
   fs.writeFileSync(configPath, JSON.stringify({
-    workspaces: [{ id: 'default_ws', name: '默认根', cwd: defaultRoot }],
-    default_workspace: 'default_ws',
     antigravity: {
-      projects: [{ id: 'ToolsDev', name: '工具开发', cwd: existingStudio, sync_file: '' }],
+      workspaces: [{ id: 'default_ws', name: '默认根', cwd: defaultRoot }],
+      default_workspace: 'default_ws',
+      projects: [{ id: 'ToolsDev', name: '工具开发', cwd: defaultRoot, sync_file: '' }],
     },
   }), 'utf8');
 
   const adapter = createAntigravityAdapter({
     agyBin: process.execPath,
     defaultCwd: defaultRoot,
-    configPath,
+    configFile: configPath,
     stateFile: path.join(tmpDir, 'ag_sessions.json'),
     agyHome: path.join(tmpDir, 'agy_home'),
     appDataDir: path.join(tmpDir, 'appdata'),
@@ -3010,7 +3022,7 @@ test('T-20261207-032: POST /ag/api/studios/import 导入已有工作室、按身
   assert.equal(rImpAgain.json.workspaces.length, wsCountAfterFirst);
 
   // 5. 前端 KISS 收敛断言：保留极简导入与找回记忆入口，移除厚重新建弹窗，且严格符合 ES5
-  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  const html = readAgUiCombinedSource().all;
   assert.ok(html.includes('id="btnImportStudio"'));
   assert.ok(html.includes('id="btnScanStudios"'));
   assert.ok(html.includes('id="importStudioModalMask"'));
@@ -3266,6 +3278,145 @@ test('T-20261208-001: 决策 #25 项目内嵌 <Project>/SimpleFileBrain/ 优先�
   const cliJson = JSON.parse(cliOut);
   assert.equal(cliJson.slotId, 'FeiTuGameWorld');
   assert.equal(cliJson.state.runId, startGw.json.state.runId);
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('Web AG 三栏模式分离（项目/工作室/直达）、收起固定角色直达、子项目统一状态灯与 configPath 防污染', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-drawer-3tab-'));
+  const studioDir = path.join(tmpDir, 'StudioClean');
+  const embBrain = path.join(studioDir, 'FeiTuDemo', 'SimpleFileBrain');
+  fs.mkdirSync(path.join(studioDir, 'SimpleFileBrain', 'Agent_Inbox'), { recursive: true });
+  fs.mkdirSync(path.join(embBrain, 'Agent_Inbox'), { recursive: true });
+  fs.writeFileSync(
+    path.join(embBrain, 'Agent_Inbox', 'README.md'),
+    '# Demo\n| `Dev_FeiTuDemo` | 研发 | Antigravity | `inbox-Dev_FeiTuDemo.md` | `Agent同步状态-研发.md` |\n',
+    'utf8'
+  );
+  const cfgPath = path.join(tmpDir, 'isolated-config.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    antigravity: {
+      inbox_dir: path.join(studioDir, 'SimpleFileBrain', 'Agent_Inbox'),
+      workspaces: [{ id: 'StudioClean', name: 'StudioClean', cwd: studioDir }],
+      projects: [],
+    },
+  }), 'utf8');
+
+  // 故意传 configPath（旧别名）验证绝不污染真实 config.json
+  const adapter = createAntigravityAdapter({
+    configPath: cfgPath,
+    stateFile: path.join(tmpDir, 'ag_sessions.json'),
+    agyHome: path.join(tmpDir, 'cli'),
+    appDataDir: path.join(tmpDir, 'desktop'),
+    disablePersistence: true,
+    disableReloadWatcher: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    deferAutoDriverFirstTick: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+  });
+
+  const devSess = adapter._internal.createSession({ projectId: 'Dev_FeiTuDemo', cwd: studioDir, title: '_Dev_FeiTuDemo_' });
+  devSess.status = 'error';
+  devSess.messages.push({ id: 'm1', role: 'assistant', status: 'INTERRUPTED', error: '模拟超时', ts: Date.now() });
+
+  const studios = adapter._internal.discoverFederatedStudios();
+  const roleNode = studios[0].subprojects[0].roles.find((r) => r.id === 'Dev_FeiTuDemo');
+  assert.ok(roleNode);
+  assert.equal(roleNode.hasError, true);
+  assert.equal(roleNode.lastTurnStatus, 'INTERRUPTED');
+  assert.equal(roleNode.lastTurnError, '模拟超时');
+  assert.ok(roleNode.lastTurnTs > 0);
+  assert.equal(roleNode.messageCount, 1);
+
+  const html = readAgUiCombinedSource().all;
+  assert.ok(html.includes('id="tabProjects"'));
+  assert.ok(html.includes('id="tabStudio"'));
+  assert.ok(html.includes('id="tabQuick"'));
+  assert.ok(html.includes('id="paneStudio"'));
+  assert.ok(html.includes('id="studioTree"'));
+  assert.ok(html.includes('id="btnAddProject"'));
+  assert.ok(html.includes('.drawer.collapsed #paneQuick{display:block!important}'));
+  assert.equal(html.includes("rr.hasSession ? 'dot ok'"), false);
+  const sm = /<script>([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(sm);
+  new Function(sm[1]);
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('KISS 重构校验：antigravity.html 精简外置 CSS/JS、HTML 模板化与 /ag/assets/* Brotli+ETag 304', async () => {
+  const { Readable } = require('node:stream');
+  const zlib = require('node:zlib');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-kiss-refactor-'));
+  const cfgPath = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({ antigravity: { workspaces: [], projects: [] } }), 'utf8');
+
+  // 1. antigravity.html 必须清爽精简（< 350 行，无内联 <style> 与大段内联 <script>）
+  const rawHtml = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  assert.ok(rawHtml.split(/\r?\n/).length < 350, 'antigravity.html 应保持精简 HTML 骨架');
+  assert.equal(rawHtml.includes('<style>'), false);
+  assert.equal(/<script>\s*\(function/.test(rawHtml), false);
+  assert.ok(rawHtml.includes('/ag/assets/antigravity.css'));
+  assert.ok(rawHtml.includes('/ag/assets/antigravity-client.js'));
+
+  // 2. 外置客户端 JS 严格保持 ES5 兼容（iOS 16.4 Safari）
+  const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+  const hubJs = fs.readFileSync(path.join(__dirname, 'web', 'hub-client.js'), 'utf8');
+  new Function(clientJs);
+  new Function(hubJs);
+  assert.equal(/\b(?:const|let)\s+[a-zA-Z_$]/.test(clientJs), false);
+  assert.equal(/=>/.test(clientJs), false);
+
+  // 3. 模板文件存在且正常渲染
+  assert.equal(fs.existsSync(path.join(__dirname, 'templates', 'hub.html')), true);
+  assert.equal(fs.existsSync(path.join(__dirname, 'templates', 'login.html')), true);
+  assert.equal(fs.existsSync(path.join(__dirname, 'templates', 'html-templates.js')), true);
+
+  // 4. 静态资源路由支持 Brotli 压缩与 ETag 304
+  const adapter = createAntigravityAdapter({
+    configFile: cfgPath,
+    stateFile: path.join(tmpDir, 'ag_sessions.json'),
+    agyHome: path.join(tmpDir, 'cli'),
+    appDataDir: path.join(tmpDir, 'desktop'),
+    disablePersistence: true,
+    disableReloadWatcher: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    deferAutoDriverFirstTick: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+  });
+
+  async function reqAsset(url, headers) {
+    const req = Readable.from([]);
+    req.method = 'GET';
+    req.url = url;
+    req.headers = headers || {};
+    let status = 0;
+    let resHeaders = {};
+    const chunks = [];
+    await adapter.handleRequest(req, {
+      writeHead(c, h) { status = c; resHeaders = h || {}; },
+      end(b) { if (b) chunks.push(Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8')); },
+    });
+    return { status, headers: resHeaders, body: Buffer.concat(chunks) };
+  }
+
+  for (const assetUrl of ['/ag/assets/antigravity.css', '/ag/assets/antigravity-client.js', '/ag/assets/hub-client.js']) {
+    const r1 = await reqAsset(assetUrl, { 'accept-encoding': 'br, gzip' });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers['Content-Encoding'], 'br');
+    assert.ok(r1.headers['ETag']);
+    const decoded = zlib.brotliDecompressSync(r1.body).toString('utf8');
+    assert.ok(decoded.length > 200);
+
+    const r304 = await reqAsset(assetUrl, { 'if-none-match': r1.headers['ETag'] });
+    assert.equal(r304.status, 304);
+  }
 
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });

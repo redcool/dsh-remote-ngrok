@@ -5,17 +5,24 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const zlib = require('zlib');
-const { spawn, execFile } = require('child_process');
+const { spawn, execFile, execFileSync } = require('child_process');
 const { URL } = require('url');
 const bus = require('./bus');
 const fsExplorer = require('./fs-explorer');
 const autoDriverMod = require('./auto-driver');
 const memoryArchiveMod = require('./memory-archive');
+const htmlTemplates = require('./templates/html-templates');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const CONFIG_FILE = path.join(ROOT_DIR, 'config.json');
 const SESSIONS_FILE = path.join(__dirname, 'ag_sessions.json');
 const UI_FILE = path.join(__dirname, 'antigravity.html');
+const WEB_ASSETS_DIR = path.join(__dirname, 'web');
+const AG_WEB_ASSETS = Object.freeze({
+  '/ag/assets/antigravity.css': { file: 'antigravity.css', contentType: 'text/css; charset=utf-8' },
+  '/ag/assets/antigravity-client.js': { file: 'antigravity-client.js', contentType: 'application/javascript; charset=utf-8' },
+  '/ag/assets/hub-client.js': { file: 'hub-client.js', contentType: 'application/javascript; charset=utf-8' },
+});
 
 const MAX_TOOL_OUTPUT_CHARS = 8000;
 const MAX_MESSAGES_PER_SESSION = 600;
@@ -725,7 +732,7 @@ function buildAgyArgs(opts) {
 
 function createAntigravityAdapter(options) {
   const opts = options || {};
-  const configFile = opts.configFile || CONFIG_FILE;
+  const configFile = opts.configFile || opts.configPath || CONFIG_FILE;
   const sessionsFile = opts.sessionsFile || SESSIONS_FILE;
   const uiFile = opts.uiFile || UI_FILE;
   const desktopDataDir = opts.desktopDataDir || path.join(os.homedir(), '.gemini', 'antigravity');
@@ -733,9 +740,38 @@ function createAntigravityAdapter(options) {
   const log = typeof opts.log === 'function' ? opts.log : () => {};
   const spawnFn = opts.spawnFn || spawn;
   const execFileFn = opts.execFileFn || execFile;
+  let cachedHostDesktopName = null;
+  function detectWindowsDesktopName() {
+    if (process.platform !== 'win32') return 'Default';
+    if (cachedHostDesktopName !== null) return cachedHostDesktopName;
+    try {
+      const psCmd = "Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;using System.Text;public class DskChk{[DllImport(\"user32.dll\")]public static extern IntPtr GetThreadDesktop(uint t);[DllImport(\"kernel32.dll\")]public static extern uint GetCurrentThreadId();[DllImport(\"user32.dll\",CharSet=CharSet.Unicode)]public static extern bool GetUserObjectInformation(IntPtr h,int i,StringBuilder b,int l,out int n);}';$b=New-Object System.Text.StringBuilder 128;$n=0;[void][DskChk]::GetUserObjectInformation([DskChk]::GetThreadDesktop([DskChk]::GetCurrentThreadId()),2,$b,128,[ref]$n);$b.ToString()";
+      const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], {
+        encoding: 'utf8',
+        timeout: 2500,
+        windowsHide: true,
+      }).trim();
+      cachedHostDesktopName = out || 'Default';
+    } catch (e) {
+      cachedHostDesktopName = 'Default';
+    }
+    return cachedHostDesktopName;
+  }
+
   const openDirFn = typeof opts.openDirFn === 'function' ? opts.openDirFn : (dirPath) => {
     const resolved = path.resolve(String(dirPath));
-    const bin = process.platform === 'win32' ? 'explorer.exe' : (process.platform === 'darwin' ? 'open' : 'xdg-open');
+    if (process.platform === 'win32') {
+      const desktopName = detectWindowsDesktopName();
+      if (desktopName && desktopName.toLowerCase() !== 'default') {
+        const err = new Error('当前 3200 服务运行在隔离桌面（' + desktopName + '），Windows 无法向主桌面弹窗。请在电脑桌面双击 H:\\Works\\dsh-remote\\start_remote_all.bat 重启一次即可恢复！');
+        err.statusCode = 409;
+        throw err;
+      }
+      const child = spawnFn('explorer.exe', [resolved], { detached: true, stdio: 'ignore', windowsHide: false });
+      if (child && typeof child.unref === 'function') child.unref();
+      return true;
+    }
+    const bin = process.platform === 'darwin' ? 'open' : 'xdg-open';
     const child = spawnFn(bin, [resolved], { detached: true, stdio: 'ignore', windowsHide: false });
     if (child && typeof child.unref === 'function') child.unref();
     return true;
@@ -2467,6 +2503,8 @@ function createAntigravityAdapter(options) {
           }
         }
         const matchedConv = matchConversationForRoleId(r.id, r.label, desktopConvs, cliConvs, r.id);
+        const coreSummary = activeSess ? serializeSessionSummary(activeSess) : null;
+        const coreRunning = Boolean(activeSess && activeSess.status === 'running');
         return {
           id: r.id,
           label: r.label,
@@ -2480,9 +2518,14 @@ function createAntigravityAdapter(options) {
           conversationId: (activeSess && activeSess.conversationId) || (matchedConv && matchedConv.id) || '',
           source: (activeSess && activeSess.originSource) || (matchedConv && matchedConv.source) || 'cli',
           title: (activeSess && activeSess.title) || (matchedConv && matchedConv.title) || ('_' + r.id + '_ ' + r.label),
-          isRunning: Boolean(activeSess && activeSess.status === 'running'),
+          isRunning: coreRunning,
           hasSession: Boolean(activeSess || (matchedConv && matchedConv.id)),
-          hasError: Boolean(activeSess && activeSess.status !== 'running' && (activeSess.status === 'error' || serializeSessionSummary(activeSess).hasError)),
+          hasError: Boolean(coreSummary && !coreRunning && coreSummary.hasError),
+          lastTurnStatus: coreSummary ? (coreSummary.lastTurnStatus || '') : '',
+          lastTurnError: coreSummary ? (coreSummary.lastTurnError || '') : '',
+          lastTurnTs: coreSummary ? (coreSummary.lastTurnTs || 0) : 0,
+          updatedAt: activeSess ? (activeSess.updatedAt || 0) : 0,
+          messageCount: activeSess && Array.isArray(activeSess.messages) ? activeSess.messages.length : 0,
           recoveryPrompt: buildMemoryRecoveryPrompt(r, 'SimpleFileBrain', '', ''),
         };
       });
@@ -2525,6 +2568,7 @@ function createAntigravityAdapter(options) {
             }
           }
           const matchedConv = matchConversationForRoleId(r.id, r.label, desktopConvs, cliConvs, isDevLegacy ? sb.project : '');
+          const sessSummary = activeSess ? serializeSessionSummary(activeSess) : null;
           const isRunning = Boolean(activeSess && activeSess.status === 'running');
           const hasSession = Boolean(activeSess || (matchedConv && matchedConv.id));
           if (isRunning) runningCount++;
@@ -2546,7 +2590,12 @@ function createAntigravityAdapter(options) {
             title: (activeSess && activeSess.title) || (matchedConv && matchedConv.title) || ('_' + r.id + '_ ' + r.label),
             isRunning,
             hasSession,
-            hasError: Boolean(activeSess && activeSess.status !== 'running' && (activeSess.status === 'error' || serializeSessionSummary(activeSess).hasError)),
+            hasError: Boolean(sessSummary && !isRunning && sessSummary.hasError),
+            lastTurnStatus: sessSummary ? (sessSummary.lastTurnStatus || '') : '',
+            lastTurnError: sessSummary ? (sessSummary.lastTurnError || '') : '',
+            lastTurnTs: sessSummary ? (sessSummary.lastTurnTs || 0) : 0,
+            updatedAt: activeSess ? (activeSess.updatedAt || 0) : 0,
+            messageCount: activeSess && Array.isArray(activeSess.messages) ? activeSess.messages.length : 0,
             recoveryPrompt: buildMemoryRecoveryPrompt(r, relBrain, sb.project, label),
           };
         });
@@ -2780,12 +2829,28 @@ function createAntigravityAdapter(options) {
     return userMsg;
   }
 
-  function readUiBundle() {
+  const webAssetCache = new Map();
+
+  function getWebAssetVersionStamp() {
+    let stamp = 0;
+    for (const k of Object.keys(AG_WEB_ASSETS)) {
+      try {
+        const st = fs.statSync(path.join(WEB_ASSETS_DIR, AG_WEB_ASSETS[k].file));
+        stamp = Math.max(stamp, Math.floor(st.mtimeMs));
+      } catch (e) {}
+    }
+    return stamp > 0 ? stamp.toString(36) : '0';
+  }
+
+  function readWebAssetBundle(assetPath) {
+    const spec = AG_WEB_ASSETS[assetPath];
+    if (!spec) return null;
+    const fullPath = path.join(WEB_ASSETS_DIR, spec.file);
     try {
-      const st = fs.statSync(uiFile);
-      if (cachedUiBundle && st.mtimeMs === cachedUiMtime) return cachedUiBundle;
-      const html = fs.readFileSync(uiFile, 'utf8');
-      const rawBuf = Buffer.from(html, 'utf8');
+      const st = fs.statSync(fullPath);
+      const cached = webAssetCache.get(fullPath);
+      if (cached && cached.mtimeMs === st.mtimeMs) return cached;
+      const rawBuf = fs.readFileSync(fullPath);
       const etag = 'W/"' + Math.floor(st.mtimeMs).toString(36) + '-' + rawBuf.length.toString(36) + '"';
       const brBuf = typeof zlib.brotliCompressSync === 'function'
         ? zlib.brotliCompressSync(rawBuf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 6 } })
@@ -2793,12 +2858,36 @@ function createAntigravityAdapter(options) {
       const gzipBuf = typeof zlib.gzipSync === 'function'
         ? zlib.gzipSync(rawBuf, { level: 6 })
         : null;
+      const bundle = { mtimeMs: st.mtimeMs, contentType: spec.contentType, rawBuf, brBuf, gzipBuf, etag };
+      webAssetCache.set(fullPath, bundle);
+      return bundle;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function readUiBundle() {
+    try {
+      const st = fs.statSync(uiFile);
+      const assetVer = getWebAssetVersionStamp();
+      const cacheKey = Math.floor(st.mtimeMs) + ':' + assetVer;
+      if (cachedUiBundle && cacheKey === cachedUiMtime) return cachedUiBundle;
+      const rawHtml = fs.readFileSync(uiFile, 'utf8');
+      const html = rawHtml.replace(/__AG_ASSET_VER__/g, assetVer);
+      const rawBuf = Buffer.from(html, 'utf8');
+      const etag = 'W/"' + Math.floor(st.mtimeMs).toString(36) + '-' + assetVer + '-' + rawBuf.length.toString(36) + '"';
+      const brBuf = typeof zlib.brotliCompressSync === 'function'
+        ? zlib.brotliCompressSync(rawBuf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 6 } })
+        : null;
+      const gzipBuf = typeof zlib.gzipSync === 'function'
+        ? zlib.gzipSync(rawBuf, { level: 6 })
+        : null;
       cachedUiHtml = html;
-      cachedUiMtime = st.mtimeMs;
+      cachedUiMtime = cacheKey;
       cachedUiBundle = { html, rawBuf, brBuf, gzipBuf, etag };
       return cachedUiBundle;
     } catch (e) {
-      const fallback = '<!doctype html><html><body style="background:#0f1219;color:#fff;font-family:sans-serif;padding:24px"><h2>antigravity.html 缺失</h2></body></html>';
+      const fallback = htmlTemplates.renderMissingUiFallback();
       return { html: fallback, rawBuf: Buffer.from(fallback, 'utf8'), brBuf: null, gzipBuf: null, etag: '' };
     }
   }
@@ -3029,338 +3118,20 @@ function createAntigravityAdapter(options) {
     const dispatchedCount = (busState.counts && busState.counts.DISPATCHED) || 0;
     const roleMeta = getBusRoleMeta();
     const busCard = getInboxDir()
-      ? ('<a class="card" style="border-color:#6b4e1e;background:linear-gradient(135deg,#271f13,#181e2c)" href="/ag?bus=1">' +
-         '<div class="row"><strong>📬 跨 Agent 工单总线（' + roleMeta.length + ' 角色全员）</strong>' +
-         '<span class="pill" style="background:' + (pendingCount > 0 ? '#6b3e14;color:#fcd34d' : '#1e3561;color:#8cb4ff') + '">' +
-         '待审批 ' + pendingCount + ' · 执行中 ' + dispatchedCount + '</span></div>' +
-         '<div class="sub">查看跨项目交付通知、一键批准派发给对应项目 Agent</div></a>')
+      ? htmlTemplates.renderHubBusCard({ roleCount: roleMeta.length, pendingCount, dispatchedCount })
       : '';
     const cards = projects
-      .map((p) => {
-        const matched = findBestConversationForProject(p.id, desktopConvs, cliConvs);
-        const srcBadge = matched
-          ? (matched.source === 'cli'
-            ? '<span class="pill" style="background:#173b3a;color:#62e6d5">CLI 会话</span>'
-            : '<span class="ok">桌面会话</span>')
-          : (p.exists ? '<span class="ok">目录就绪</span>' : '<span class="warn">目录缺失</span>');
-        const href = matched
-          ? ('/ag?project=' + encodeURIComponent(p.id) + '&conv=' + encodeURIComponent(matched.id) + '&source=' + encodeURIComponent(matched.source))
-          : ('/ag?project=' + encodeURIComponent(p.id));
-        const subLine = matched
-          ? ('继续' + (matched.source === 'cli' ? ' CLI ' : '桌面') + '会话：' + matched.title + '（' + matched.modified + '）')
-          : (p.id + ' · 新建对话');
-        return (
-          '<a class="card ag" href="' + href + '">' +
-          '<div class="row"><strong>' + escapeHtml(p.name) + '</strong>' + srcBadge + '</div>' +
-          '<div class="sub">' + escapeHtml(subLine) + '</div>' +
-          '<div class="path">' + escapeHtml(p.cwd) + '</div>' +
-          '</a>'
-        );
-      })
+      .map((project) => htmlTemplates.renderHubProjectCard({
+        project,
+        matched: findBestConversationForProject(project.id, desktopConvs, cliConvs),
+      }))
       .join('');
-    return `<!DOCTYPE html>
-<html lang="zh"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>远程 Agent 控制台</title>
-<style>
-*{box-sizing:border-box}
-body{margin:0;padding:20px 16px calc(28px + env(safe-area-inset-bottom));font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif;background:#0f1219;color:#e6ebf5}
-.wrap{max-width:740px;margin:0 auto}
-h1{font-size:21px;margin:4px 0 6px;color:#fff}
-.desc{font-size:13px;color:#8e9ab0;margin:0 0 16px}
-h2{font-size:13px;letter-spacing:.04em;color:#7aa2ff;margin:20px 0 10px;text-transform:uppercase}
-.card{display:block;text-decoration:none;color:inherit;background:#181e2c;border:1px solid #283247;border-radius:14px;padding:14px 16px;margin-bottom:10px}
-.card:active{background:#21293d}
-.card.dsh{border-color:#2c5282;background:linear-gradient(135deg,#182438,#181e2c)}
-.driver-box{background:linear-gradient(145deg,#172034,#141a27);border:1px solid #30446b;border-radius:16px;padding:15px 16px;margin-bottom:14px}
-.driver-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
-.driver-head strong{font-size:16px;color:#fff}
-.driver-notice{margin-top:10px;padding:10px 12px;border-radius:10px;font-size:13px;line-height:1.45;display:none}
-.driver-notice.ok{display:block;background:#143326;border:1px solid #2b7a57;color:#9cf2c7}
-.driver-notice.warn{display:block;background:#3a2b13;border:1px solid #8a6121;color:#fde68a}
-.driver-notice.err{display:block;background:#3d1b22;border:1px solid #8f2d3e;color:#fca5a5}
-.driver-form{margin-top:12px;display:flex;flex-direction:column;gap:8px}
-.driver-input,.driver-sel{width:100%;background:#0f1420;color:#eef3ff;border:1px solid #2f3c59;border-radius:10px;padding:9px 11px;font-size:16px}
-.driver-grid{display:flex;gap:8px;flex-wrap:wrap}
-.driver-grid label{flex:1;min-width:110px;font-size:12px;color:#9aa7bd;display:flex;flex-direction:column;gap:4px}
-.driver-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:4px}
-.btn{border:1px solid #344466;background:#1e2940;color:#eaf0ff;border-radius:10px;padding:9px 14px;font-size:14px;font-weight:600;cursor:pointer}
-.btn.primary{background:#2d5be3;border-color:#4472f7;color:#fff}
-.btn.danger{background:#a6202e;border-color:#d9384a;color:#fff}
-.btn:disabled{opacity:.5;cursor:not-allowed}
-.driver-logs{margin-top:10px;background:#0c1019;border:1px solid #232d42;border-radius:10px;padding:8px 10px;max-height:180px;overflow-y:auto;font-family:ui-monospace,Consolas,monospace;font-size:11.5px;color:#b8c5de;line-height:1.5}
-.row{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.row strong{font-size:15.5px;color:#f3f6fc}
-.sub{font-size:13px;color:#9aa7bd;margin-top:4px}
-.path{font-size:11px;color:#68768f;margin-top:6px;word-break:break-all}
-.ok{font-size:11px;padding:2px 8px;border-radius:99px;background:#163829;color:#5ce0a0}
-.warn{font-size:11px;padding:2px 8px;border-radius:99px;background:#3f2222;color:#ff8a8a}
-.pill{font-size:11px;padding:2px 8px;border-radius:99px;background:#1e3561;color:#8cb4ff}
-</style></head>
-<body><div class="wrap">
-<h1>远程 Agent 控制台</h1>
-<p class="desc">复用同一套 ngrok 穿透与登录会话 · ${roleMeta.length} 角色全员覆盖 · 自动发现桌面端 &amp; antigravity-cli 会话 · 有界自治驱动</p>
-
-<section class="driver-box" id="autoDriverBox">
-  <div class="driver-head">
-    <strong>🤖 有界自治驱动与夜班托管</strong>
-    <div style="display:flex;align-items:center;gap:8px">
-      <span class="pill" id="adStatusPill">加载中...</span>
-      <button class="btn danger" id="adStopBtn" type="button" style="display:none;padding:6px 12px;font-size:13px">🔴 一键急停</button>
-    </div>
-  </div>
-  <div class="sub" id="adMetaLine">遵循《有界自治驱动与夜班模式规范》：PM 达标满意自动停机 · 夜班(22:00-10:00)决策写夜班日志 · 5 条熔断阀</div>
-  <div class="driver-notice" id="adNotice"></div>
-  <div class="driver-form">
-    <input class="driver-input" id="adMission" type="text" placeholder="输入本轮目标（留空则自动推进现有 [DISPATCHED] 队列）">
-    <div class="driver-grid">
-      <label>验收执行角色（默认 PM_Ops）
-        <select class="driver-sel" id="adReviewRole">
-          <option value="PM_Ops">PM_Ops（执行PM · 默认推荐）</option>
-          <option value="PM">PM（顶层规划PM）</option>
-        </select>
-      </label>
-      <label>决策模式
-        <select class="driver-sel" id="adMode">
-          <option value="auto">自动（22:00-10:00 夜班托管）</option>
-          <option value="day">☀️ 白班（遇 PENDING 暂停等人类）</option>
-          <option value="night">🌙 夜班托管（PM 自主拍板写日志）</option>
-        </select>
-      </label>
-      <label>优先级作用域
-        <select class="driver-sel" id="adPriorityFilter">
-          <option value="ALL">ALL（全部优先级）</option>
-          <option value="P0_ONLY">P0_ONLY（仅跑 P0 紧急）</option>
-          <option value="P0_P1">P0_P1（仅跑 P0 + P1）</option>
-        </select>
-      </label>
-      <label>限定工单白名单（可选）
-        <input class="driver-input" id="adTicketIds" type="text" placeholder="如 T-20261205-021">
-      </label>
-      <label>总唤醒上限
-        <input class="driver-input" id="adMaxTotal" type="number" min="1" max="20" value="8">
-      </label>
-      <label>单单返工上限
-        <input class="driver-input" id="adMaxRetry" type="number" min="1" max="5" value="2">
-      </label>
-      <label>并发上限
-        <select class="driver-sel" id="adMaxConc">
-          <option value="1">1（推荐·防冲突）</option>
-          <option value="2">2（双路并行）</option>
-        </select>
-      </label>
-    </div>
-    <div class="driver-actions">
-      <button class="btn primary" id="adStartBtn" type="button">🚀 启动有界自治</button>
-      <button class="btn" id="adRefreshBtn" type="button">刷新状态</button>
-    </div>
-  </div>
-  <div class="driver-logs" id="adLogs">暂无自治驱动日志。</div>
-</section>
-
-<section class="driver-box" id="memoryArchiveBox" style="border-color:#2c4d4a;background:linear-gradient(145deg,#132227,#141a27)">
-  <div class="driver-head">
-    <strong>📦 长期记忆自动归档（零 Token）</strong>
-    <span class="pill" id="memStatusPill">检测中...</span>
-  </div>
-  <div class="sub" id="memMetaLine">每日 00:05 后及夜班停机自动归档前一日记忆（幂等防重 · 零空目录）</div>
-  <div class="driver-notice" id="memNotice"></div>
-  <div class="driver-actions" style="margin-top:10px">
-    <button class="btn primary" id="memRunBtn" type="button" style="background:#1c6b5a;border-color:#2b8f79">📦 立即手动归档</button>
-    <button class="btn" id="memWeeklyBtn" type="button">📝 提醒 PM 生成本周记忆摘要</button>
-  </div>
-</section>
-
-${busCard}
-<h2>DSH 项目</h2>
-<a class="card dsh" href="/">
-  <div class="row"><strong>FeiTuCart（DSH Web）</strong><span class="pill">原入口 /</span></div>
-  <div class="sub">进入原有 DSH Web 实时会话界面</div>
-</a>
-<h2>Antigravity 全部角色与工作区（/ag）</h2>
-<a class="card" href="/ag">
-  <div class="row"><strong>打开 Antigravity 控制台</strong><span class="pill">全部历史会话</span></div>
-  <div class="sub">查看桌面端 / antigravity-cli 全部历史记录、文件树编辑器与工单总线</div>
-</a>
-${cards}
-</div>
-<script>
-(function(){
-  var elPill = document.getElementById('adStatusPill');
-  var elStop = document.getElementById('adStopBtn');
-  var elStart = document.getElementById('adStartBtn');
-  var elRefresh = document.getElementById('adRefreshBtn');
-  var elNotice = document.getElementById('adNotice');
-  var elMeta = document.getElementById('adMetaLine');
-  var elLogs = document.getElementById('adLogs');
-  var elMission = document.getElementById('adMission');
-  var elReviewRole = document.getElementById('adReviewRole');
-  var elMode = document.getElementById('adMode');
-  var elPriorityFilter = document.getElementById('adPriorityFilter');
-  var elTicketIds = document.getElementById('adTicketIds');
-  var elMaxTotal = document.getElementById('adMaxTotal');
-  var elMaxRetry = document.getElementById('adMaxRetry');
-  var elMaxConc = document.getElementById('adMaxConc');
-
-  function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
-  function api(m,u,b){
-    return fetch(u,{method:m,credentials:'same-origin',headers:b?{'Content-Type':'application/json'}:{},body:b?JSON.stringify(b):undefined})
-      .then(function(r){return r.json().then(function(d){if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d;});});
-  }
-  function render(data){
-    var st = data && data.state ? data.state : {};
-    var s = st.status || 'IDLE';
-    var modeTxt = st.effectiveMode === 'night' ? '🌙夜班' : '☀️白班';
-    var cnt = st.counters || {};
-    var lim = st.limits || {};
-    if (s === 'RUNNING') {
-      elPill.textContent = '🟢 自治运行中（第 ' + (cnt.round || 0) + ' 轮 · ' + modeTxt + '）';
-      elPill.style.background = '#16422c'; elPill.style.color = '#6ef2b1';
-      elStop.style.display = 'inline-block';
-      elStart.disabled = true;
-    } else if (s === 'GOAL_SATISFIED') {
-      elPill.textContent = '🎉 已达标停机 · 请验收';
-      elPill.style.background = '#174231'; elPill.style.color = '#7cf7c1';
-      elStop.style.display = 'none';
-      elStart.disabled = false;
-    } else if (s === 'PAUSED_WAITING_HUMAN') {
-      elPill.textContent = '🟡 暂停等待人类拍板';
-      elPill.style.background = '#573c12'; elPill.style.color = '#fde047';
-      elStop.style.display = 'none';
-      elStart.disabled = false;
-    } else if (s === 'FUSE_TRIPPED' || s === 'REDLINE_STOP' || s === 'STOPPED_BY_HUMAN') {
-      elPill.textContent = '🔴 ' + (s === 'REDLINE_STOP' ? '红线强停' : (s === 'FUSE_TRIPPED' ? '熔断停机' : '已手动急停'));
-      elPill.style.background = '#541e25'; elPill.style.color = '#fca5a5';
-      elStop.style.display = 'none';
-      elStart.disabled = false;
-    } else {
-      elPill.textContent = '⚪ 待命（当前时段：' + modeTxt + '）';
-      elPill.style.background = '#1e3561'; elPill.style.color = '#8cb4ff';
-      elStop.style.display = 'none';
-      elStart.disabled = false;
-    }
-
-    var activeNames = (st.activeDispatches || []).map(function(a){return a.roleId + (a.ticketId ? '('+a.ticketId+')' : '');}).join(', ');
-    var sc = st.scope || {};
-    var reviewRole = st.reviewRoleId || 'PM_Ops';
-    if (elReviewRole && s === 'RUNNING' && st.reviewRoleId) elReviewRole.value = st.reviewRoleId;
-    var scopeDesc = (sc.ticketIds && sc.ticketIds.length) ? ('白名单[' + sc.ticketIds.join(',') + ']') : ('范围=' + (sc.priorityFilter || 'ALL'));
-    elMeta.textContent = (st.runId ? ('[' + st.runId + ' · ' + (st.initiator || 'HUMAN') + '] ') : '') +
-      '验收=' + reviewRole + ' · ' +
-      scopeDesc + ' · 唤醒 ' + (cnt.totalDispatches || 0) + '/' + (lim.maxTotalDispatches || 8) +
-      ' · 连续异常 ' + (cnt.consecutiveFailures || 0) + '/' + (lim.maxConsecutiveFailures || 2) +
-      (activeNames ? (' · 运行中: ' + activeNames) : '') +
-      (st.mission ? (' · 目标: ' + st.mission) : '');
-
-    elNotice.className = 'driver-notice';
-    if (st.humanNotice || st.pmSummary) {
-      var cls = s === 'GOAL_SATISFIED' ? 'ok' : (s === 'PAUSED_WAITING_HUMAN' ? 'warn' : 'err');
-      elNotice.className = 'driver-notice ' + cls;
-      elNotice.innerHTML = '<div>' + esc(st.humanNotice || st.stopReason) + '</div>' +
-        (st.pmSummary ? ('<div style="margin-top:6px;opacity:.92"><strong>' + esc(reviewRole) + ' 摘要：</strong>' + esc(st.pmSummary) + '</div>') : '');
-    }
-
-    var logs = data && data.recentLogs ? data.recentLogs : [];
-    if (!logs.length) {
-      elLogs.textContent = '暂无自治驱动日志（启动后实时写入 tmp/auto-driver-log.jsonl）。';
-    } else {
-      elLogs.innerHTML = logs.slice(0, 12).map(function(l){
-        return '<div>[' + esc((l.time||'').slice(11)) + '] <b>' + esc(l.event) + '</b> ' +
-          esc(l.role || '') + (l.ticketId ? (' ' + esc(l.ticketId)) : '') +
-          (l.status ? (' [' + esc(l.status) + ']') : '') +
-          (l.reason ? (' — ' + esc(l.reason)) : '') + '</div>';
-      }).join('');
-    }
-  }
-  function refresh(){
-    api('GET','/ag/api/auto-driver/status').then(render).catch(function(e){elPill.textContent='状态读取失败';});
-  }
-  elStart.addEventListener('click',function(){
-    elStart.disabled = true;
-    var rawIds = (elTicketIds.value || '').trim();
-    api('POST','/ag/api/auto-driver/start',{
-      initiator: 'HUMAN',
-      reviewRoleId: (elReviewRole && elReviewRole.value) || 'PM_Ops',
-      mission: elMission.value.trim(),
-      mode: elMode.value,
-      priorityFilter: elPriorityFilter.value || 'ALL',
-      ticketIds: rawIds ? rawIds.split(/[\s,]+/).filter(Boolean) : [],
-      maxTotalDispatches: Number(elMaxTotal.value)||8,
-      maxRetriesPerTicket: Number(elMaxRetry.value)||2,
-      maxConcurrency: Number(elMaxConc.value)||1
-    }).then(render).catch(function(e){alert('启动失败：'+e.message);elStart.disabled=false;});
-  });
-  elStop.addEventListener('click',function(){
-    if (!confirm('确认立即急停有界自治驱动并中断当前自动派发中的会话？')) return;
-    api('POST','/ag/api/auto-driver/stop',{reason:'人类在 /hub 触发一键急停'}).then(render).catch(function(e){alert('急停失败：'+e.message);});
-  });
-  elRefresh.addEventListener('click',refresh);
-  var elMemPill = document.getElementById('memStatusPill');
-  var elMemMeta = document.getElementById('memMetaLine');
-  var elMemNotice = document.getElementById('memNotice');
-  var elMemRunBtn = document.getElementById('memRunBtn');
-  var elMemWeeklyBtn = document.getElementById('memWeeklyBtn');
-  function renderMem(data){
-    if (!elMemPill || !data) return;
-    var st = data.state || {};
-    var wk = data.weekly || {};
-    if (!data.scriptExists) {
-      elMemPill.textContent = '⚠ 归档脚本未就绪';
-      elMemPill.style.background = '#541e25'; elMemPill.style.color = '#fca5a5';
-    } else if (data.running) {
-      elMemPill.textContent = '⏳ 归档中...';
-      elMemPill.style.background = '#573c12'; elMemPill.style.color = '#fde047';
-    } else {
-      elMemPill.textContent = st.lastArchivedDate ? ('✅ 已归档至 ' + st.lastArchivedDate) : '⚪ 待首次归档';
-      elMemPill.style.background = '#16422c'; elMemPill.style.color = '#6ef2b1';
-    }
-    var wkTxt = wk.hasSummary ? ('本周 ' + wk.weekKey + ' 摘要已归档') : (wk.remindedThisWeek ? ('本周 ' + wk.weekKey + ' 已提醒 PM') : ('本周 ' + wk.weekKey + ' 摘要待生成'));
-    elMemMeta.textContent = wkTxt + (st.lastSummary ? (' · 最近：' + st.lastSummary) : ' · 每日 00:05 后及夜班停机自动归档（零 Token 幂等）');
-    if (elMemWeeklyBtn) {
-      elMemWeeklyBtn.textContent = wk.hasSummary ? ('📝 本周(' + wk.weekKey + ')摘要已存在 · 再次提醒 PM') : ('📝 提醒 PM 生成本周(' + (wk.weekKey || '') + ')记忆摘要');
-    }
-  }
-  function refreshMem(){
-    api('GET','/ag/api/memory/status').then(renderMem).catch(function(){});
-  }
-  if (elMemRunBtn) {
-    elMemRunBtn.addEventListener('click', function(){
-      elMemRunBtn.disabled = true;
-      elMemNotice.className = 'driver-notice warn';
-      elMemNotice.textContent = '正在执行零 Token 长期记忆归档...';
-      api('POST','/ag/api/memory/archive',{mode:'today'}).then(function(d){
-        elMemRunBtn.disabled = false;
-        elMemNotice.className = 'driver-notice ok';
-        elMemNotice.textContent = '归档完成（' + (d.date || '') + '）：' + (d.summary || '成功');
-        refreshMem();
-      }).catch(function(e){
-        elMemRunBtn.disabled = false;
-        elMemNotice.className = 'driver-notice err';
-        elMemNotice.textContent = '归档失败：' + e.message;
-      });
+    return htmlTemplates.renderTemplate('hub.html', {
+      ROLE_COUNT: String(roleMeta.length),
+      BUS_CARD: busCard,
+      PROJECT_CARDS: cards,
+      ASSET_VER: getWebAssetVersionStamp(),
     });
-  }
-  if (elMemWeeklyBtn) {
-    elMemWeeklyBtn.addEventListener('click', function(){
-      elMemWeeklyBtn.disabled = true;
-      api('POST','/ag/api/memory/remind-weekly',{}).then(function(d){
-        elMemWeeklyBtn.disabled = false;
-        elMemNotice.className = 'driver-notice ok';
-        elMemNotice.textContent = '已提醒 ' + (d.targetRole || 'PM') + ' 生成 ' + (d.weekKey || '本周') + ' 记忆摘要（方式：' + (d.deliveredVia || 'session') + '）。';
-        refreshMem();
-      }).catch(function(e){
-        elMemWeeklyBtn.disabled = false;
-        elMemNotice.className = 'driver-notice err';
-        elMemNotice.textContent = '发送提醒失败：' + e.message;
-      });
-    });
-  }
-  refresh();
-  refreshMem();
-  setInterval(refresh, 8000);
-})();
-</script>
-</body></html>`;
   }
 
   function escapeHtml(s) {
@@ -3534,6 +3305,50 @@ ${cards}
         }
         res.writeHead(200, baseHeaders);
         res.end(bundle.html);
+        return true;
+      }
+
+      if (AG_WEB_ASSETS[p] && req.method === 'GET') {
+        res.__tag = 'ag-asset';
+        const assetBundle = readWebAssetBundle(p);
+        if (!assetBundle) {
+          sendJson(res, 404, { error: '静态资源缺失：' + p });
+          return true;
+        }
+        const inm = req && req.headers && req.headers['if-none-match'] ? String(req.headers['if-none-match']).trim() : '';
+        if (assetBundle.etag && inm && inm === assetBundle.etag) {
+          res.writeHead(304, {
+            'ETag': assetBundle.etag,
+            'Cache-Control': 'no-cache',
+            'Vary': 'Accept-Encoding',
+          });
+          res.end();
+          return true;
+        }
+        const enc = negotiateEncoding(req);
+        const headers = {
+          'Content-Type': assetBundle.contentType,
+          'Cache-Control': 'no-cache',
+          'Vary': 'Accept-Encoding',
+        };
+        if (assetBundle.etag) headers['ETag'] = assetBundle.etag;
+        if (enc === 'br' && assetBundle.brBuf) {
+          headers['Content-Encoding'] = 'br';
+          headers['Content-Length'] = String(assetBundle.brBuf.length);
+          res.writeHead(200, headers);
+          res.end(assetBundle.brBuf);
+          return true;
+        }
+        if (enc === 'gzip' && assetBundle.gzipBuf) {
+          headers['Content-Encoding'] = 'gzip';
+          headers['Content-Length'] = String(assetBundle.gzipBuf.length);
+          res.writeHead(200, headers);
+          res.end(assetBundle.gzipBuf);
+          return true;
+        }
+        headers['Content-Length'] = String(assetBundle.rawBuf.length);
+        res.writeHead(200, headers);
+        res.end(assetBundle.rawBuf);
         return true;
       }
 

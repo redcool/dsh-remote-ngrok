@@ -156,26 +156,8 @@ function loadDshToken() {
   try { return fs.readFileSync(path.join(__dirname, 'dsh_token.txt'), 'utf8').trim(); } catch { return ''; }
 }
 
-// ---------- 登录页 ----------
-const LOGIN_HTML = `<!DOCTYPE html>
-<html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>DSH 远程访问</title>
-<style>body{font-family:-apple-system,system-ui,sans-serif;background:#0f1219;color:#e6e6e6;display:flex;min-height:100vh;margin:0;align-items:center;justify-content:center}
-.card{background:#1a1f2b;padding:36px 40px;border-radius:14px;box-shadow:0 8px 30px rgba(0,0,0,.5);width:320px}
-h1{font-size:20px;margin:0 0 22px;color:#7aa2ff}label{display:block;font-size:13px;color:#9aa4b2;margin:12px 0 6px}
-input{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #2e3748;border-radius:8px;background:#11151d;color:#e6e6e6;font-size:15px}
-button{width:100%;margin-top:22px;padding:11px;border:0;border-radius:8px;background:#3d6bff;color:#fff;font-size:15px;font-weight:600;cursor:pointer}
-.err{color:#ff7a7a;font-size:13px;margin-top:12px;min-height:18px}</style></head>
-<body><form class="card" method="post" action="/__login">
-<h1>远程 Agent 访问</h1>
-<input type="hidden" name="next" id="next" value="/">
-<label>用户名</label><input name="u" autocomplete="username" required>
-<label>密码</label><input name="p" type="password" autocomplete="current-password" required>
-<button type="submit">进入</button>
-<div class="err" id="e"></div>
-</form>
-<script>(function(){var sp=new URLSearchParams(location.search);if(sp.get('fail'))document.getElementById('e').textContent='用户名或密码错误';sp.delete('fail');var q=sp.toString();var target=location.pathname+(q?'?'+q:'');if(target&&target.charAt(0)==='/'&&target.indexOf('//')!==0)document.getElementById('next').value=target;})();</script>
-</body></html>`;
+// ---------- 登录页（外置模板文件 proxy/templates/login.html） ----------
+const LOGIN_HTML = fs.readFileSync(path.join(__dirname, 'templates', 'login.html'), 'utf8');
 
 function sanitizeNextPath(raw) {
   const s = String(raw || '').trim();

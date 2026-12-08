@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>远程 Agent 控制台</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:20px 16px calc(28px + env(safe-area-inset-bottom));font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif;background:#0f1219;color:#e6ebf5}
+.wrap{max-width:740px;margin:0 auto}
+h1{font-size:21px;margin:4px 0 6px;color:#fff}
+.desc{font-size:13px;color:#8e9ab0;margin:0 0 16px}
+h2{font-size:13px;letter-spacing:.04em;color:#7aa2ff;margin:20px 0 10px;text-transform:uppercase}
+.card{display:block;text-decoration:none;color:inherit;background:#181e2c;border:1px solid #283247;border-radius:14px;padding:14px 16px;margin-bottom:10px}
+.card:active{background:#21293d}
+.card.dsh{border-color:#2c5282;background:linear-gradient(135deg,#182438,#181e2c)}
+.driver-box{background:linear-gradient(145deg,#172034,#141a27);border:1px solid #30446b;border-radius:16px;padding:15px 16px;margin-bottom:14px}
+.driver-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.driver-head strong{font-size:16px;color:#fff}
+.driver-notice{margin-top:10px;padding:10px 12px;border-radius:10px;font-size:13px;line-height:1.45;display:none}
+.driver-notice.ok{display:block;background:#143326;border:1px solid #2b7a57;color:#9cf2c7}
+.driver-notice.warn{display:block;background:#3a2b13;border:1px solid #8a6121;color:#fde68a}
+.driver-notice.err{display:block;background:#3d1b22;border:1px solid #8f2d3e;color:#fca5a5}
+.driver-form{margin-top:12px;display:flex;flex-direction:column;gap:8px}
+.driver-input,.driver-sel{width:100%;background:#0f1420;color:#eef3ff;border:1px solid #2f3c59;border-radius:10px;padding:9px 11px;font-size:16px}
+.driver-grid{display:flex;gap:8px;flex-wrap:wrap}
+.driver-grid label{flex:1;min-width:110px;font-size:12px;color:#9aa7bd;display:flex;flex-direction:column;gap:4px}
+.driver-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:4px}
+.btn{border:1px solid #344466;background:#1e2940;color:#eaf0ff;border-radius:10px;padding:9px 14px;font-size:14px;font-weight:600;cursor:pointer}
+.btn.primary{background:#2d5be3;border-color:#4472f7;color:#fff}
+.btn.danger{background:#a6202e;border-color:#d9384a;color:#fff}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.driver-logs{margin-top:10px;background:#0c1019;border:1px solid #232d42;border-radius:10px;padding:8px 10px;max-height:180px;overflow-y:auto;font-family:ui-monospace,Consolas,monospace;font-size:11.5px;color:#b8c5de;line-height:1.5}
+.row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.row strong{font-size:15.5px;color:#f3f6fc}
+.sub{font-size:13px;color:#9aa7bd;margin-top:4px}
+.path{font-size:11px;color:#68768f;margin-top:6px;word-break:break-all}
+.ok{font-size:11px;padding:2px 8px;border-radius:99px;background:#163829;color:#5ce0a0}
+.warn{font-size:11px;padding:2px 8px;border-radius:99px;background:#3f2222;color:#ff8a8a}
+.pill{font-size:11px;padding:2px 8px;border-radius:99px;background:#1e3561;color:#8cb4ff}
+</style></head>
+<body><div class="wrap">
+<h1>远程 Agent 控制台</h1>
+<p class="desc">复用同一套 ngrok 穿透与登录会话 · {{ROLE_COUNT}} 角色全员覆盖 · 自动发现桌面端 &amp; antigravity-cli 会话 · 有界自治驱动</p>
+
+<section class="driver-box" id="autoDriverBox">
+  <div class="driver-head">
+    <strong>🤖 有界自治驱动与夜班托管</strong>
+    <div style="display:flex;align-items:center;gap:8px">
+      <span class="pill" id="adStatusPill">加载中...</span>
+      <button class="btn danger" id="adStopBtn" type="button" style="display:none;padding:6px 12px;font-size:13px">🔴 一键急停</button>
+    </div>
+  </div>
+  <div class="sub" id="adMetaLine">遵循《有界自治驱动与夜班模式规范》：PM 达标满意自动停机 · 夜班(22:00-10:00)决策写夜班日志 · 5 条熔断阀</div>
+  <div class="driver-notice" id="adNotice"></div>
+  <div class="driver-form">
+    <input class="driver-input" id="adMission" type="text" placeholder="输入本轮目标（留空则自动推进现有 [DISPATCHED] 队列）">
+    <div class="driver-grid">
+      <label>验收执行角色（默认 PM_Ops）
+        <select class="driver-sel" id="adReviewRole">
+          <option value="PM_Ops">PM_Ops（执行PM · 默认推荐）</option>
+          <option value="PM">PM（顶层规划PM）</option>
+        </select>
+      </label>
+      <label>决策模式
+        <select class="driver-sel" id="adMode">
+          <option value="auto">自动（22:00-10:00 夜班托管）</option>
+          <option value="day">☀️ 白班（遇 PENDING 暂停等人类）</option>
+          <option value="night">🌙 夜班托管（PM 自主拍板写日志）</option>
+        </select>
+      </label>
+      <label>优先级作用域
+        <select class="driver-sel" id="adPriorityFilter">
+          <option value="ALL">ALL（全部优先级）</option>
+          <option value="P0_ONLY">P0_ONLY（仅跑 P0 紧急）</option>
+          <option value="P0_P1">P0_P1（仅跑 P0 + P1）</option>
+        </select>
+      </label>
+      <label>限定工单白名单（可选）
+        <input class="driver-input" id="adTicketIds" type="text" placeholder="如 T-20261205-021">
+      </label>
+      <label>总唤醒上限
+        <input class="driver-input" id="adMaxTotal" type="number" min="1" max="20" value="8">
+      </label>
+      <label>单单返工上限
+        <input class="driver-input" id="adMaxRetry" type="number" min="1" max="5" value="2">
+      </label>
+      <label>并发上限
+        <select class="driver-sel" id="adMaxConc">
+          <option value="1">1（推荐·防冲突）</option>
+          <option value="2">2（双路并行）</option>
+        </select>
+      </label>
+    </div>
+    <div class="driver-actions">
+      <button class="btn primary" id="adStartBtn" type="button">🚀 启动有界自治</button>
+      <button class="btn" id="adRefreshBtn" type="button">刷新状态</button>
+    </div>
+  </div>
+  <div class="driver-logs" id="adLogs">暂无自治驱动日志。</div>
+</section>
+
+<section class="driver-box" id="memoryArchiveBox" style="border-color:#2c4d4a;background:linear-gradient(145deg,#132227,#141a27)">
+  <div class="driver-head">
+    <strong>📦 长期记忆自动归档（零 Token）</strong>
+    <span class="pill" id="memStatusPill">检测中...</span>
+  </div>
+  <div class="sub" id="memMetaLine">每日 00:05 后及夜班停机自动归档前一日记忆（幂等防重 · 零空目录）</div>
+  <div class="driver-notice" id="memNotice"></div>
+  <div class="driver-actions" style="margin-top:10px">
+    <button class="btn primary" id="memRunBtn" type="button" style="background:#1c6b5a;border-color:#2b8f79">📦 立即手动归档</button>
+    <button class="btn" id="memWeeklyBtn" type="button">📝 提醒 PM 生成本周记忆摘要</button>
+  </div>
+</section>
+
+{{BUS_CARD}}
+<h2>DSH 项目</h2>
+<a class="card dsh" href="/">
+  <div class="row"><strong>FeiTuCart（DSH Web）</strong><span class="pill">原入口 /</span></div>
+  <div class="sub">进入原有 DSH Web 实时会话界面</div>
+</a>
+<h2>Antigravity 全部角色与工作区（/ag）</h2>
+<a class="card" href="/ag">
+  <div class="row"><strong>打开 Antigravity 控制台</strong><span class="pill">全部历史会话</span></div>
+  <div class="sub">查看桌面端 / antigravity-cli 全部历史记录、文件树编辑器与工单总线</div>
+</a>
+{{PROJECT_CARDS}}
+</div>
+<script src="/ag/assets/hub-client.js?v={{ASSET_VER}}"></script>
+</body></html>
