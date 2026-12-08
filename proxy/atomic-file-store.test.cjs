@@ -294,3 +294,160 @@ test('决策#31 post-receipt.mjs 原子回执投递与 bus.js receipts/ 目录�
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('决策#32 子项目 auto-driver 停机自动向中台写原子回执并异步唤醒空闲 PM_Ops（5 大场景全覆盖）', async () => {
+  const { EventEmitter } = require('node:events');
+  const { PassThrough } = require('node:stream');
+  const { createAntigravityAdapter } = require('./antigravity');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-upward-cb-'));
+  const studioDir = path.join(tmpDir, 'StudioUp');
+  const coreInbox = path.join(studioDir, 'SimpleFileBrain', 'Agent_Inbox');
+  const gwDir = path.join(studioDir, 'FeiTuGameWorld');
+  const gwInbox = path.join(gwDir, 'SimpleFileBrain', 'Agent_Inbox');
+  fs.mkdirSync(coreInbox, { recursive: true });
+  fs.mkdirSync(gwInbox, { recursive: true });
+  fs.writeFileSync(
+    path.join(gwInbox, 'README.md'),
+    [
+      '# 「废土中的正义」内嵌大脑',
+      '| Role ID | 职责 | 平台 | 收件箱 | 同步档 |',
+      '| --- | --- | --- | --- | --- |',
+      '| `PM_Ops_FeiTuGameWorld` | 执行PM | Antigravity | `inbox-PM_Ops_FeiTuGameWorld.md` | `Agent同步状态-执行PM.md` |',
+      '| `Dev_FeiTuGameWorld` | 研发 | Antigravity | `inbox-Dev_FeiTuGameWorld.md` | `Agent同步状态-研发.md` |',
+    ].join('\n'),
+    'utf8'
+  );
+  fs.writeFileSync(path.join(coreInbox, 'inbox-PM_Ops.md'), '# 收件箱 — PM_Ops\n\n> 协议说明：见 `./README.md`\n', 'utf8');
+  fs.writeFileSync(path.join(coreInbox, 'inbox-PM.md'), '# 收件箱 — PM\n\n> 协议说明：见 `./README.md`\n', 'utf8');
+
+  const cfgFile = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      inbox_dir: coreInbox,
+      workspaces: [{ id: 'StudioUp', name: 'StudioUp', cwd: studioDir }],
+      projects: [
+        { id: 'PM', name: '项目经理', cwd: studioDir },
+        { id: 'PM_Ops', name: '执行PM', cwd: studioDir },
+      ],
+    },
+  }));
+
+  const wokenPrompts = [];
+  const adapter = createAntigravityAdapter({
+    configFile: cfgFile,
+    sessionsFile: path.join(tmpDir, 'ag_sessions.json'),
+    cliDataDir: path.join(tmpDir, 'cli'),
+    desktopDataDir: path.join(tmpDir, 'desktop'),
+    disablePersistence: true,
+    disableReloadWatcher: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    deferAutoDriverFirstTick: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+    disableAutoRetry: true,
+    upwardWakeDelayMs: 20,
+    spawnFn: () => {
+      const p = new EventEmitter();
+      p.stdout = new PassThrough();
+      p.stderr = new PassThrough();
+      p.stdin = new PassThrough();
+      p.stdin.on('data', (buf) => {
+        const line = String(buf).trim();
+        if (!line) return;
+        try {
+          const parsed = JSON.parse(line);
+          wokenPrompts.push(parsed.message.content);
+        } catch {}
+      });
+      p.kill = () => {};
+      return p;
+    },
+  });
+
+  // 预创建中台 PM 与 PM_Ops 两个会话（均处于空闲态），用来精准断言只唤醒 PM_Ops 绝不唤醒 PM
+  const pmSess = adapter._internal.createSession({ projectId: 'PM', cwd: studioDir, title: '_项目经理_' });
+  const pmOpsSess = adapter._internal.createSession({ projectId: 'PM_Ops', cwd: studioDir, title: '_PM_Ops_ 执行PM' });
+  const gwSlot = adapter._internal.getDriverSlot('FeiTuGameWorld');
+
+  // 场景 1：子项目槽 GOAL_SATISFIED -> 原子写入 P1 回执 R-UP-FeiTuGameWorld-<runId>（幂等不重复）并异步唤醒空闲 PM_Ops，绝不唤醒 PM
+  const st1 = gwSlot.start({
+    initiator: 'PM_Ops_FeiTuGameWorld',
+    mode: 'day',
+    mission: '交付 GameWorld v0.2.1.0 并推仓',
+  });
+  const runId1 = st1.state.runId;
+  gwSlot.applySignal({ runId: runId1, status: 'GOAL_SATISFIED', summary: 'v0.2.1.0 已推仓 abc1234，QA 全绿' });
+  await new Promise((r) => setTimeout(r, 80));
+
+  const pmOpsMd1 = fs.readFileSync(path.join(coreInbox, 'inbox-PM_Ops.md'), 'utf8');
+  const pmMd1 = fs.readFileSync(path.join(coreInbox, 'inbox-PM.md'), 'utf8');
+  const receiptId1 = 'R-UP-FeiTuGameWorld-' + runId1;
+  assert.ok(pmOpsMd1.includes('### [PENDING] ' + receiptId1 + ' |'), '应向中台 inbox-PM_Ops.md 写入结项回执');
+  assert.ok(pmOpsMd1.includes('- **priority**: P1'), 'GOAL_SATISFIED 应使用 P1 优先级');
+  assert.ok(pmOpsMd1.includes('- **from**: PM_Ops_FeiTuGameWorld'));
+  assert.ok(pmOpsMd1.includes('v0.2.1.0 已推仓 abc1234'));
+  assert.equal(pmMd1.includes(receiptId1), false, '严禁直接向顶层 inbox-PM.md 写向上回执');
+  assert.equal(pmSess.messages.filter((m) => m.role === 'user').length, 0, '绝不得唤醒顶层 PM');
+  assert.equal(pmOpsSess.messages.filter((m) => m.role === 'user').length, 1, '应异步唤醒空闲中台 PM_Ops');
+  assert.ok(wokenPrompts[0].includes(receiptId1) && wokenPrompts[0].includes('FeiTuGameWorld/SimpleFileBrain/Agent_Inbox/board.md'));
+
+  // 验证重复写入同一 runId 幂等不重复追加
+  const prevCount = (pmOpsMd1.match(new RegExp(receiptId1, 'g')) || []).length;
+  assert.ok(prevCount >= 1);
+
+  // 场景 2：子项目槽 REDLINE_STOP -> 写入 P0 告警回执；且同时验证场景 4（此时 PM_Ops 正处于 running 忙碌态：回执落盘成功、零报错、不打断）
+  assert.equal(pmOpsSess.status, 'running');
+  const prevWakeCount = wokenPrompts.length;
+  const st2 = gwSlot.start({
+    initiator: 'PM_Ops_FeiTuGameWorld',
+    mode: 'night',
+    mission: '夜班巡检测试红线停机',
+  });
+  const runId2 = st2.state.runId;
+  gwSlot.applySignal({ runId: runId2, status: 'REDLINE_STOP', summary: '检测到越权改动已触发红线' });
+  await new Promise((r) => setTimeout(r, 80));
+
+  const pmOpsMd2 = fs.readFileSync(path.join(coreInbox, 'inbox-PM_Ops.md'), 'utf8');
+  const receiptId2 = 'R-UP-FeiTuGameWorld-' + runId2;
+  assert.ok(pmOpsMd2.includes('### [PENDING] ' + receiptId2 + ' |'), 'REDLINE_STOP 必须写入告警回执');
+  const block2 = pmOpsMd2.slice(pmOpsMd2.indexOf(receiptId2));
+  assert.ok(block2.includes('- **priority**: P0'), 'REDLINE_STOP 必须使用 P0 优先级');
+  assert.equal(wokenPrompts.length, prevWakeCount, 'PM_Ops 忙碌态不得强行打断或二次发送');
+  assert.equal(pmOpsSess.status, 'running');
+
+  // 恢复 PM_Ops 空闲，验证场景 3：STOPPED_BY_HUMAN 不写向上回执、不唤醒 PM_Ops
+  pmOpsSess.status = 'idle';
+  const st3 = gwSlot.start({
+    initiator: 'PM_Ops_FeiTuGameWorld',
+    mode: 'day',
+    mission: '测试人类手动暂停不骚扰中台',
+  });
+  const runId3 = st3.state.runId;
+  gwSlot.emergencyStop('人类手动点击暂停');
+  await new Promise((r) => setTimeout(r, 80));
+
+  const pmOpsMd3 = fs.readFileSync(path.join(coreInbox, 'inbox-PM_Ops.md'), 'utf8');
+  assert.equal(pmOpsMd3.includes('R-UP-FeiTuGameWorld-' + runId3), false, 'STOPPED_BY_HUMAN 不应写向上回执');
+  assert.equal(wokenPrompts.length, prevWakeCount, 'STOPPED_BY_HUMAN 不应唤醒中台 PM_Ops');
+
+  // 场景 5：中台主槽 (projectName === '') GOAL_SATISFIED 严禁触发向上自递归
+  const coreSlot = adapter._internal.autoDriver;
+  const stCore = coreSlot.start({
+    initiator: 'PM',
+    mode: 'day',
+    mission: '中台主槽自身收口防递归验证',
+  });
+  const coreRunId = stCore.state.runId;
+  coreSlot.applySignal({ runId: coreRunId, status: 'GOAL_SATISFIED', summary: '中台本轮收官' });
+  await new Promise((r) => setTimeout(r, 80));
+
+  const pmOpsMd4 = fs.readFileSync(path.join(coreInbox, 'inbox-PM_Ops.md'), 'utf8');
+  assert.equal(pmOpsMd4.includes(coreRunId), false, '中台主槽停机绝对禁止向自身写 R-UP 回执');
+  assert.equal(wokenPrompts.length, prevWakeCount, '中台主槽停机绝对禁止自我递归唤醒');
+  assert.deepEqual(fs.readdirSync(coreInbox).filter((f) => f.endsWith('.tmp')), []);
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

@@ -414,6 +414,18 @@ function createAutoDriver(deps) {
           reason: state.stopReason,
           effectiveMode: state.effectiveMode,
           runId: state.runId,
+          projectName,
+          slotId,
+          reviewRoleId: getActiveReviewRoleId(),
+          initiator: state.initiator,
+          mission: state.mission,
+          pmSummary: state.pmSummary || '',
+          humanNotice: state.humanNotice || '',
+          stoppedAt: state.stoppedAt,
+          counters: {
+            round: (state.counters && state.counters.round) || 0,
+            totalDispatches: (state.counters && state.counters.totalDispatches) || 0,
+          },
         });
       } catch (e) {
         log('[auto-driver] onStop hook error: ' + e.message);
@@ -447,7 +459,10 @@ function createAutoDriver(deps) {
       '  `node H:\\Works\\dsh-remote\\proxy\\auto-driver-cli.mjs signal' + cliProjectFlag + ' --run ' + state.runId + ' --status GOAL_SATISFIED --summary "<一页纸总结>"`',
       '  （或在对应工单 `reply` 中写入 `STOP[' + state.runId + ']: GOAL_SATISFIED`），调度器将立即优雅停机并通知人类查看。',
       '- Git 提交/推送仍由 ' + reviewer + ' 单口统一把关，执行角色只管开发与自测。',
-    ].join('\n');
+      projectName
+        ? ('- **子项目停机自动向上回传**：停机前请总结本轮版本/commit/QA 结果及待转中台需求清单，停机时调度器亦会自动向中台 `SimpleFileBrain/Agent_Inbox/inbox-PM_Ops.md` 写结项回执并唤醒中台 `PM_Ops`。')
+        : '',
+    ].filter(Boolean).join('\n');
   }
 
   function formatScopeSummary() {

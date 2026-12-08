@@ -3268,6 +3268,123 @@ function createAntigravityAdapter(options) {
   });
 
   const projectDriverSlots = new Map();
+  const upwardWakeTimers = new Set();
+  const UPWARD_CALLBACK_STATUSES = new Set(['GOAL_SATISFIED', 'REDLINE_STOP', 'LIMIT_REACHED', 'FUSE_TRIPPED']);
+  const disableUpwardWake = Boolean(opts.disableUpwardWake);
+  const upwardWakeDelayMs = opts.upwardWakeDelayMs != null ? Math.max(0, Number(opts.upwardWakeDelayMs)) : 300;
+
+  function buildUpwardWakePrompt(prj, receiptId, info) {
+    const status = String((info && info.status) || 'GOAL_SATISFIED');
+    const isAlert = status !== 'GOAL_SATISFIED';
+    return [
+      '【子项目自治槽位停机向上回传 · ' + prj + '（' + status + '）】',
+      '- **回执编号**：`' + receiptId + '`（已原子写入 `SimpleFileBrain/Agent_Inbox/inbox-PM_Ops.md`）',
+      '- **来源项目**：`' + prj + '` · **runId**：`' + ((info && info.runId) || '') + '` · **停机原因**：' + ((info && info.reason) || status),
+      (info && info.pmSummary) ? ('- **项目执行 PM 总结**：' + String(info.pmSummary).replace(/\r?\n/g, ' ').slice(0, 360)) : '',
+      '',
+      '请你作为中台 `PM_Ops` 执行以下结项同步动作（' + (isAlert ? '异常停机请优先排查告警' : '正常结项闭环') + '）：',
+      '1. 查阅 `SimpleFileBrain/Agent_Inbox/inbox-PM_Ops.md` 中刚收到的 `' + receiptId + '` 结项回执及 `' + prj + '/SimpleFileBrain/Agent_Inbox/board.md`；',
+      '2. 将 `' + prj + '` 最新版本号、commit 与里程碑状态同步更新至全局 `SimpleFileBrain/Agent_Inbox/board.md`；',
+      '3. 检查子项目是否有待转中台的需求缺口需要统筹分单或上呈顶层 `PM`/人类；',
+      '4. 完成后将 `' + receiptId + '` 标为 `[DONE]` 并在 `SimpleFileBrain/Agent_Inbox/inbox-PM.md` 留一句轻量摘要（绝不直接强行唤醒顶层 `PM` 打扰人类对话）。',
+    ].filter(Boolean).join('\n');
+  }
+
+  function handleSubprojectDriverStop(prj, info) {
+    // 严防自递归：中台主槽 (prj === '') 绝对禁止触发向上回调
+    if (!prj || !info) return { written: false, woken: false, skipped: 'core-or-empty' };
+    const st = String(info.status || '').toUpperCase();
+    if (!UPWARD_CALLBACK_STATUSES.has(st)) {
+      return { written: false, woken: false, skipped: 'non-callback-status:' + st };
+    }
+    const coreInbox = getInboxDir();
+    if (!coreInbox) return { written: false, woken: false, skipped: 'no-core-inbox' };
+
+    const runId = String(info.runId || 'unknown').trim() || 'unknown';
+    const receiptId = 'R-UP-' + prj + '-' + runId;
+    const priority = st === 'GOAL_SATISFIED' ? 'P1' : 'P0';
+    const fromRole = String(info.reviewRoleId || ('PM_Ops_' + prj)).trim();
+    const counters = info.counters || {};
+    const round = Number(counters.round) || 0;
+    const totalDispatches = Number(counters.totalDispatches) || 0;
+    const nowStr = formatLocalTime(info.stoppedAt || Date.now()).slice(0, 16);
+    const titleTag = st === 'GOAL_SATISFIED' ? '子项目结项回执' : ('子项目异常停机告警 · ' + st);
+    const title = '[' + titleTag + '] ' + prj + ' 槽位停机（' + runId + '）';
+    const refText = '`' + prj + '/SimpleFileBrain/Agent_Inbox/board.md`, `' + prj + '/SimpleFileBrain/Agent_Inbox/auto-driver-state.json`';
+    const detailParts = [
+      '子项目 `' + prj + '` 自治槽位（`runId=' + runId + '`）已停机，状态=`' + st + '`',
+      '原因：' + String(info.reason || st).replace(/[\r\n]+/g, ' '),
+      '轮次/派单：' + round + '/' + totalDispatches,
+    ];
+    if (info.mission) detailParts.push('目标：' + String(info.mission).replace(/[\r\n]+/g, ' ').slice(0, 200));
+    if (info.pmSummary) detailParts.push('项目 PM 总结：' + String(info.pmSummary).replace(/[\r\n]+/g, ' ').slice(0, 320));
+    const block = [
+      '### [PENDING] ' + receiptId + ' | ' + title,
+      '- **from**: ' + fromRole,
+      '- **to**: PM_Ops',
+      '- **priority**: ' + priority,
+      '- **created**: ' + nowStr,
+      '- **ref**: ' + refText,
+      '- **detail**: ' + detailParts.join('；'),
+      '- **reply**: （待中台 PM_Ops 同步全局 board.md、排查待转中台需求后标为 [DONE]）',
+    ].join('\n') + '\n';
+
+    const pmOpsInboxFile = path.join(coreInbox, 'inbox-PM_Ops.md');
+    let written = false;
+    let alreadyExists = false;
+    try {
+      const updRes = atomicStore.atomicUpdateFileSync(pmOpsInboxFile, (existing, exists) => {
+        const cur = exists && existing ? existing : '# 收件箱 — PM_Ops\n\n> 协议说明：见 `./README.md`\n';
+        const dupRe = new RegExp('^###\\s+\\[(?:PENDING|DISPATCHED|DONE|REJECTED)\\]\\s+' + receiptId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*\\|', 'm');
+        if (dupRe.test(cur)) {
+          alreadyExists = true;
+          return undefined;
+        }
+        const eol = cur.includes('\r\n') ? '\r\n' : '\n';
+        const normalizedBlock = eol === '\r\n' ? block.replace(/\n/g, '\r\n') : block;
+        const prefix = cur.length === 0 ? '' : (cur.endsWith(eol + eol) ? '' : (cur.endsWith(eol) ? eol : (eol + eol)));
+        return cur + prefix + normalizedBlock;
+      });
+      written = Boolean(updRes && updRes.written);
+      log('[ag] subproject upward receipt ' + (alreadyExists ? 'already exists (skipped)' : 'persisted') + ': ' + receiptId + ' -> ' + pmOpsInboxFile);
+    } catch (e) {
+      log('[ag] subproject upward receipt write failed [' + prj + ']: ' + (e && e.message));
+      return { written: false, woken: false, error: e && e.message };
+    }
+
+    if (disableUpwardWake || alreadyExists) {
+      return { written, alreadyExists, woken: false, receiptId };
+    }
+
+    if (!hasMappedRoleSession('PM_Ops')) {
+      log('[ag] upward wake skipped: core PM_Ops role not mapped (receipt ' + receiptId + ' persisted)');
+      return { written, alreadyExists, woken: false, receiptId, wakeSkipped: 'unmapped' };
+    }
+
+    const timer = setTimeout(() => {
+      upwardWakeTimers.delete(timer);
+      try {
+        if (!hasMappedRoleSession('PM_Ops')) {
+          log('[ag] upward wake skipped on fire: core PM_Ops role not mapped');
+          return;
+        }
+        const { targetSession } = resolveOrCreateRoleSession('PM_Ops');
+        if (!targetSession) return;
+        if (targetSession.status === 'running') {
+          log('[ag] upward wake skipped: core PM_Ops is busy (receipt ' + receiptId + ' safely persisted in inbox-PM_Ops.md)');
+          return;
+        }
+        const wakePrompt = buildUpwardWakePrompt(prj, receiptId, info);
+        sendUserMessage(targetSession, wakePrompt);
+        log('[ag] upward wake dispatched to idle core PM_Ops for ' + receiptId);
+      } catch (wakeErr) {
+        log('[ag] upward wake non-fatal error [' + receiptId + ']: ' + (wakeErr && wakeErr.message));
+      }
+    }, upwardWakeDelayMs);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    upwardWakeTimers.add(timer);
+    return { written, alreadyExists, woken: true, receiptId };
+  }
 
   function getProjectsForSlot(projectName) {
     const base = getProjects();
@@ -3288,6 +3405,13 @@ function createAntigravityAdapter(options) {
       hasRoleSession: hasMappedRoleSession,
       onStop: (info) => {
         memoryArchiver.onAutoDriverStop(info);
+        if (prj) {
+          try {
+            handleSubprojectDriverStop(prj, info);
+          } catch (e) {
+            log('[ag] handleSubprojectDriverStop error [' + prj + ']: ' + (e && e.message));
+          }
+        }
       },
       dispatchRolePrompt: ({ roleId, prompt }) => {
         const { targetProj, targetSession } = resolveOrCreateRoleSession(roleId);
@@ -4885,6 +5009,10 @@ function createAntigravityAdapter(options) {
 
   function shutdown() {
     autoDriver.shutdown();
+    for (const t of upwardWakeTimers) {
+      clearTimeout(t);
+    }
+    upwardWakeTimers.clear();
     for (const slot of projectDriverSlots.values()) {
       try { slot.shutdown(); } catch (e) {}
     }
