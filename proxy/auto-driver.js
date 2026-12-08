@@ -158,12 +158,26 @@ function ticketMatchesScope(ticket, scope) {
 function createAutoDriver(deps) {
   const projectName = String(deps.projectName || '').trim();
   const slotId = projectName || 'core';
-  const brainFolder = projectName ? ('SimpleFileBrain_' + projectName) : 'SimpleFileBrain';
+  const getInboxDir = deps.getInboxDir;
+  const resolveSlotBrainFolder = () => {
+    if (!projectName) return 'SimpleFileBrain';
+    if (deps.brainRelPath) return String(deps.brainRelPath).trim() || (projectName + '/SimpleFileBrain');
+    try {
+      const ib = typeof getInboxDir === 'function' ? String(getInboxDir() || '') : '';
+      if (ib) {
+        const parentName = path.basename(path.dirname(path.resolve(ib)));
+        if (parentName.toLowerCase() === ('simplefilebrain_' + projectName).toLowerCase()) {
+          return parentName;
+        }
+      }
+    } catch (e) {}
+    return projectName + '/SimpleFileBrain';
+  };
+  const brainFolder = resolveSlotBrainFolder();
   const cliProjectFlag = projectName ? (' --project ' + projectName) : '';
   const preferredReviewRole = String(
     deps.defaultReviewRoleId || (projectName ? ('PM_Ops_' + projectName) : DEFAULT_PREFERRED_REVIEW_ROLE)
   ).trim();
-  const getInboxDir = deps.getInboxDir;
   const getProjects = deps.getProjects;
   const hasRoleSession = typeof deps.hasRoleSession === 'function' ? deps.hasRoleSession : null;
   const dispatchRolePrompt = deps.dispatchRolePrompt; // ({ roleId, prompt, ticketId }) => { sessionId, cwd, session }

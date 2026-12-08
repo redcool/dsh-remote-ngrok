@@ -2828,8 +2828,10 @@ test('T-20261207-027: MoE federated studios discovery, create studio/subproject 
     spawnSessions: true,
   });
   assert.equal(okSub.status, 201);
-  assert.equal(okSub.json.brainName, 'SimpleFileBrain_FeiTuDemo');
-  assert.equal(scriptCalls.some((c) => c.args[0].endsWith('create-project-brain.mjs') && c.args.includes('--init-git') && c.args.includes('FeiTuDemo')), true);
+  assert.equal(okSub.json.brainName, 'FeiTuDemo/SimpleFileBrain');
+  assert.equal(okSub.json.relativeBrainPath, 'FeiTuDemo/SimpleFileBrain');
+  assert.equal(okSub.json.isEmbedded, true);
+  assert.equal(scriptCalls.some((c) => c.args[0].endsWith('create-project-brain.mjs') && !c.args.includes('--init-git') && c.args.includes('FeiTuDemo')), true);
   assert.equal(scriptCalls.some((c) => c.args[0].endsWith('spawn-studio-sessions.mjs') && c.args.includes('--project') && c.args.includes('FeiTuDemo')), true);
 
   // 3. 新建工作室 API + 可选 bootstrap-studio --skip-clone
@@ -3019,6 +3021,251 @@ test('T-20261207-032: POST /ag/api/studios/import 导入已有工作室、按身
   const sm = /<script>([\s\S]*?)<\/script>/.exec(html);
   assert.ok(sm);
   new Function(sm[1]);
+
+  adapter.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('reload-proxy.flag 保险兼容：纯文本、空文件与缺 requestedAt 的 JSON 均可触发优雅重载且消费后不循环', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-reload-compat-'));
+  const flagFile = path.join(tmpDir, 'reload-proxy.flag');
+
+  const makeAdapter = (onExit) => createAntigravityAdapter({
+    agyBin: process.execPath,
+    defaultCwd: tmpDir,
+    stateFile: path.join(tmpDir, 'ag_sessions.json'),
+    agyHome: path.join(tmpDir, 'agy_home'),
+    appDataDir: path.join(tmpDir, 'appdata'),
+    autoDriver: { stateFile: path.join(tmpDir, 'ad.json'), auditFile: path.join(tmpDir, 'ad.jsonl') },
+    disablePersistence: true,
+    reloadFlagFile: flagFile,
+    reloadPollMs: 25,
+    reloadSettleMs: 15,
+    exitFn: onExit,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    deferAutoDriverFirstTick: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+  });
+
+  // 1. 纯文本标记 -> 正常触发重载并规范回写为含 consumedAt 的 JSON
+  let exit1 = null;
+  const a1 = makeAdapter((c) => { exit1 = c; });
+  fs.writeFileSync(flagFile, 'reload requested by PM_Ops plain text', 'utf8');
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(exit1, 0);
+  const consumed1 = JSON.parse(fs.readFileSync(flagFile, 'utf8'));
+  assert.ok(consumed1.consumedAt > 0);
+  assert.equal(consumed1.reason, 'reload requested by PM_Ops plain text');
+  a1.shutdown();
+
+  // 2. 重启后的新实例面对已消费的 JSON 不应二次触发（防止死循环）
+  let exit2 = null;
+  const a2 = makeAdapter((c) => { exit2 = c; });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(exit2, null);
+
+  // 3. 空文件标记 -> 回退 mtimeMs 正常触发重载并回写 JSON
+  fs.writeFileSync(flagFile, '', 'utf8');
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(exit2, 0);
+  const consumed2 = JSON.parse(fs.readFileSync(flagFile, 'utf8'));
+  assert.ok(consumed2.consumedAt > 0);
+  a2.shutdown();
+
+  // 4. 缺少 requestedAt 的 JSON -> 回退 mtimeMs 正常触发重载
+  let exit3 = null;
+  const a3 = makeAdapter((c) => { exit3 = c; });
+  fs.writeFileSync(flagFile, JSON.stringify({ reason: 'partial-json' }), 'utf8');
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(exit3, 0);
+  const consumed3 = JSON.parse(fs.readFileSync(flagFile, 'utf8'));
+  assert.ok(consumed3.consumedAt > 0);
+  assert.equal(consumed3.reason, 'partial-json');
+  a3.shutdown();
+
+  // 5. 陈旧的纯文本文件（mtime 早于启动时间 30s）不应触发误重载
+  fs.writeFileSync(flagFile, 'stale plain text', 'utf8');
+  const oldSec = (Date.now() - 30000) / 1000;
+  fs.utimesSync(flagFile, oldSec, oldSec);
+  let exit4 = null;
+  const a4 = makeAdapter((c) => { exit4 = c; });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(exit4, null);
+  a4.shutdown();
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('T-20261208-001: 决策 #25 项目内嵌 <Project>/SimpleFileBrain/ 优先发现、旧 SimpleFileBrain_* 回退、无嵌套 .git 归档与 --project 槽位', async () => {
+  const { Readable } = require('stream');
+  const { execFileSync } = require('child_process');
+  const memoryArchiveMod = require('./memory-archive.js');
+  const bus = require('./bus.js');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-embedded-brain-'));
+  const studioDir = path.join(tmpDir, 'StudioV25');
+  const coreInbox = path.join(studioDir, 'SimpleFileBrain', 'Agent_Inbox');
+  fs.mkdirSync(coreInbox, { recursive: true });
+  fs.mkdirSync(path.join(studioDir, 'SimpleFileBrain', 'Human_AI_Sync_Info'), { recursive: true });
+  fs.writeFileSync(
+    path.join(coreInbox, 'README.md'),
+    '# 中台\n| `PM` | 总控PM | Antigravity | `inbox-PM.md` | `Agent同步状态-项目管理.md` |\n| `ToolsDev` | 工具开发 | Antigravity | `inbox-ToolsDev.md` | `Agent同步状态-工具开发.md` |\n',
+    'utf8'
+  );
+  // 假中台归档脚本供联邦记忆归档单测调用
+  const scriptsDir = path.join(studioDir, 'FTAgentSkills', 'ft-multi-agent-game-studio', 'scripts');
+  fs.mkdirSync(scriptsDir, { recursive: true });
+  fs.writeFileSync(path.join(scriptsDir, 'archive-daily-memory.mjs'), 'console.log("core archived ok");\n', 'utf8');
+
+  // 1. 项目内嵌大脑：FeiTuGameWorld/SimpleFileBrain/（无嵌套 .git，同时故意保留同名旧 SimpleFileBrain_FeiTuGameWorld/ 验证优先内嵌不重复）
+  const embBrain = path.join(studioDir, 'FeiTuGameWorld', 'SimpleFileBrain');
+  fs.mkdirSync(path.join(embBrain, 'Agent_Inbox'), { recursive: true });
+  fs.mkdirSync(path.join(embBrain, 'Human_AI_Sync_Info', 'agents', 'Dev_FeiTuGameWorld'), { recursive: true });
+  fs.writeFileSync(path.join(embBrain, 'Readme.md'), '# FeiTuGameWorld/SimpleFileBrain — 「废土中的正义」项目内嵌记忆大脑\n', 'utf8');
+  fs.writeFileSync(
+    path.join(embBrain, 'Agent_Inbox', 'README.md'),
+    '# 项目工单总线协议 — 「废土中的正义」（`FeiTuGameWorld`）\n| `PM_Ops_FeiTuGameWorld` | 废土中的正义·执行PM | Antigravity | `inbox-PM_Ops_FeiTuGameWorld.md` | `Agent同步状态-执行PM.md` |\n| `Dev_FeiTuGameWorld` | 废土中的正义·研发 | Antigravity | `inbox-Dev_FeiTuGameWorld.md` | `Agent同步状态-研发.md` |\n',
+    'utf8'
+  );
+  fs.writeFileSync(path.join(embBrain, 'Human_AI_Sync_Info', 'Agent同步状态-研发.md'), '# 研发状态\n内嵌大脑实测\n', 'utf8');
+  fs.writeFileSync(path.join(embBrain, 'Human_AI_Sync_Info', 'agents', 'Dev_FeiTuGameWorld', 'Dev_2026-12-08_sample.md'), '# 示例工单\n内嵌归档\n', 'utf8');
+  fs.writeFileSync(path.join(embBrain, 'Agent_Inbox', 'board.md'), '# 看板\n', 'utf8');
+  fs.writeFileSync(path.join(embBrain, 'Agent_Inbox', 'inbox-Dev_FeiTuGameWorld.md'), '# 收件箱\n', 'utf8');
+
+  // 同名旧外置目录（应被内嵌优先去重，绝不重复返回）
+  const dupLegacy = path.join(studioDir, 'SimpleFileBrain_FeiTuGameWorld');
+  fs.mkdirSync(path.join(dupLegacy, 'Agent_Inbox'), { recursive: true });
+
+  // 2. 仅有旧外置目录的兼容项目：SimpleFileBrain_LegacyPrj/
+  const legacyBrain = path.join(studioDir, 'SimpleFileBrain_LegacyPrj');
+  fs.mkdirSync(path.join(legacyBrain, 'Agent_Inbox'), { recursive: true });
+  fs.writeFileSync(
+    path.join(legacyBrain, 'Agent_Inbox', 'README.md'),
+    '# 兼容旧项目（`LegacyPrj`）\n| `Dev_LegacyPrj` | 旧项目·研发 | Antigravity | `inbox-Dev_LegacyPrj.md` | `Agent同步状态-研发.md` |\n',
+    'utf8'
+  );
+
+  // 3. 噪声/非项目目录（必须自动忽略：.trash / SharedAssets / FTCommonTools / 无 Agent_Inbox 的目录 / 深层 vendor）
+  fs.mkdirSync(path.join(studioDir, '.trash', 'OldPrj', 'SimpleFileBrain', 'Agent_Inbox'), { recursive: true });
+  fs.mkdirSync(path.join(studioDir, 'SharedAssets', 'SimpleFileBrain', 'Agent_Inbox'), { recursive: true });
+  fs.mkdirSync(path.join(studioDir, 'FTCommonTools', 'SimpleFileBrain', 'Agent_Inbox'), { recursive: true });
+  fs.mkdirSync(path.join(studioDir, 'NoInboxDir', 'SimpleFileBrain'), { recursive: true });
+  fs.mkdirSync(path.join(studioDir, 'FeiTuGameWorld', 'vendor', 'DeepPkg', 'SimpleFileBrain', 'Agent_Inbox'), { recursive: true });
+
+  // 验证 discoverStudioBrains 精准输出：1 中台 + 1 内嵌 FeiTuGameWorld + 1 兼容 LegacyPrj（共 3 个）
+  const discovered = memoryArchiveMod.discoverStudioBrains(studioDir);
+  assert.equal(discovered.length, 3);
+  assert.equal(discovered[0].isCore, true);
+  assert.equal(discovered[0].relativeBrainPath, 'SimpleFileBrain');
+  const gw = discovered.find((b) => b.project === 'FeiTuGameWorld');
+  assert.ok(gw);
+  assert.equal(gw.isEmbedded, true);
+  assert.equal(gw.relativeBrainPath, 'FeiTuGameWorld/SimpleFileBrain');
+  assert.equal(gw.dir, embBrain);
+  const leg = discovered.find((b) => b.project === 'LegacyPrj');
+  assert.ok(leg);
+  assert.equal(leg.isEmbedded, false);
+  assert.equal(leg.relativeBrainPath, 'SimpleFileBrain_LegacyPrj');
+
+  // 验证 bus.resolveInboxDirForProject 与 resolveBrainRelPathForProject 优先内嵌、回退旧目录
+  assert.equal(bus.resolveInboxDirForProject(coreInbox, 'FeiTuGameWorld'), path.join(embBrain, 'Agent_Inbox'));
+  assert.equal(bus.resolveBrainRelPathForProject(coreInbox, 'FeiTuGameWorld'), 'FeiTuGameWorld/SimpleFileBrain');
+  assert.equal(bus.resolveInboxDirForProject(coreInbox, 'LegacyPrj'), path.join(legacyBrain, 'Agent_Inbox'));
+  assert.equal(bus.resolveBrainRelPathForProject(coreInbox, 'LegacyPrj'), 'SimpleFileBrain_LegacyPrj');
+
+  const configPath = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(configPath, JSON.stringify({
+    antigravity: {
+      inbox_dir: coreInbox,
+      workspaces: [{ id: 'StudioV25', name: 'StudioV25', cwd: studioDir }],
+      projects: [{ id: 'ToolsDev', name: '工具开发', cwd: studioDir }],
+    },
+  }), 'utf8');
+
+  const adapter = createAntigravityAdapter({
+    agyBin: process.execPath,
+    defaultCwd: studioDir,
+    configFile: configPath,
+    stateFile: path.join(tmpDir, 'ag_sessions.json'),
+    agyHome: path.join(tmpDir, 'agy_home'),
+    appDataDir: path.join(tmpDir, 'appdata'),
+    autoDriver: { stateFile: path.join(tmpDir, 'ad.json'), auditFile: path.join(tmpDir, 'ad.jsonl') },
+    disablePersistence: true,
+    disableReloadWatcher: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    deferAutoDriverFirstTick: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+  });
+
+  async function callApi(method, url, body) {
+    const req = body !== undefined ? Readable.from([JSON.stringify(body)]) : Readable.from([]);
+    req.method = method;
+    req.url = url;
+    req.headers = {};
+    let status = 0;
+    const chunks = [];
+    await adapter.handleRequest(req, {
+      writeHead(c) { status = c; },
+      end(b) { if (b) chunks.push(Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8')); },
+    });
+    return { status, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
+  }
+
+  // 验证 /ag/api/studios/refresh 返回内嵌大脑字段与精准 recoveryPrompt（不含旧 SimpleFileBrain_FeiTuGameWorld）
+  const refRes = await callApi('POST', '/ag/api/studios/refresh', {});
+  assert.equal(refRes.status, 200);
+  const st = refRes.json.studios[0];
+  assert.equal(st.subprojects.length, 2);
+  const spGw = st.subprojects.find((s) => s.id === 'FeiTuGameWorld');
+  assert.equal(spGw.isEmbedded, true);
+  assert.equal(spGw.relativeBrainPath, 'FeiTuGameWorld/SimpleFileBrain');
+  assert.equal(spGw.brainDir, embBrain);
+  assert.equal(spGw.hasNestedGit, false);
+  const devGw = spGw.roles.find((r) => r.id === 'Dev_FeiTuGameWorld');
+  assert.ok(devGw);
+  assert.match(devGw.recoveryPrompt, /FeiTuGameWorld\/SimpleFileBrain\/Agent_Inbox\/README\.md/);
+  assert.match(devGw.recoveryPrompt, /FeiTuGameWorld\/SimpleFileBrain\/Agent_Inbox\/inbox-Dev_FeiTuGameWorld\.md/);
+  assert.match(devGw.recoveryPrompt, /FeiTuGameWorld\/SimpleFileBrain\/Human_AI_Sync_Info\/Agent同步状态-研发\.md/);
+  assert.equal(devGw.recoveryPrompt.includes('SimpleFileBrain_FeiTuGameWorld'), false);
+
+  // 验证旧兼容项目 LegacyPrj 依然正常返回与找回记忆
+  const spLeg = st.subprojects.find((s) => s.id === 'LegacyPrj');
+  assert.equal(spLeg.isEmbedded, false);
+  assert.equal(spLeg.relativeBrainPath, 'SimpleFileBrain_LegacyPrj');
+
+  // 验证无嵌套 .git 的项目内嵌大脑联邦归档幂等成功
+  const arc1 = await adapter._internal.memoryArchiver.runArchive({ date: '2026-12-08', reason: 'test-v25' });
+  assert.equal(arc1.ok, true);
+  const gwArc = arc1.subprojectBrains.find((b) => b.project === 'FeiTuGameWorld');
+  assert.ok(gwArc);
+  assert.equal(gwArc.isEmbedded, true);
+  assert.equal(gwArc.writtenCount >= 2, true);
+  assert.equal(fs.existsSync(path.join(embBrain, 'MemoryArchive', '2026', '12', 'W2', 'MANIFEST.md')), true);
+  const arc2 = await adapter._internal.memoryArchiver.runArchive({ date: '2026-12-08', reason: 'test-v25-idem' });
+  assert.equal(arc2.subprojectBrains.find((b) => b.project === 'FeiTuGameWorld').writtenCount, 0);
+
+  // 验证多项目并行 auto-driver 槽位与 auto-driver-cli.mjs --project 精准落盘至内嵌 <Project>/SimpleFileBrain/Agent_Inbox/
+  const startGw = await callApi('POST', '/ag/api/auto-driver/start?project=FeiTuGameWorld', {
+    mode: 'day',
+    scope: 'ALL',
+    maxDurationMinutes: 20,
+    maxRounds: 2,
+  });
+  assert.equal(startGw.status, 200);
+  assert.equal(fs.existsSync(path.join(embBrain, 'Agent_Inbox', 'auto-driver-state.json')), true);
+  const cliOut = execFileSync(process.execPath, [
+    path.join(__dirname, 'auto-driver-cli.mjs'),
+    'status',
+    '--inbox', coreInbox,
+    '--project', 'FeiTuGameWorld',
+  ], { encoding: 'utf8' });
+  const cliJson = JSON.parse(cliOut);
+  assert.equal(cliJson.slotId, 'FeiTuGameWorld');
+  assert.equal(cliJson.state.runId, startGw.json.state.runId);
 
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });

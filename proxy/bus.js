@@ -8,6 +8,14 @@ const STATUS_ORDER = { PENDING: 0, DISPATCHED: 1, DONE: 2, REJECTED: 3 };
 const SAFE_ROLE_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const SAFE_PROJECT_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
+function resolveStudioRootFromCoreInbox(coreInboxDir) {
+  const base = String(coreInboxDir || '').trim();
+  if (!base) return '';
+  const norm = path.resolve(base);
+  const parent = path.dirname(norm);
+  return /^simplefilebrain/i.test(path.basename(parent)) ? path.dirname(parent) : parent;
+}
+
 function resolveInboxDirForProject(coreInboxDir, projectName) {
   const base = String(coreInboxDir || '').trim();
   const prj = String(projectName || '').trim();
@@ -16,10 +24,27 @@ function resolveInboxDirForProject(coreInboxDir, projectName) {
     throw new Error('非法子项目名（仅允许字母/数字/下划线/短横线）：' + prj);
   }
   if (!base) return '';
-  const norm = path.resolve(base);
-  const parent = path.dirname(norm);
-  const studioRoot = /^simplefilebrain/i.test(path.basename(parent)) ? path.dirname(parent) : parent;
-  return path.join(studioRoot, 'SimpleFileBrain_' + prj, 'Agent_Inbox');
+  const studioRoot = resolveStudioRootFromCoreInbox(base);
+  const embeddedInbox = path.join(studioRoot, prj, 'SimpleFileBrain', 'Agent_Inbox');
+  if (fs.existsSync(embeddedInbox)) return embeddedInbox;
+  const legacyInbox = path.join(studioRoot, 'SimpleFileBrain_' + prj, 'Agent_Inbox');
+  if (fs.existsSync(legacyInbox)) return legacyInbox;
+  return embeddedInbox;
+}
+
+function resolveBrainRelPathForProject(coreInboxDir, projectName) {
+  const prj = String(projectName || '').trim();
+  if (!prj || prj.toLowerCase() === 'core') return 'SimpleFileBrain';
+  if (!SAFE_PROJECT_RE.test(prj)) return prj + '/SimpleFileBrain';
+  const base = String(coreInboxDir || '').trim();
+  if (base) {
+    const studioRoot = resolveStudioRootFromCoreInbox(base);
+    const embeddedInbox = path.join(studioRoot, prj, 'SimpleFileBrain', 'Agent_Inbox');
+    if (fs.existsSync(embeddedInbox)) return prj + '/SimpleFileBrain';
+    const legacyInbox = path.join(studioRoot, 'SimpleFileBrain_' + prj, 'Agent_Inbox');
+    if (fs.existsSync(legacyInbox)) return 'SimpleFileBrain_' + prj;
+  }
+  return prj + '/SimpleFileBrain';
 }
 const TICKET_HEADER_RE = /^###\s+\[(PENDING|DISPATCHED|DONE|REJECTED)\]\s+([A-Za-z0-9_-]+)\s*\|\s*(.+?)\s*$/;
 const FIELD_RE = /^-\s+\*\*([a-zA-Z0-9_-]+)\*\*\s*:\s*(.*)$/;
@@ -330,5 +355,6 @@ module.exports = {
   updateTicketStatus,
   buildDispatchPrompt,
   resolveInboxDirForProject,
+  resolveBrainRelPathForProject,
   SAFE_PROJECT_RE,
 };

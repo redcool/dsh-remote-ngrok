@@ -628,7 +628,7 @@ details.sec-group summary::-webkit-details-marker{display:none}
         <button class="btn sm" id="btnCloseImportModal" type="button">关闭</button>
       </div>
       <div class="modal-body">
-        <div class="item-sub">输入或浏览已包含 <code>SimpleFileBrain/</code> 的工作室根目录，自动扫描中台大脑与全部 <code>SimpleFileBrain_*</code> 子项目，将 AG 会话按 Agent 身份与项目归属展示（只读扫描，绝不改写磁盘目录）。</div>
+        <div class="item-sub">输入或浏览已包含 <code>SimpleFileBrain/</code> 的工作室根目录，自动扫描中台大脑与全部项目内嵌 <code>&lt;项目&gt;/SimpleFileBrain/</code>（兼容旧 <code>SimpleFileBrain_*</code>），将 AG 会话按 Agent 身份与项目归属展示（只读扫描，绝不改写磁盘目录）。</div>
         <input class="modal-input" id="importStudioCwdInput" type="text" placeholder="工作室根目录绝对路径（例如 H:\aiworks\openGamePrj）">
         <div style="display:flex;gap:6px;align-items:center">
           <button class="btn sm" id="btnImportDrives" type="button">盘符</button>
@@ -2817,7 +2817,9 @@ details.sec-group summary::-webkit-details-marker{display:none}
         label: r.label || r.shortLabel || r.id,
         shortLabel: r.shortLabel || r.label || r.id,
         title: r.title || r.label || r.id,
-        brainName: r.brainName || 'SimpleFileBrain',
+        brainName: r.relativeBrainPath || r.brainName || 'SimpleFileBrain',
+        relativeBrainPath: r.relativeBrainPath || r.brainName || 'SimpleFileBrain',
+        isEmbedded: Boolean(r.isEmbedded),
         recoveryPrompt: r.recoveryPrompt || '',
         cwd: r.cwd || fallbackCwd || '',
         platform: r.platform || 'Antigravity',
@@ -2921,7 +2923,8 @@ details.sec-group summary::-webkit-details-marker{display:none}
             for (var spi = 0; spi < subprojects.length; spi++) {
               var sp = subprojects[spi];
               var spKey = ws.id + '::' + sp.id;
-              var spMatched = wsMatched || matchesFilter(sp.id + ' ' + sp.label + ' ' + sp.brainName);
+              var spRelBrain = sp.relativeBrainPath || sp.brainName || (sp.id + '/SimpleFileBrain');
+              var spMatched = wsMatched || matchesFilter(sp.id + ' ' + sp.label + ' ' + spRelBrain);
               var spRoles = Array.isArray(sp.roles) ? sp.roles : [];
               var matchedRoles = [];
               for (var sri = 0; sri < spRoles.length; sri++) {
@@ -2965,8 +2968,9 @@ details.sec-group summary::-webkit-details-marker{display:none}
                 }
                 rolesHtml += '</div>';
               }
-              subHtml += '<div class="fed-sub-node" data-subproj-id="' + escHtml(sp.id) + '">' +
-                '<div class="fed-sub-head" data-subproj-toggle="' + escHtml(spKey) + '" title="' + escHtml(sp.label + ' · ' + sp.brainName + (sp.hasGit ? ' (本地Git)' : '')) + '">' +
+              var spBrainTag = sp.isEmbedded ? ' (项目内嵌大脑)' : (sp.hasGit ? ' (外置大脑·Git)' : ' (外置大脑)');
+              subHtml += '<div class="fed-sub-node" data-subproj-id="' + escHtml(sp.id) + '" data-brain-rel="' + escHtml(spRelBrain) + '">' +
+                '<div class="fed-sub-head" data-subproj-toggle="' + escHtml(spKey) + '" title="' + escHtml(sp.label + ' · ' + spRelBrain + spBrainTag) + '">' +
                   '<span class="fed-sub-left">' +
                     '<span class="ws-caret">' + (spOpen ? '▾' : '▸') + '</span>' +
                     '<span class="' + spDot + '"></span>' +
@@ -3540,7 +3544,7 @@ details.sec-group summary::-webkit-details-marker{display:none}
   function buildFallbackRecoveryPrompt(roleId, label, brainName) {
     var brain = brainName || 'SimpleFileBrain';
     return '【按身份找回记忆】你的角色身份是「' + (label || roleId) + '」（RoleId: ' + roleId + '）。' +
-      '请先阅读 ' + brain + '/Human_AI_Sync_Info/ 下的 Agent同步状态-*.md、' +
+      '请先阅读 ' + brain + '/Agent_Inbox/README.md、' + brain + '/Human_AI_Sync_Info/ 下的 Agent同步状态-*.md、' +
       brain + '/Agent_Inbox/inbox-' + roleId + '.md 以及 ' +
       brain + '/Human_AI_Sync_Info/agents/' + roleId + '/ 最新任务单与工作列表，' +
       '用 3~5 条简明要点汇报当前进度、待办与阻塞后，再等待我确认下一步指令。';

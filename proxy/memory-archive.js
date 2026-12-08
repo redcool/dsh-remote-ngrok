@@ -49,23 +49,95 @@ function resolveStudioDirFromInbox(inboxDir) {
   return parent;
 }
 
+const IGNORED_STUDIO_SUBDIRS = new Set([
+  '.git',
+  '.trash',
+  'node_modules',
+  'tmp',
+  'simplefilebrain',
+  'sharedassets',
+  'ftagentskills',
+  'ftcommontools',
+  'ftengine',
+  'forma',
+  'feitudocsprj',
+  'vendor',
+  'dist',
+  'dist-web',
+]);
+
+function isDirectorySafe(dirPath) {
+  try {
+    return Boolean(dirPath && fs.existsSync(dirPath) && fs.statSync(dirPath).isDirectory());
+  } catch (e) {
+    return false;
+  }
+}
+
 function discoverStudioBrains(studioDir) {
   const dir = String(studioDir || '').trim();
-  if (!dir || !fs.existsSync(dir)) return [];
+  if (!dir || !isDirectorySafe(dir)) return [];
   const out = [];
   const coreDir = path.join(dir, 'SimpleFileBrain');
-  if (fs.existsSync(coreDir) && fs.statSync(coreDir).isDirectory()) {
-    out.push({ name: 'SimpleFileBrain', project: '', dir: coreDir, isCore: true });
+  if (
+    isDirectorySafe(coreDir) &&
+    (isDirectorySafe(path.join(coreDir, 'Agent_Inbox')) || isDirectorySafe(path.join(coreDir, 'Human_AI_Sync_Info')))
+  ) {
+    out.push({
+      name: 'SimpleFileBrain',
+      relativeBrainPath: 'SimpleFileBrain',
+      project: '',
+      dir: coreDir,
+      isCore: true,
+      isEmbedded: false,
+    });
   }
   try {
     const entries = fs.readdirSync(dir, { withFileTypes: true });
     const subs = [];
+    const seenProjects = new Set();
+
+    // 决策 #25：优先扫描一层项目内嵌大脑 <studioRoot>/<Project>/SimpleFileBrain/（需含 Agent_Inbox/，跳过非项目与隐藏目录，不深扫 vendor/）
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      const name = ent.name;
+      if (!name || name.startsWith('.')) continue;
+      const low = name.toLowerCase();
+      if (IGNORED_STUDIO_SUBDIRS.has(low)) continue;
+      if (/^SimpleFileBrain_/i.test(name)) continue;
+      if (!/^[A-Za-z0-9_-]+$/.test(name)) continue;
+      const embeddedDir = path.join(dir, name, 'SimpleFileBrain');
+      if (!isDirectorySafe(embeddedDir) || !isDirectorySafe(path.join(embeddedDir, 'Agent_Inbox'))) continue;
+      const rel = name + '/SimpleFileBrain';
+      seenProjects.add(low);
+      subs.push({
+        name: rel,
+        relativeBrainPath: rel,
+        project: name,
+        dir: embeddedDir,
+        isCore: false,
+        isEmbedded: true,
+      });
+    }
+
+    // 向后兼容：若旧工作区仍存在外置 SimpleFileBrain_<Project>/ 且同名项目内嵌大脑不存在，兼容读取避免重复
     for (const ent of entries) {
       if (!ent.isDirectory()) continue;
       const m = /^SimpleFileBrain_([A-Za-z0-9_-]+)$/.exec(ent.name);
       if (!m) continue;
-      subs.push({ name: ent.name, project: m[1], dir: path.join(dir, ent.name), isCore: false });
+      const prj = m[1];
+      if (seenProjects.has(prj.toLowerCase())) continue;
+      seenProjects.add(prj.toLowerCase());
+      subs.push({
+        name: ent.name,
+        relativeBrainPath: ent.name,
+        project: prj,
+        dir: path.join(dir, ent.name),
+        isCore: false,
+        isEmbedded: false,
+      });
     }
+
     subs.sort((a, b) => a.project.localeCompare(b.project));
     for (const s of subs) out.push(s);
   } catch (e) {}
@@ -214,7 +286,9 @@ function archiveSubprojectBrain(brain, opts) {
   }
 
   return {
-    brain: brain.name,
+    brain: brain.relativeBrainPath || brain.name,
+    relativeBrainPath: brain.relativeBrainPath || brain.name,
+    isEmbedded: Boolean(brain.isEmbedded),
     project: brain.project,
     writtenCount: written.length,
     skippedExisting,

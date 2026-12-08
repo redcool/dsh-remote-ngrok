@@ -2438,13 +2438,13 @@ function createAntigravityAdapter(options) {
     if (projectName) {
       return '【按身份找回记忆】你好！你是子项目「' + (projectLabel || projectName) + '（' + projectName + '）」专职「' + label + '」（角色 ID：' + rid + '）。' +
         '请立即按顺序重读：1) 中台 SimpleFileBrain/docsRules/（Agent工作纪律.md 含中台PM单口网关纪律）；' +
-        '2) 本项目大脑 ' + brain + '/Readme.md 与 ' + brain + '/Agent_Inbox/board.md；' +
+        '2) 本项目大脑 ' + brain + '/Readme.md、' + brain + '/Agent_Inbox/README.md 与 ' + brain + '/Agent_Inbox/board.md；' +
         '3) 你的同步档案 ' + syncRel + '、收件箱 ' + inboxRel + ' 及工单目录 ' + agentsRel + '。' +
         '读完后请简述你当前状态与待办事项，无缝接续工作！';
     }
     return '【按身份找回记忆】你好！你是本工作室专职「' + label + '」（角色 ID：' + rid + '）。' +
       '请立即按顺序重读：1) SimpleFileBrain/Readme.txt 与 SimpleFileBrain/docsRules/（Agent工作纪律.md、Agent代码工程纪律.md）；' +
-      '2) 全局看板 SimpleFileBrain/Agent_Inbox/board.md 与你的同步档案 ' + syncRel + '；' +
+      '2) 全局路由 SimpleFileBrain/Agent_Inbox/README.md、看板 SimpleFileBrain/Agent_Inbox/board.md 与你的同步档案 ' + syncRel + '；' +
       '3) 你的收件箱 ' + inboxRel + ' 及工单目录 ' + agentsRel + '。' +
       '读完后请简述你当前状态与待办事项，无缝接续工作！';
   }
@@ -2490,12 +2490,17 @@ function createAntigravityAdapter(options) {
       const subprojects = [];
 
       for (const sb of subBrains) {
+        const relBrain = sb.relativeBrainPath || sb.name;
+        const isEmbedded = Boolean(sb.isEmbedded);
         const label = parseBrainLabel(sb.dir, sb.project);
         const readmePath = path.join(sb.dir, 'Agent_Inbox', 'README.md');
         const roles = parseBrainRolesMarkdown(readmePath);
         const projDir = path.join(ws.cwd, sb.project);
         const projDirExists = fs.existsSync(projDir) && fs.statSync(projDir).isDirectory();
-        const hasGit = fs.existsSync(path.join(sb.dir, '.git'));
+        const hasNestedGit = Boolean(isEmbedded && fs.existsSync(path.join(sb.dir, '.git')));
+        const hasGit = isEmbedded
+          ? Boolean(projDirExists && fs.existsSync(path.join(projDir, '.git')))
+          : fs.existsSync(path.join(sb.dir, '.git'));
         const subInboxDir = path.join(sb.dir, 'Agent_Inbox');
         const busSummary = bus.listAllTickets(subInboxDir);
 
@@ -2531,7 +2536,9 @@ function createAntigravityAdapter(options) {
             platform: r.platform,
             inboxFile: r.inboxFile,
             syncFile: r.syncFile,
-            brainName: sb.name,
+            brainName: relBrain,
+            relativeBrainPath: relBrain,
+            isEmbedded,
             cwd: projDirExists ? projDir : ws.cwd,
             sessionId: activeSess ? activeSess.id : '',
             conversationId: (activeSess && activeSess.conversationId) || (matchedConv && matchedConv.id) || '',
@@ -2540,7 +2547,7 @@ function createAntigravityAdapter(options) {
             isRunning,
             hasSession,
             hasError: Boolean(activeSess && activeSess.status !== 'running' && (activeSess.status === 'error' || serializeSessionSummary(activeSess).hasError)),
-            recoveryPrompt: buildMemoryRecoveryPrompt(r, sb.name, sb.project, label),
+            recoveryPrompt: buildMemoryRecoveryPrompt(r, relBrain, sb.project, label),
           };
         });
 
@@ -2555,11 +2562,14 @@ function createAntigravityAdapter(options) {
           name: sb.project,
           label,
           studioId: ws.id,
-          brainName: sb.name,
+          brainName: relBrain,
+          relativeBrainPath: relBrain,
           brainDir: sb.dir,
+          isEmbedded,
           projectDir: projDir,
           projectDirExists: projDirExists,
           hasGit,
+          hasNestedGit,
           state: moState,
           runningCount,
           activeCount,
@@ -2942,7 +2952,7 @@ function createAntigravityAdapter(options) {
     if (!projectDriverSlots.has(prj)) {
       const subInbox = bus.resolveInboxDirForProject(getInboxDir(), prj);
       if (!subInbox || !fs.existsSync(subInbox)) {
-        const err = new Error('子项目大脑收件箱不存在：SimpleFileBrain_' + prj + '/Agent_Inbox');
+        const err = new Error('子项目大脑收件箱不存在：' + prj + '/SimpleFileBrain/Agent_Inbox（及兼容路径 SimpleFileBrain_' + prj + '/Agent_Inbox）');
         err.statusCode = 404;
         throw err;
       }
@@ -3405,16 +3415,31 @@ ${cards}
         return;
       }
       const raw = fs.readFileSync(reloadFlagFile, 'utf8').trim();
-      if (!raw) return;
       let parsed = null;
-      try {
-        parsed = JSON.parse(raw);
-      } catch (e) {
-        return;
+      let reqAt = 0;
+      if (raw) {
+        try {
+          const obj = JSON.parse(raw);
+          if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+            parsed = obj;
+          }
+        } catch (e) {
+          // 兼容纯文本 reload-proxy.flag，回退取文件 mtimeMs 防漏重载
+          parsed = null;
+        }
       }
-      if (!parsed || typeof parsed !== 'object') return;
-      if (parsed.consumedAt) return;
-      const reqAt = Number(parsed.requestedAt) || 0;
+      if (parsed) {
+        if (parsed.consumedAt) return;
+        reqAt = Number(parsed.requestedAt) || 0;
+        if (!reqAt) {
+          reqAt = Number(fs.statSync(reloadFlagFile).mtimeMs) || 0;
+          parsed = Object.assign({}, parsed, { requestedAt: reqAt });
+        }
+      } else {
+        // 纯文本或空文件：以文件最后修改时间 mtimeMs 作为请求时间，消费后会规范回写为带 consumedAt 的 JSON 避免死循环
+        reqAt = Number(fs.statSync(reloadFlagFile).mtimeMs) || 0;
+        parsed = { requestedAt: reqAt, reason: raw || 'plain-text/empty reload flag' };
+      }
       if (reqAt < adapterStartedAt - 5000) return;
 
       const now = Date.now();
@@ -3916,8 +3941,8 @@ ${cards}
         return true;
       }
 
-      // 联邦工作室与子项目发现/创建 API（决策 #22 MoE 联邦升级）
-      if (p === '/ag/api/studios' && req.method === 'GET') {
+      // 联邦工作室与子项目发现/刷新/创建 API（决策 #22/#23/#25 MoE 项目内嵌大脑升级）
+      if ((p === '/ag/api/studios' && req.method === 'GET') || (p === '/ag/api/studios/refresh' && (req.method === 'POST' || req.method === 'GET'))) {
         res.__tag = 'ag-api';
         const wsBundle = buildWorkspacesList();
         sendJson(res, 200, {
@@ -4046,13 +4071,12 @@ ${cards}
         }
         const label = String((body && body.label) || projectName).trim();
         const port = String((body && body.port) || '').trim();
-        const initGit = body && body.initGit !== false;
         const spawnSessions = Boolean(body && body.spawnSessions);
 
+        // 决策 #25：项目内嵌大脑 <studioRoot>/<Project>/SimpleFileBrain/，严禁传 --init-git 嵌套子仓库
         const createScript = resolveSkillScript(wsObj.cwd, 'create-project-brain.mjs');
         const cArgs = ['--target', wsObj.cwd, '--project', projectName, '--label', label];
         if (port && /^\d{2,5}$/.test(port)) cArgs.push('--port', port);
-        if (initGit) cArgs.push('--init-git');
         const brainResult = await execNodeScript(createScript, cArgs, wsObj.cwd, 60000);
 
         let spawnResult = null;
@@ -4061,15 +4085,17 @@ ${cards}
           spawnResult = await execNodeScript(spawnScript, ['--target', wsObj.cwd, '--project', projectName], wsObj.cwd, 60000);
         }
 
-        const brainName = 'SimpleFileBrain_' + projectName;
-        const brainDir = path.join(wsObj.cwd, brainName);
+        const relativeBrainPath = projectName + '/SimpleFileBrain';
+        const brainDir = path.join(wsObj.cwd, projectName, 'SimpleFileBrain');
         sendJson(res, 201, {
           ok: true,
           studioId: wsObj.id,
           project: projectName,
           label,
-          brainName,
+          brainName: relativeBrainPath,
+          relativeBrainPath,
           brainDir,
+          isEmbedded: true,
           brainResult: brainResult.json || brainResult.stdout,
           spawnResult: spawnResult ? (spawnResult.json || spawnResult.stdout) : null,
           studios: discoverFederatedStudios(),

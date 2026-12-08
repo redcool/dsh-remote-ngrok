@@ -98,7 +98,11 @@ function resolveInboxDir(explicitDir, projectName) {
   }
   const parent = path.dirname(coreInbox);
   const studioRoot = /^simplefilebrain/i.test(path.basename(parent)) ? path.dirname(parent) : parent;
-  return path.join(studioRoot, 'SimpleFileBrain_' + prj, 'Agent_Inbox');
+  const embeddedInbox = path.join(studioRoot, prj, 'SimpleFileBrain', 'Agent_Inbox');
+  if (fs.existsSync(embeddedInbox)) return embeddedInbox;
+  const legacyInbox = path.join(studioRoot, 'SimpleFileBrain_' + prj, 'Agent_Inbox');
+  if (fs.existsSync(legacyInbox)) return legacyInbox;
+  return embeddedInbox;
 }
 
 function readJsonSafe(filePath) {
