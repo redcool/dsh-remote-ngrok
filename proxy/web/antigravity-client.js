@@ -2254,7 +2254,7 @@
       elWsTree.innerHTML = projHtml || '<div class="item-sub" style="padding:10px">暂无项目，点上方「+ 添加项目」挂载目录</div>';
     }
 
-    // 2. 🏢 工作室视图（废土 MoE 工作室流程：只展示含 SimpleFileBrain/ 的工作室 -> 中台 / 子项目 5 席，状态灯 100% 统一）
+    // 2. 🏢 工作室视图（FT 联邦工作室流程：只展示含 SimpleFileBrain/ 的工作室 -> 中台 / 项目 5 席，状态灯 100% 统一）
     if (elStudioTree) {
       var studioHtml = '';
       var visibleStudioCnt = 0;
@@ -2408,7 +2408,7 @@
           }
           if (matchedSubCnt > 0) {
             stBodyHtml += '<div class="fed-sec-hdr" style="cursor:default">' +
-              '<span>🎮 子项目小队（MoE）</span>' +
+              '<span>🎮 项目</span>' +
               '<span class="ws-node-cnt">(' + matchedSubCnt + ')</span>' +
             '</div><div class="fed-sub-wrap">' + subHtml + '</div>';
           }
@@ -2417,7 +2417,7 @@
 
         studioHtml +=
           '<div class="ws-node" data-ws-id="' + escHtml(sws.id) + '">' +
-            '<div class="ws-node-head ' + (sws.isDefault ? 'is-default' : '') + '" draggable="true" data-drag-ws="' + escHtml(sws.id) + '" data-ws-toggle="' + escHtml(sws.id) + '" title="' + escHtml(sws.cwd) + '（废土工作室）">' +
+            '<div class="ws-node-head ' + (sws.isDefault ? 'is-default' : '') + '" draggable="true" data-drag-ws="' + escHtml(sws.id) + '" data-ws-toggle="' + escHtml(sws.id) + '" title="' + escHtml(sws.cwd) + '（工作室）">' +
               '<span class="ws-node-left">' +
                 '<span class="ws-caret">' + (sIsExpanded ? '▾' : '▸') + '</span>' +
                 '<span>🏢</span>' +
@@ -3897,7 +3897,7 @@
       refreshLists();
       var spCnt = (d.studio && Array.isArray(d.studio.subprojects)) ? d.studio.subprojects.length : 0;
       var sName = (d.studio && d.studio.name) ? d.studio.name : cwd;
-      showToast((d.alreadyImported ? '已刷新已有工作室「' : '已导入工作室「') + sName + '」（中台 + ' + spCnt + ' 个子项目）', 3800);
+      showToast((d.alreadyImported ? '已刷新已有工作室「' : '已导入工作室「') + sName + '」（中台 + ' + spCnt + ' 个项目）', 3800);
     }).catch(function(err){
       if (elBtnSubmitImportStudio) {
         elBtnSubmitImportStudio.disabled = false;

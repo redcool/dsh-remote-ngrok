@@ -3756,7 +3756,7 @@ function createAntigravityAdapter(options) {
         return true;
       }
 
-      // 联邦工作室与子项目发现/刷新/创建 API（决策 #22/#23/#25 MoE 项目内嵌大脑升级）
+      // FT 联邦工作室与项目发现/刷新/创建 API（决策 #22/#23/#25/#27 项目内嵌大脑升级）
       if ((p === '/ag/api/studios' && req.method === 'GET') || (p === '/ag/api/studios/refresh' && (req.method === 'POST' || req.method === 'GET'))) {
         res.__tag = 'ag-api';
         const wsBundle = buildWorkspacesList();

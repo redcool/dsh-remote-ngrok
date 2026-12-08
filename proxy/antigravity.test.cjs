@@ -3421,3 +3421,25 @@ test('KISS 重构校验：antigravity.html 精简外置 CSS/JS、HTML 模板化�
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('T-20261208-004: Web AG 前端零 MoE 与子项目小队文案，统一极简显示「🎮 项目」', () => {
+  const staticFiles = [
+    path.join(__dirname, 'antigravity.html'),
+    path.join(__dirname, 'web', 'antigravity-client.js'),
+    path.join(__dirname, 'web', 'hub-client.js'),
+    path.join(__dirname, 'web', 'antigravity.css'),
+    path.join(__dirname, 'templates', 'hub.html'),
+    path.join(__dirname, 'templates', 'login.html'),
+  ];
+  for (const filePath of staticFiles) {
+    const text = fs.readFileSync(filePath, 'utf8');
+    assert.equal(/\bMoE\b/i.test(text), false, `前端静态文件不应包含 MoE 文案: ${path.basename(filePath)}`);
+    assert.equal(text.includes('子项目小队'), false, `前端静态文件不应包含「子项目小队」文案: ${path.basename(filePath)}`);
+  }
+
+  const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+  assert.ok(clientJs.includes('<span>🎮 项目</span>'), '工作室分组标题应统一简洁显示「🎮 项目」');
+  assert.ok(clientJs.includes('🏛️ 中台'), '中台分组标题应保留「🏛️ 中台」');
+  assert.ok(clientJs.includes(" 个项目）'"), '导入提示应简洁显示「个项目」');
+  new Function(clientJs);
+});
