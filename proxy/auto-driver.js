@@ -5,12 +5,13 @@ const path = require('path');
 const crypto = require('crypto');
 const bus = require('./bus');
 const retryPolicy = require('./retry-policy');
+const atomicStore = require('./atomic-file-store');
 
 const DEFAULT_POLL_MS = 12000;
 const DEFAULT_CMD_POLL_MS = 2500;
 const DEFAULT_MAX_RETRIES_PER_TICKET = 4; // 首轮 + 最多 3 次渐进退避断点续跑
 const DEFAULT_MAX_TOTAL_DISPATCHES = 10;
-const DEFAULT_MAX_CONCURRENCY = 1;
+const DEFAULT_MAX_CONCURRENCY = 2;
 const DEFAULT_MAX_CONSECUTIVE_FAILURES = 4;
 
 const ACTIVE_STATES = new Set(['RUNNING']);
@@ -54,9 +55,39 @@ function resolveNightLogFile(inboxDir, nowMs) {
   return path.join(pmDir, '夜班-' + formatDateYmd(nowMs || Date.now()) + '.md');
 }
 
+function normalizeDomainPath(p) {
+  const s = String(p || '').trim();
+  if (!s) return 'default';
+  const resolved = path.resolve(s);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+/**
+ * 决策 #31：将同项目并发锁从粗粒度「整 cwd 互斥」升级为「正交角色写域互斥」。
+ * 同项目内 Dev(code) / Designer(design) / Art(art) / QA(qa) 可真正并发，
+ * 同时严格保障同一代码仓 cwd 下同一时刻最多 1 个业务源码写者！
+ */
+function resolveRoleWriteDomain(roleId, cwd, brainDir, studioRoot) {
+  const rid = String(roleId || '').trim();
+  const cwdKey = normalizeDomainPath(cwd);
+  const brainKey = normalizeDomainPath(brainDir || cwd);
+  const studioKey = normalizeDomainPath(studioRoot || (brainDir ? path.dirname(path.resolve(brainDir)) : cwd));
+
+  if (/^(?:PM|PM_Ops(?:_|$))/i.test(rid)) return 'pm:' + brainKey;
+  if (/^(?:Designer(?:_|$)|GameDesigner$|GD(?:_|$))/i.test(rid)) return 'design:' + brainKey;
+  if (/^(?:Art(?:_|$)|ArtDirector$)/i.test(rid)) return 'art:' + brainKey;
+  if (/^QA(?:_|$)/i.test(rid)) return 'qa:' + brainKey;
+  if (/^WorldWriter$/i.test(rid)) return 'lore:' + brainKey;
+  if (/^AssetDev$/i.test(rid)) return 'assets:' + studioKey;
+  if (/^(?:Dev(?:_|$)|FeiTuGame|FeiTuTeam|FeiTuFortress|FeiTuCart|FTEngineMaster$|ToolsDev$)/i.test(rid)) {
+    return 'code:' + cwdKey;
+  }
+  // 未知角色采取保守策略，归入 code 域防止双写代码仓
+  return 'code:' + cwdKey;
+}
+
 function appendNightDecisionRecord(nightLogFile, record) {
   if (!nightLogFile) throw new Error('夜班日志路径为空');
-  fs.mkdirSync(path.dirname(nightLogFile), { recursive: true });
   const nowStr = formatDateTime(Date.now()).slice(0, 16);
   const ticketRef = record && record.ticketId ? ('\n- **关联工单**：`' + String(record.ticketId).trim() + '`') : '';
   const problem = String((record && record.problem) || '（待补充）').trim();
@@ -71,14 +102,14 @@ function appendNightDecisionRecord(nightLogFile, record) {
     '',
   ].join('\n');
 
-  if (!fs.existsSync(nightLogFile)) {
-    const header = '# 夜班自主决策记录（' + formatDateYmd(Date.now()) + '）\n\n> 依据 `Agent工作纪律.md` 第 5 条（22:00 - 10:00）与《有界自治驱动与夜班模式规范》自动归档，晨间随战报一并呈交人类复核。\n\n';
-    fs.writeFileSync(nightLogFile, header + block, 'utf8');
-  } else {
-    const cur = fs.readFileSync(nightLogFile, 'utf8');
+  atomicStore.atomicUpdateFileSync(nightLogFile, (cur, exists) => {
+    if (!exists || !cur) {
+      const header = '# 夜班自主决策记录（' + formatDateYmd(Date.now()) + '）\n\n> 依据 `Agent工作纪律.md` 第 5 条（22:00 - 10:00）与《有界自治驱动与夜班模式规范》自动归档，晨间随战报一并呈交人类复核。\n\n';
+      return header + block;
+    }
     const sep = cur.endsWith('\n\n') ? '' : (cur.endsWith('\n') ? '\n' : '\n\n');
-    fs.appendFileSync(nightLogFile, sep + block, 'utf8');
-  }
+    return cur + sep + block;
+  });
   return nightLogFile;
 }
 
@@ -332,9 +363,8 @@ function createAutoDriver(deps) {
   function persistState() {
     const stateFile = getStateFile();
     try {
-      fs.mkdirSync(path.dirname(stateFile), { recursive: true });
       state.updatedAt = nowFn();
-      fs.writeFileSync(stateFile, JSON.stringify(state, null, 2), 'utf8');
+      atomicStore.atomicWriteFileSync(stateFile, JSON.stringify(state, null, 2), { encoding: 'utf8' });
     } catch (e) {
       log('[auto-driver] persistState error: ' + e.message);
     }
@@ -342,7 +372,6 @@ function createAutoDriver(deps) {
 
   function appendAudit(event, fields) {
     try {
-      fs.mkdirSync(path.dirname(logFile), { recursive: true });
       const ts = nowFn();
       const entry = Object.assign({
         ts,
@@ -352,7 +381,7 @@ function createAutoDriver(deps) {
         round: state.counters.round || 0,
         mode: state.effectiveMode || resolveEffectiveMode(state.mode, ts),
       }, fields || {});
-      fs.appendFileSync(logFile, JSON.stringify(entry) + '\n', 'utf8');
+      atomicStore.atomicAppendFileSync(logFile, JSON.stringify(entry) + '\n', { encoding: 'utf8' });
     } catch (e) {
       log('[auto-driver] appendAudit error: ' + e.message);
     }
@@ -735,6 +764,16 @@ function createAutoDriver(deps) {
     state.activeDispatches = stillActive;
   }
 
+  function getBrainDirForDomain() {
+    const inboxDir = getInboxDir();
+    return inboxDir ? path.dirname(path.resolve(inboxDir)) : rootDir;
+  }
+
+  function getStudioRootForDomain() {
+    const inboxDir = getInboxDir();
+    return inboxDir ? bus.resolveStudioRootFromCoreInbox(inboxDir) : rootDir;
+  }
+
   function dispatchNow(roleId, prompt, kind, ticketId) {
     const res = dispatchRolePrompt({ roleId, prompt, ticketId: ticketId || '' });
     state.counters.totalDispatches = (state.counters.totalDispatches || 0) + 1;
@@ -748,11 +787,13 @@ function createAutoDriver(deps) {
     } else if (kind === 'pm_review' || kind === 'pm_final') {
       state.counters.pmReviewDispatches = (state.counters.pmReviewDispatches || 0) + 1;
     }
+    const writeDomain = resolveRoleWriteDomain(roleId, res.cwd || '', getBrainDirForDomain(), getStudioRootForDomain());
     state.activeDispatches.push({
       sessionId: res.sessionId,
       roleId,
       ticketId: ticketId || '',
       cwd: res.cwd || '',
+      writeDomain,
       startedAt: nowFn(),
       kind,
     });
@@ -760,6 +801,7 @@ function createAutoDriver(deps) {
       role: roleId,
       ticketId: ticketId || '',
       kind,
+      writeDomain,
       status: 'RUNNING',
     });
     persistState();
@@ -861,7 +903,13 @@ function createAutoDriver(deps) {
       for (const p of projects) projMap.set(p.id, p);
 
       const activeRoles = new Set(state.activeDispatches.map((d) => d.roleId));
-      const activeCwds = new Set(state.activeDispatches.map((d) => String(d.cwd || '').toLowerCase()).filter(Boolean));
+      const curBrainDir = getBrainDirForDomain();
+      const curStudioRoot = getStudioRootForDomain();
+      const activeWriteDomains = new Set(
+        state.activeDispatches
+          .map((d) => d.writeDomain || resolveRoleWriteDomain(d.roleId, d.cwd || '', curBrainDir, curStudioRoot))
+          .filter(Boolean)
+      );
 
       const reviewer = getActiveReviewRoleId();
 
@@ -912,7 +960,7 @@ function createAutoDriver(deps) {
         return state;
       }
 
-      // 7. 派发作用域内的 [DISPATCHED] 执行角色工单（排除 PM / PM_Ops / reviewRoleId 与 DSH FeiTuCart；处于递增退避冷却期的工单延后派发）
+      // 7. 派发作用域内的 [DISPATCHED] 执行角色工单（正交角色写域并发：同项目 Dev/Designer/Art/QA 可并发，同 cwd code 域严格互斥）
       const retryMetaMap = (state.counters && state.counters.ticketRetryMeta) || {};
       const waitingBackoffTickets = [];
       const workerTickets = allTickets.filter((t) => {
@@ -929,25 +977,38 @@ function createAutoDriver(deps) {
           waitingBackoffTickets.push(t);
           return false;
         }
-        const cwdLow = String(projMap.get(roleId).cwd || '').toLowerCase();
-        if (cwdLow && activeCwds.has(cwdLow)) return false;
+        const roleCwd = projMap.get(roleId).cwd || '';
+        const domain = resolveRoleWriteDomain(roleId, roleCwd, curBrainDir, curStudioRoot);
+        if (domain && activeWriteDomains.has(domain)) return false;
         return true;
       });
 
       const priRank = { P0: 0, P1: 1, P2: 2, P3: 3 };
       workerTickets.sort((a, b) => (priRank[a.priority] ?? 9) - (priRank[b.priority] ?? 9));
 
-      if (workerTickets.length > 0 && state.counters.totalDispatches < state.limits.maxTotalDispatches) {
-        const picked = workerTickets[0];
+      let dispatchedThisTick = 0;
+      for (const picked of workerTickets) {
+        if (state.activeDispatches.length >= state.limits.maxConcurrency) break;
+        if (state.counters.totalDispatches >= state.limits.maxTotalDispatches) break;
         const roleId = picked.to || picked.inboxRole;
+        if (activeRoles.has(roleId)) continue;
+        const roleCwd = projMap.get(roleId).cwd || '';
+        const domain = resolveRoleWriteDomain(roleId, roleCwd, curBrainDir, curStudioRoot);
+        if (domain && activeWriteDomains.has(domain)) continue;
         const rMeta = retryMetaMap[picked.id] || null;
         try {
           dispatchNow(roleId, buildWorkerBoundedPrompt(picked, rMeta), 'worker', picked.id);
+          activeRoles.add(roleId);
+          if (domain) activeWriteDomains.add(domain);
+          dispatchedThisTick++;
         } catch (e) {
           state.counters.consecutiveFailures++;
           appendAudit('DISPATCH_ERROR', { role: roleId, ticketId: picked.id, reason: e.message });
           persistState();
+          break;
         }
+      }
+      if (dispatchedThisTick > 0) {
         return state;
       }
 
@@ -1076,7 +1137,7 @@ function createAutoDriver(deps) {
     state.limits = {
       maxRetriesPerTicket: clampInt(p.maxRetriesPerTicket, DEFAULT_MAX_RETRIES_PER_TICKET, 1, 6),
       maxTotalDispatches: clampInt(p.maxTotalDispatches, DEFAULT_MAX_TOTAL_DISPATCHES, 1, 20),
-      maxConcurrency: clampInt(p.maxConcurrency, DEFAULT_MAX_CONCURRENCY, 1, 2),
+      maxConcurrency: clampInt(p.maxConcurrency, DEFAULT_MAX_CONCURRENCY, 1, 4),
       maxConsecutiveFailures: clampInt(p.maxConsecutiveFailures, DEFAULT_MAX_CONSECUTIVE_FAILURES, 1, 6),
       pollIntervalMs: clampInt(p.pollIntervalMs, DEFAULT_POLL_MS, 2000, 60000),
     };
@@ -1200,7 +1261,7 @@ function createAutoDriver(deps) {
         result: resultPayload,
       });
       try {
-        fs.writeFileSync(cmdFile, JSON.stringify(updatedCmd, null, 2), 'utf8');
+        atomicStore.atomicWriteFileSync(cmdFile, JSON.stringify(updatedCmd, null, 2), { encoding: 'utf8' });
       } catch (e) {
         log('[auto-driver] write consumed command failed: ' + e.message);
       }
@@ -1280,6 +1341,7 @@ module.exports = {
   createAutoDriver,
   resolveEffectiveMode,
   resolveNightLogFile,
+  resolveRoleWriteDomain,
   appendNightDecisionRecord,
   ticketMatchesScope,
   formatDateYmd,

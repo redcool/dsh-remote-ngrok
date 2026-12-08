@@ -19,3 +19,4 @@ proxy/sessions.json
 proxy/ag_sessions.json
 /tmp/
 tmp/
+*.tmp

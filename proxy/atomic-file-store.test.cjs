@@ -1,0 +1,296 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+
+const atomicStore = require('./atomic-file-store');
+const bus = require('./bus');
+const { createAutoDriver, resolveRoleWriteDomain } = require('./auto-driver');
+
+test('决策#31 压测：20 并发读 + 10 并发 atomicUpdateFile 零撕裂、零丢更新、零 .tmp 残留', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-atomic-stress-'));
+  const targetFile = path.join(tmpDir, 'shared-state.json');
+  atomicStore.atomicWriteFileSync(targetFile, JSON.stringify({ count: 0, writers: [], pad: 'A'.repeat(2048) }), { encoding: 'utf8' });
+
+  let writersDone = false;
+  let totalReads = 0;
+  const readErrors = [];
+
+  // 启动 20 个并发读协程，循环 JSON.parse(readFileSync)
+  const readers = Array.from({ length: 20 }, (_, rIdx) => (async () => {
+    let rounds = 0;
+    while (!writersDone || rounds < 3) {
+      rounds++;
+      try {
+        const raw = fs.readFileSync(targetFile, 'utf8');
+        const parsed = JSON.parse(raw);
+        if (typeof parsed.count !== 'number' || !Array.isArray(parsed.writers)) {
+          readErrors.push(`reader#${rIdx} invalid shape`);
+        }
+        totalReads++;
+      } catch (err) {
+        readErrors.push(`reader#${rIdx}: ${err && err.code || ''} ${err && err.message || err}`);
+      }
+      await new Promise((r) => setTimeout(r, 1));
+    }
+  })());
+
+  // 同时启动 10 个并发写协程，通过 atomicUpdateFile 累加更新同一文件
+  const writers = Array.from({ length: 10 }, (_, wIdx) =>
+    atomicStore.atomicUpdateFile(targetFile, async (cur) => {
+      const obj = JSON.parse(cur);
+      await new Promise((r) => setTimeout(r, 2));
+      obj.count += 1;
+      obj.writers.push('W' + wIdx);
+      obj.pad = String(wIdx).repeat(2048);
+      return JSON.stringify(obj, null, 2);
+    })
+  );
+
+  await Promise.all(writers);
+  writersDone = true;
+  await Promise.all(readers);
+
+  assert.equal(readErrors.length, 0, '并发读不应出现任何半写或 JSON 破损：' + readErrors.slice(0, 5).join('; '));
+  assert.ok(totalReads >= 40, '应完成足量并发读采样：totalReads=' + totalReads);
+
+  const finalObj = JSON.parse(fs.readFileSync(targetFile, 'utf8'));
+  assert.equal(finalObj.count, 10, '10 个并发写更新必须 100% 无丢失');
+  assert.equal(new Set(finalObj.writers).size, 10);
+
+  const leftovers = fs.readdirSync(tmpDir).filter((f) => f.endsWith('.tmp'));
+  assert.deepEqual(leftovers, [], '压测结束后目录不得有任何残留 .tmp 文件');
+  assert.equal(atomicStore.getPendingQueueCount(), 0);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('决策#31 Windows NTFS 重试：EPERM/EBUSY/EACCES 退避重试成功，超限异常仅清自身 .tmp 不破坏原文件', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-atomic-retry-'));
+  const targetSync = path.join(tmpDir, 'sync.json');
+  const targetAsync = path.join(tmpDir, 'async.json');
+  fs.writeFileSync(targetSync, '{"v":0}', 'utf8');
+  fs.writeFileSync(targetAsync, '{"v":0}', 'utf8');
+
+  // 1. 同步 renameSync 前 3 次抛 EPERM / EBUSY / EACCES，第 4 次成功
+  const syncCodes = ['EPERM', 'EBUSY', 'EACCES'];
+  let syncCalls = 0;
+  const mockFsSync = Object.assign({}, fs, {
+    renameSync(src, dst) {
+      syncCalls++;
+      if (syncCalls <= syncCodes.length) {
+        const err = new Error('simulated win lock');
+        err.code = syncCodes[syncCalls - 1];
+        throw err;
+      }
+      return fs.renameSync(src, dst);
+    },
+  });
+  atomicStore.atomicWriteFileSync(targetSync, '{"v":1}', { fsImpl: mockFsSync, retryDelaysMs: [2, 2, 2, 2, 2, 2] });
+  assert.equal(syncCalls, 4);
+  assert.equal(fs.readFileSync(targetSync, 'utf8'), '{"v":1}');
+
+  // 2. 异步 rename 前 3 次抛 EBUSY，第 4 次成功
+  let asyncCalls = 0;
+  const mockFsPromises = Object.assign({}, fs.promises, {
+    async rename(src, dst) {
+      asyncCalls++;
+      if (asyncCalls <= 3) {
+        const err = new Error('simulated async lock');
+        err.code = 'EBUSY';
+        throw err;
+      }
+      return fs.promises.rename(src, dst);
+    },
+  });
+  await atomicStore.atomicWriteFile(targetAsync, '{"v":2}', { fsPromisesImpl: mockFsPromises, retryDelaysMs: [2, 2, 2, 2, 2, 2] });
+  assert.equal(asyncCalls, 4);
+  assert.equal(fs.readFileSync(targetAsync, 'utf8'), '{"v":2}');
+
+  // 3. 持续 EBUSY 超 6 次重试失败时，原文件保持完好且仅清理本次自身 .tmp
+  let failCalls = 0;
+  const alwaysBusyFs = Object.assign({}, fs.promises, {
+    async rename() {
+      failCalls++;
+      const err = new Error('persistent lock');
+      err.code = 'EBUSY';
+      throw err;
+    },
+  });
+  await assert.rejects(
+    () => atomicStore.atomicWriteFile(targetAsync, '{"v":999}', { fsPromisesImpl: alwaysBusyFs, retryDelaysMs: [1, 1, 1, 1, 1, 1] }),
+    (err) => err && err.code === 'EBUSY'
+  );
+  assert.equal(failCalls, 7, '首次尝试 + 最多 6 次退避重试 = 7 次');
+  assert.equal(fs.readFileSync(targetAsync, 'utf8'), '{"v":2}', '失败后原文件不得被破坏');
+  assert.deepEqual(fs.readdirSync(tmpDir).filter((f) => f.endsWith('.tmp')), [], '失败后应清理自身创建的 .tmp');
+
+  // 4. .gitignore 包含 *.tmp
+  const gitignore = fs.readFileSync(path.join(__dirname, '..', '.gitignore'), 'utf8');
+  assert.ok(/^\*\.tmp$/m.test(gitignore), '.gitignore 必须包含 *.tmp');
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('决策#31 正交角色写域并发：同项目 Dev/Designer/Art 可 3 并发，同 cwd 双 code 域严格互斥', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-write-domain-'));
+  const projCwd = path.join(tmpDir, 'FeiTuGameWorld');
+  const brainDir = path.join(projCwd, 'SimpleFileBrain');
+  const inboxDir = path.join(brainDir, 'Agent_Inbox');
+  fs.mkdirSync(inboxDir, { recursive: true });
+
+  // 1. 校验 7 个正交写域解析规则
+  assert.ok(resolveRoleWriteDomain('Dev_FeiTuGameWorld', projCwd, brainDir, tmpDir).startsWith('code:'));
+  assert.ok(resolveRoleWriteDomain('FTEngineMaster', projCwd, brainDir, tmpDir).startsWith('code:'));
+  assert.ok(resolveRoleWriteDomain('ToolsDev', projCwd, brainDir, tmpDir).startsWith('code:'));
+  assert.ok(resolveRoleWriteDomain('Designer_FeiTuGameWorld', projCwd, brainDir, tmpDir).startsWith('design:'));
+  assert.ok(resolveRoleWriteDomain('GameDesigner', projCwd, brainDir, tmpDir).startsWith('design:'));
+  assert.ok(resolveRoleWriteDomain('Art_FeiTuGameWorld', projCwd, brainDir, tmpDir).startsWith('art:'));
+  assert.ok(resolveRoleWriteDomain('ArtDirector', projCwd, brainDir, tmpDir).startsWith('art:'));
+  assert.ok(resolveRoleWriteDomain('QA_FeiTuGameWorld', projCwd, brainDir, tmpDir).startsWith('qa:'));
+  assert.ok(resolveRoleWriteDomain('WorldWriter', projCwd, brainDir, tmpDir).startsWith('lore:'));
+  assert.ok(resolveRoleWriteDomain('AssetDev', projCwd, brainDir, tmpDir).startsWith('assets:'));
+  assert.ok(resolveRoleWriteDomain('PM_Ops_FeiTuGameWorld', projCwd, brainDir, tmpDir).startsWith('pm:'));
+
+  // 2. 同项目 cwd 下 Dev / Designer / Art 三张 [DISPATCHED] 工单在 maxConcurrency=3 下应同时并发派发
+  fs.writeFileSync(path.join(inboxDir, 'inbox-Dev_FeiTuGameWorld.md'), '### [DISPATCHED] T-GW-1 | 代码开发\n- **from**: PM\n- **to**: Dev_FeiTuGameWorld\n- **priority**: P0\n- **created**: 2026-12-08 17:00\n- **detail**: 写业务代码\n- **acceptance**: PASS\n', 'utf8');
+  fs.writeFileSync(path.join(inboxDir, 'inbox-Designer_FeiTuGameWorld.md'), '### [DISPATCHED] T-GW-2 | 策划案\n- **from**: PM\n- **to**: Designer_FeiTuGameWorld\n- **priority**: P1\n- **created**: 2026-12-08 17:00\n- **detail**: 写设计文档\n- **acceptance**: PASS\n', 'utf8');
+  fs.writeFileSync(path.join(inboxDir, 'inbox-Art_FeiTuGameWorld.md'), '### [DISPATCHED] T-GW-3 | 美术规范\n- **from**: PM\n- **to**: Art_FeiTuGameWorld\n- **priority**: P1\n- **created**: 2026-12-08 17:00\n- **detail**: 写视觉清单\n- **acceptance**: PASS\n', 'utf8');
+
+  const sessionsMap = new Map();
+  const dispatched = [];
+  const drv = createAutoDriver({
+    rootDir: tmpDir,
+    projectName: 'FeiTuGameWorld',
+    getInboxDir: () => inboxDir,
+    getProjects: () => [
+      { id: 'Dev_FeiTuGameWorld', name: '研发', cwd: projCwd },
+      { id: 'FeiTuGameWorld', name: '旧研发', cwd: projCwd },
+      { id: 'Designer_FeiTuGameWorld', name: '策划', cwd: projCwd },
+      { id: 'Art_FeiTuGameWorld', name: '艺术', cwd: projCwd },
+      { id: 'QA_FeiTuGameWorld', name: '测试', cwd: projCwd },
+      { id: 'PM_Ops_FeiTuGameWorld', name: '执行PM', cwd: projCwd },
+    ],
+    getSessionById: (sid) => sessionsMap.get(sid) || null,
+    dispatchRolePrompt: ({ roleId, ticketId }) => {
+      const sid = 'sess_' + roleId + '_' + ticketId;
+      sessionsMap.set(sid, { id: sid, status: 'running', messages: [] });
+      dispatched.push({ roleId, ticketId });
+      return { sessionId: sid, cwd: projCwd };
+    },
+    disableTimer: true,
+    disableCommandWatcher: true,
+  });
+
+  drv.start({
+    initiator: 'PM',
+    mode: 'day',
+    ticketIds: ['T-GW-1', 'T-GW-2', 'T-GW-3'],
+    maxConcurrency: 3,
+    maxTotalDispatches: 10,
+  });
+
+  assert.equal(dispatched.length, 3, '同项目 3 个正交写域应一次性并发派发 3 个角色');
+  assert.deepEqual(
+    dispatched.map((d) => d.roleId).sort(),
+    ['Art_FeiTuGameWorld', 'Designer_FeiTuGameWorld', 'Dev_FeiTuGameWorld']
+  );
+  assert.equal(drv.getStatus().state.limits.maxConcurrency, 3);
+  drv.emergencyStop('test1 done');
+
+  // 3. 同 cwd 下两张 code 写域工单（Dev_FeiTuGameWorld + FeiTuGameWorld）必须严格互斥，仅派发 1 个
+  fs.writeFileSync(path.join(inboxDir, 'inbox-FeiTuGameWorld.md'), '### [DISPATCHED] T-GW-4 | 同仓第二个代码任务\n- **from**: PM\n- **to**: FeiTuGameWorld\n- **priority**: P0\n- **created**: 2026-12-08 17:01\n- **detail**: 另一个改代码任务\n- **acceptance**: PASS\n', 'utf8');
+  dispatched.length = 0;
+  sessionsMap.clear();
+  drv.start({
+    initiator: 'PM',
+    mode: 'day',
+    ticketIds: ['T-GW-1', 'T-GW-4'],
+    maxConcurrency: 4,
+    maxTotalDispatches: 10,
+  });
+  assert.equal(dispatched.length, 1, '同一代码仓 cwd 下两个 code 写域工单严禁并发双写');
+  assert.equal(drv.getStatus().state.limits.maxConcurrency, 4);
+
+  drv.shutdown();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('决策#31 post-receipt.mjs 原子回执投递与 bus.js receipts/ 目录扫描兼容', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-post-receipt-'));
+  const inboxDir = path.join(tmpDir, 'SimpleFileBrain', 'Agent_Inbox');
+  fs.mkdirSync(inboxDir, { recursive: true });
+  const cliPath = path.join(__dirname, 'post-receipt.mjs');
+
+  // 1. --mode inbox 原子追加到 inbox-PM_Ops.md，重复投递同一 ID 自动幂等跳过
+  const out1 = execFileSync(process.execPath, [
+    cliPath,
+    '--inbox', inboxDir,
+    '--id', 'R-20261208-901',
+    '--from', 'Dev_FeiTuGameWorld',
+    '--to', 'PM_Ops',
+    '--priority', 'P0',
+    '--title', '[验收申请] Dev 完工汇报',
+    '--ticket-file', 'FeiTuGameWorld/SimpleFileBrain/Human_AI_Sync_Info/agents/Dev/t1.md',
+    '--detail', '单测 100% PASS，请求验收',
+    '--mode', 'inbox',
+    '--json',
+  ], { encoding: 'utf8' });
+  const res1 = JSON.parse(out1);
+  assert.equal(res1.ok, true);
+  assert.equal(res1.alreadyExists, false);
+  assert.equal(fs.existsSync(path.join(inboxDir, 'inbox-PM_Ops.md')), true);
+
+  const out1Dup = execFileSync(process.execPath, [
+    cliPath,
+    '--inbox', inboxDir,
+    '--id', 'R-20261208-901',
+    '--from', 'Dev_FeiTuGameWorld',
+    '--to', 'PM_Ops',
+    '--title', '[验收申请] Dev 完工汇报',
+    '--detail', '重复投递测试',
+    '--mode', 'inbox',
+    '--json',
+  ], { encoding: 'utf8' });
+  assert.equal(JSON.parse(out1Dup).alreadyExists, true);
+
+  // 2. --mode receipt 独立写入 receipts/<id>.md，bus.listAllTickets 完整兼容并支持 updateTicketStatus
+  const out2 = execFileSync(process.execPath, [
+    cliPath,
+    '--inbox', inboxDir,
+    '--id', 'R-20261208-902',
+    '--from', 'Art_FeiTuGameWorld',
+    '--to', 'PM_Ops',
+    '--priority', 'P1',
+    '--title', '[验收申请] Art 视觉清单完工',
+    '--detail', '独立回执文件投递测试',
+    '--mode', 'receipt',
+    '--json',
+  ], { encoding: 'utf8' });
+  const res2 = JSON.parse(out2);
+  assert.equal(res2.ok, true);
+  assert.equal(fs.existsSync(path.join(inboxDir, 'receipts', 'R-20261208-902.md')), true);
+
+  const listed = bus.listAllTickets(inboxDir);
+  assert.equal(listed.tickets.length, 2);
+  const r1 = listed.tickets.find((t) => t.id === 'R-20261208-901');
+  const r2 = listed.tickets.find((t) => t.id === 'R-20261208-902');
+  assert.ok(r1 && r2);
+  assert.equal(r1.status, 'PENDING');
+  assert.equal(r2.status, 'PENDING');
+  assert.equal(r2.isReceiptFile, true);
+  assert.equal(r2.to, 'PM_Ops');
+
+  // 3. bus.updateTicketStatus 可原子更新 receipts/*.md 中的独立回执
+  const updated = bus.updateTicketStatus(inboxDir, 'R-20261208-902', { status: 'DONE', score: 99, reply: 'PM_Ops 复测 PASS' });
+  assert.equal(updated.status, 'DONE');
+  assert.equal(updated.score, 99);
+  assert.deepEqual(fs.readdirSync(inboxDir).filter((f) => f.endsWith('.tmp')), []);
+  assert.deepEqual(fs.readdirSync(path.join(inboxDir, 'receipts')).filter((f) => f.endsWith('.tmp')), []);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

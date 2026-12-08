@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const atomicStore = require('./atomic-file-store');
 
 const VALID_STATUSES = new Set(['PENDING', 'DISPATCHED', 'DONE', 'REJECTED']);
 const STATUS_ORDER = { PENDING: 0, DISPATCHED: 1, DONE: 2, REJECTED: 3 };
@@ -152,21 +153,60 @@ function listAllTickets(inboxDir) {
   }
   const entries = fs.readdirSync(inboxDir);
   const tickets = [];
+  const seenIds = new Set();
   const roles = [];
+  const roleSet = new Set();
   const counts = { PENDING: 0, DISPATCHED: 0, DONE: 0, REJECTED: 0 };
 
   for (const name of entries) {
     const m = /^inbox-([A-Za-z0-9_-]+)\.md$/.exec(name);
     if (!m) continue;
     const role = m[1];
-    roles.push(role);
+    if (!roleSet.has(role)) {
+      roleSet.add(role);
+      roles.push(role);
+    }
     const full = path.join(inboxDir, name);
     try {
       const text = fs.readFileSync(full, 'utf8');
       const list = parseInboxMarkdown(text, role, full);
       for (const t of list) {
         tickets.push(t);
+        if (t.id) seenIds.add(t.id);
         if (t.status in counts) counts[t.status]++;
+      }
+    } catch (e) {}
+  }
+
+  // 决策 #31：自动兼容读取独立原子回执目录 <inboxDir>/receipts/*.md（零破坏旧 inbox-*.md 流程）
+  const receiptsDir = path.join(inboxDir, 'receipts');
+  if (fs.existsSync(receiptsDir)) {
+    try {
+      const rEntries = fs.readdirSync(receiptsDir).sort();
+      for (const rName of rEntries) {
+        if (!/\.md$/i.test(rName) || rName.startsWith('.')) continue;
+        const rFull = path.join(receiptsDir, rName);
+        try {
+          if (!fs.statSync(rFull).isFile()) continue;
+          const text = fs.readFileSync(rFull, 'utf8');
+          const list = parseInboxMarkdown(text, '', rFull);
+          for (const t of list) {
+            if (t.id && seenIds.has(t.id)) continue;
+            const targetRole = String(t.to || t.inboxRole || '').trim();
+            if (targetRole) {
+              t.to = targetRole;
+              t.inboxRole = targetRole;
+              if (!roleSet.has(targetRole)) {
+                roleSet.add(targetRole);
+                roles.push(targetRole);
+              }
+            }
+            t.isReceiptFile = true;
+            tickets.push(t);
+            if (t.id) seenIds.add(t.id);
+            if (t.status in counts) counts[t.status]++;
+          }
+        } catch (e) {}
       }
     } catch (e) {}
   }
@@ -210,12 +250,7 @@ function createTicket(inboxDir, params) {
   const detail = String((params && params.detail) || '').trim().replace(/\r\n/g, '\n');
   const acceptance = String((params && params.acceptance) || '完成改动并更新同步状态文档与工单回执').trim().replace(/\r\n/g, '\n');
 
-  fs.mkdirSync(inboxDir, { recursive: true });
   const filePath = path.join(inboxDir, 'inbox-' + to + '.md');
-  if (!fs.existsSync(filePath)) {
-    fs.writeFileSync(filePath, '# 收件箱 — ' + to + '\n\n> 协议说明：见 `./README.md`\n', 'utf8');
-  }
-
   const id = nextTicketId(inboxDir);
   const created = formatLocalTimestamp(Date.now());
   const block = [
@@ -230,9 +265,13 @@ function createTicket(inboxDir, params) {
     '- **reply**: （待接收方完成后填写回执）',
   ].join('\n') + '\n';
 
-  const existing = fs.readFileSync(filePath, 'utf8');
-  const prefix = existing.length === 0 ? '' : (existing.endsWith('\n\n') ? '' : (existing.endsWith('\n') ? '\n' : '\n\n'));
-  fs.appendFileSync(filePath, prefix + block, 'utf8');
+  atomicStore.atomicUpdateFileSync(filePath, (existing, exists) => {
+    const base = exists && existing
+      ? existing
+      : '# 收件箱 — ' + to + '\n\n> 协议说明：见 `./README.md`\n';
+    const prefix = base.length === 0 ? '' : (base.endsWith('\n\n') ? '' : (base.endsWith('\n') ? '\n' : '\n\n'));
+    return base + prefix + block;
+  });
 
   return {
     id,
@@ -325,7 +364,7 @@ function updateTicketStatus(inboxDir, ticketId, opts) {
     upsertTicketField('review_swot', reviewSwot.replace(/\r?\n/g, ' '), false);
   }
 
-  fs.writeFileSync(target.file, lines.join(eol), 'utf8');
+  atomicStore.atomicWriteFileSync(target.file, lines.join(eol), { encoding: 'utf8' });
   const refreshed = listAllTickets(inboxDir).tickets.find((t) => t.id === ticketId);
   return refreshed || Object.assign({}, target, { status: newStatus || target.status });
 }
@@ -354,6 +393,7 @@ module.exports = {
   createTicket,
   updateTicketStatus,
   buildDispatchPrompt,
+  resolveStudioRootFromCoreInbox,
   resolveInboxDirForProject,
   resolveBrainRelPathForProject,
   SAFE_PROJECT_RE,

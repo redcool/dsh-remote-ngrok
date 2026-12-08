@@ -21,6 +21,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const atomicStore = require('./atomic-file-store');
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -140,8 +144,7 @@ async function sendCommandAndWait(inboxDir, payload, waitSec) {
   const stateFile = path.join(inboxDir, 'auto-driver-state.json');
   const cmdId = 'cmd_' + Date.now() + '_' + crypto.randomBytes(3).toString('hex');
   const fullCmd = Object.assign({ cmdId, createdAt: Date.now() }, payload);
-  fs.mkdirSync(inboxDir, { recursive: true });
-  fs.writeFileSync(cmdFile, JSON.stringify(fullCmd, null, 2), 'utf8');
+  await atomicStore.atomicWriteFile(cmdFile, JSON.stringify(fullCmd, null, 2), { encoding: 'utf8' });
 
   const maxMs = Math.max(0, Number.isFinite(waitSec) ? waitSec : 8) * 1000;
   const deadline = Date.now() + maxMs;

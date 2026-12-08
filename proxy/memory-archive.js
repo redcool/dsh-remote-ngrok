@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { execFile } = require('child_process');
+const atomicStore = require('./atomic-file-store');
 
 const DEFAULT_POLL_MS = 10 * 60 * 1000;
 const AUTO_AFTER_MINUTE_OF_DAY = 5; // 每日 00:05 之后触发前一日归档
@@ -206,8 +207,7 @@ function archiveSubprojectBrain(brain, opts) {
       }
     }
     if (!o.dryRun) {
-      fs.mkdirSync(destDir, { recursive: true });
-      fs.writeFileSync(destFile, buf);
+      atomicStore.atomicWriteFileSync(destFile, buf);
     }
     written.push(rel);
   }
@@ -243,8 +243,7 @@ function archiveSubprojectBrain(brain, opts) {
               continue;
             }
             if (!o.dryRun) {
-              fs.mkdirSync(destDir, { recursive: true });
-              fs.writeFileSync(destFile, fs.readFileSync(path.join(rDir, fEnt.name)));
+              atomicStore.atomicWriteFileSync(destFile, fs.readFileSync(path.join(rDir, fEnt.name)));
             }
             written.push('agents/' + roleEnt.name + '/' + fEnt.name);
           }
@@ -265,8 +264,7 @@ function archiveSubprojectBrain(brain, opts) {
             continue;
           }
           if (!o.dryRun) {
-            fs.mkdirSync(destDir, { recursive: true });
-            fs.writeFileSync(destFile, fs.readFileSync(path.join(meetDir, fEnt.name)));
+            atomicStore.atomicWriteFileSync(destFile, fs.readFileSync(path.join(meetDir, fEnt.name)));
           }
           written.push('meetings/' + fEnt.name);
         }
@@ -278,11 +276,12 @@ function archiveSubprojectBrain(brain, opts) {
     fs.mkdirSync(path.join(weekDir, 'weekly_summary'), { recursive: true });
     const manifestFile = path.join(weekDir, 'MANIFEST.md');
     const line = '- `' + dateStr + '`：归档 ' + written.length + ' 份（跳过已存在 ' + skippedExisting + ' / 无变更 ' + skippedUnchanged + '）\n';
-    if (!fs.existsSync(manifestFile)) {
-      fs.writeFileSync(manifestFile, '# ' + brain.name + ' 周归档索引（' + year + '-' + month + ' ' + weekFolder + '）\n\n' + line, 'utf8');
-    } else {
-      fs.appendFileSync(manifestFile, line, 'utf8');
-    }
+    atomicStore.atomicUpdateFileSync(manifestFile, (cur, exists) => {
+      if (!exists || !cur) {
+        return '# ' + brain.name + ' 周归档索引（' + year + '-' + month + ' ' + weekFolder + '）\n\n' + line;
+      }
+      return cur + line;
+    });
   }
 
   return {
@@ -354,8 +353,7 @@ function createMemoryArchiver(opts) {
   function persistState() {
     if (disablePersistence) return;
     try {
-      fs.mkdirSync(path.dirname(stateFile), { recursive: true });
-      fs.writeFileSync(stateFile, JSON.stringify(state, null, 2), 'utf8');
+      atomicStore.atomicWriteFileSync(stateFile, JSON.stringify(state, null, 2), { encoding: 'utf8' });
     } catch (e) {
       log('[mem-archive] persistState error: ' + e.message);
     }

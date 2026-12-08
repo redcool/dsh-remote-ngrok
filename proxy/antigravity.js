@@ -13,6 +13,7 @@ const autoDriverMod = require('./auto-driver');
 const memoryArchiveMod = require('./memory-archive');
 const htmlTemplates = require('./templates/html-templates');
 const retryPolicy = require('./retry-policy');
+const atomicStore = require('./atomic-file-store');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const CONFIG_FILE = path.join(ROOT_DIR, 'config.json');
@@ -954,7 +955,7 @@ function createAntigravityAdapter(options) {
     if (!full.antigravity || typeof full.antigravity !== 'object') full.antigravity = {};
     if (!Array.isArray(full.antigravity.projects)) full.antigravity.projects = [];
     const result = mutator(full.antigravity);
-    fs.writeFileSync(configFile, JSON.stringify(full, null, 4), 'utf8');
+    atomicStore.atomicWriteFileSync(configFile, JSON.stringify(full, null, 4), { encoding: 'utf8' });
     cachedConfig = full.antigravity;
     cachedConfigMtime = -1;
     return result;
@@ -2008,7 +2009,7 @@ function createAntigravityAdapter(options) {
       log('[ag] persistSessions serialize error: ' + e.message);
       return;
     }
-    fs.promises.writeFile(sessionsFile, payload, 'utf8')
+    atomicStore.atomicWriteFile(sessionsFile, payload, { encoding: 'utf8' })
       .catch((e) => {
         log('[ag] persistSessions error: ' + (e && e.message));
       })
@@ -2030,7 +2031,7 @@ function createAntigravityAdapter(options) {
       }
       persistDirty = false;
       try {
-        fs.writeFileSync(sessionsFile, buildPersistedSessionsJson(), 'utf8');
+        atomicStore.atomicWriteFileSync(sessionsFile, buildPersistedSessionsJson(), { encoding: 'utf8' });
       } catch (e) {
         log('[ag] persistSessions error: ' + e.message);
       }
@@ -2836,7 +2837,7 @@ function createAntigravityAdapter(options) {
                 diskState.stopReason = '服务重启，已自动安全暂停，等待 PM 或人类按需重新启动';
                 diskState.activeDispatches = [];
                 try {
-                  fs.writeFileSync(sf, JSON.stringify(diskState, null, 2), 'utf8');
+                  atomicStore.atomicWriteFileSync(sf, JSON.stringify(diskState, null, 2), { encoding: 'utf8' });
                 } catch (e) {}
               }
               slotState = diskState;
@@ -3529,9 +3530,9 @@ function createAntigravityAdapter(options) {
             consumedAt: Date.now(),
             forcedByTimeout: anyRunning,
           });
-          fs.writeFileSync(reloadFlagFile, JSON.stringify(consumedPayload, null, 2), 'utf8');
+          atomicStore.atomicWriteFileSync(reloadFlagFile, JSON.stringify(consumedPayload, null, 2), { encoding: 'utf8' });
         } catch (e) {}
-        persistSessions();
+        persistSessions(true);
         log('[ag] graceful idle-exit reload executing (forced=' + anyRunning + ')');
         reloadExitFn(0);
       };
@@ -4785,16 +4786,14 @@ function createAntigravityAdapter(options) {
           const desktopPrompt = buildDesktopResumePrompt(syncFile);
 
           if (hMode === 'quick') {
-            fs.mkdirSync(path.dirname(syncFile), { recursive: true });
             const block = buildHandoffMarkdown(s, note);
-            let prefix = '';
-            if (fs.existsSync(syncFile)) {
-              const existing = fs.readFileSync(syncFile, 'utf8');
-              if (existing.length > 0) {
+            atomicStore.atomicUpdateFileSync(syncFile, (existing) => {
+              let prefix = '';
+              if (existing && existing.length > 0) {
                 prefix = existing.endsWith('\n\n') ? '' : (existing.endsWith('\n') ? '\n' : '\n\n');
               }
-            }
-            fs.appendFileSync(syncFile, prefix + block, 'utf8');
+              return (existing || '') + prefix + block;
+            });
             const sysMsg = {
               id: 'm_' + crypto.randomBytes(6).toString('hex'),
               role: 'system',
