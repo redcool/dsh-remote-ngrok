@@ -18,6 +18,7 @@ const atomicStore = require('./atomic-file-store');
 const ROOT_DIR = path.resolve(__dirname, '..');
 const CONFIG_FILE = path.join(ROOT_DIR, 'config.json');
 const SESSIONS_FILE = path.join(__dirname, 'ag_sessions.json');
+const READ_STATE_FILE = path.join(__dirname, 'ag_read_state.json');
 const UI_FILE = path.join(__dirname, 'antigravity.html');
 const WEB_ASSETS_DIR = path.join(__dirname, 'web');
 const AG_WEB_ASSETS = Object.freeze({
@@ -736,6 +737,7 @@ function createAntigravityAdapter(options) {
   const opts = options || {};
   const configFile = opts.configFile || opts.configPath || CONFIG_FILE;
   const sessionsFile = opts.sessionsFile || SESSIONS_FILE;
+  const readStateFile = opts.readStateFile || (opts.sessionsFile ? path.join(path.dirname(opts.sessionsFile), 'ag_read_state.json') : READ_STATE_FILE);
   const uiFile = opts.uiFile || UI_FILE;
   const desktopDataDir = opts.desktopDataDir || path.join(os.homedir(), '.gemini', 'antigravity');
   const cliDataDir = opts.cliDataDir || path.join(os.homedir(), '.gemini', 'antigravity-cli');
@@ -1426,6 +1428,17 @@ function createAntigravityAdapter(options) {
     return latest;
   }
 
+  function getTranscriptMtimeMs(baseDir, convId) {
+    if (!convId || !UUID_RE.test(convId)) return 0;
+    try {
+      const tp = getTranscriptPaths(baseDir, convId);
+      if (tp && tp.compact && fs.existsSync(tp.compact)) {
+        return fs.statSync(tp.compact).mtimeMs || 0;
+      }
+    } catch (e) {}
+    return 0;
+  }
+
   function getDbTotalSize(baseDir, convId) {
     let total = 0;
     for (const suffix of ['.db', '.db-wal', '.db-shm']) {
@@ -2046,6 +2059,145 @@ function createAntigravityAdapter(options) {
     if (persistTimer && typeof persistTimer.unref === 'function') persistTimer.unref();
   }
 
+  const MAX_READ_STATE_KEYS = 500;
+  let readState = {
+    version: 1,
+    baselineTs: Number(opts.initialReadBaselineTs) > 0 ? Number(opts.initialReadBaselineTs) : Date.now(),
+    readAckTs: {},
+    warnAckTs: {},
+  };
+  let readStateTimer = null;
+  let readStateDirty = false;
+  let readStateInFlight = false;
+
+  function pruneAckMap(mapObj) {
+    const entries = Object.entries(mapObj || {}).filter((e) => e[0] && Number(e[1]) > 0);
+    if (entries.length <= MAX_READ_STATE_KEYS) return Object.fromEntries(entries.map((e) => [e[0], Number(e[1])]));
+    entries.sort((a, b) => Number(b[1]) - Number(a[1]));
+    return Object.fromEntries(entries.slice(0, MAX_READ_STATE_KEYS).map((e) => [e[0], Number(e[1])]));
+  }
+
+  function buildReadStateJson() {
+    return JSON.stringify({
+      version: 1,
+      baselineTs: Number(readState.baselineTs) || Date.now(),
+      readAckTs: pruneAckMap(readState.readAckTs),
+      warnAckTs: pruneAckMap(readState.warnAckTs),
+    });
+  }
+
+  function flushReadStateAsync() {
+    if (opts.disablePersistence || readStateInFlight) return;
+    readStateInFlight = true;
+    readStateDirty = false;
+    let payload = '';
+    try {
+      payload = buildReadStateJson();
+    } catch (e) {
+      readStateInFlight = false;
+      return;
+    }
+    atomicStore.atomicWriteFile(readStateFile, payload, { encoding: 'utf8' })
+      .catch((e) => {
+        log('[ag] persistReadState error: ' + (e && e.message));
+      })
+      .finally(() => {
+        readStateInFlight = false;
+        if (readStateDirty) {
+          readStateDirty = false;
+          flushReadStateAsync();
+        }
+      });
+  }
+
+  function persistReadState(immediate) {
+    if (opts.disablePersistence) return;
+    if (immediate) {
+      if (readStateTimer) {
+        clearTimeout(readStateTimer);
+        readStateTimer = null;
+      }
+      readStateDirty = false;
+      try {
+        atomicStore.atomicWriteFileSync(readStateFile, buildReadStateJson(), { encoding: 'utf8' });
+      } catch (e) {
+        log('[ag] persistReadState sync error: ' + e.message);
+      }
+      return;
+    }
+    readStateDirty = true;
+    if (readStateTimer) return;
+    readStateTimer = setTimeout(() => {
+      readStateTimer = null;
+      flushReadStateAsync();
+    }, 250);
+    if (readStateTimer && typeof readStateTimer.unref === 'function') readStateTimer.unref();
+  }
+
+  function loadReadState() {
+    if (opts.disablePersistence) return;
+    try {
+      if (fs.existsSync(readStateFile)) {
+        const parsed = JSON.parse(fs.readFileSync(readStateFile, 'utf8'));
+        if (parsed && typeof parsed === 'object') {
+          readState = {
+            version: 1,
+            baselineTs: Number(parsed.baselineTs) > 0 ? Number(parsed.baselineTs) : Date.now(),
+            readAckTs: parsed.readAckTs && typeof parsed.readAckTs === 'object' ? pruneAckMap(parsed.readAckTs) : {},
+            warnAckTs: parsed.warnAckTs && typeof parsed.warnAckTs === 'object' ? pruneAckMap(parsed.warnAckTs) : {},
+          };
+          return;
+        }
+      }
+      // 首次启用已读水位时将当前时刻固化为基线，避免把历史旧会话全部瞬间点亮成绿点
+      readState.baselineTs = Number(opts.initialReadBaselineTs) > 0 ? Number(opts.initialReadBaselineTs) : Date.now();
+      persistReadState(true);
+    } catch (e) {
+      log('[ag] loadReadState error: ' + e.message);
+    }
+  }
+
+  function getReadStatePayload() {
+    return {
+      baselineTs: Number(readState.baselineTs) || 0,
+      readAckTs: Object.assign({}, readState.readAckTs),
+      warnAckTs: Object.assign({}, readState.warnAckTs),
+    };
+  }
+
+  function acknowledgeConversationRead(keysInput, tsInput, ackWarn) {
+    const rawKeys = Array.isArray(keysInput) ? keysInput : (keysInput ? [keysInput] : []);
+    const cleanKeys = [];
+    for (const rawKey of rawKeys) {
+      const k = String(rawKey || '').trim();
+      if (k && k.length <= 160 && !cleanKeys.includes(k)) cleanKeys.push(k);
+    }
+    if (cleanKeys.length === 0) return getReadStatePayload();
+    const ackTs = Number(tsInput) > 0 ? Math.floor(Number(tsInput)) : Date.now();
+    const shouldAckWarn = ackWarn !== false;
+    let changed = false;
+    for (const k of cleanKeys) {
+      const prevRead = Number(readState.readAckTs[k]) || 0;
+      if (ackTs > prevRead) {
+        readState.readAckTs[k] = ackTs;
+        changed = true;
+      }
+      if (shouldAckWarn) {
+        const prevWarn = Number(readState.warnAckTs[k]) || 0;
+        if (ackTs > prevWarn) {
+          readState.warnAckTs[k] = ackTs;
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      readState.readAckTs = pruneAckMap(readState.readAckTs);
+      readState.warnAckTs = pruneAckMap(readState.warnAckTs);
+      persistReadState(false);
+    }
+    return getReadStatePayload();
+  }
+
   function loadPersistedSessions() {
     if (opts.disablePersistence) return;
     try {
@@ -2077,6 +2229,7 @@ function createAntigravityAdapter(options) {
           createdAt: Number(item.createdAt) || Date.now(),
           updatedAt: Number(item.updatedAt) || Date.now(),
           lastActivityAt: Number(item.updatedAt) || Date.now(),
+          lastCompletedTurnTs: Number(item.lastCompletedTurnTs) || 0,
           usage: item.usage || null,
           numTurns: Number(item.numTurns) || 0,
           permissionMode: item.permissionMode || '',
@@ -2167,7 +2320,13 @@ function createAntigravityAdapter(options) {
     }
     const lastTurnStatus = lastAssistant ? String(lastAssistant.status || '') : '';
     const lastTurnError = (lastAssistant && lastAssistant.error) ? String(lastAssistant.error).slice(0, 140) : '';
-    const lastTurnTs = lastAssistant ? (Number(lastAssistant.ts) || 0) : 0;
+    const lastTurnTs = lastAssistant
+      ? Math.max(Number(lastAssistant.completedTs) || 0, Number(lastAssistant.ts) || 0)
+      : 0;
+    const cliTranscriptMt = (s.conversationId && UUID_RE.test(s.conversationId))
+      ? getTranscriptMtimeMs(cliDataDir, s.conversationId)
+      : 0;
+    const lastActivityTs = Math.max(lastTurnTs, cliTranscriptMt, Number(s.lastCompletedTurnTs) || 0);
     const hasError = Boolean(
       s.status !== 'running' &&
       (s.status === 'error' ||
@@ -2197,6 +2356,8 @@ function createAntigravityAdapter(options) {
       lastTurnStatus,
       lastTurnError,
       lastTurnTs,
+      lastCompletedTurnTs: Number(s.lastCompletedTurnTs) || 0,
+      lastActivityTs,
       processActive: s.processActive,
       createdAt: s.createdAt,
       updatedAt: s.updatedAt,
@@ -2410,6 +2571,9 @@ function createAntigravityAdapter(options) {
       }
       msg.status = r.status || 'SUCCESS';
       msg.error = r.error ? String(r.error) : '';
+      const completedNow = Date.now();
+      msg.completedTs = completedNow;
+      s.lastCompletedTurnTs = completedNow;
       if (typeof r.duration_seconds === 'number') msg.durationSeconds = r.duration_seconds;
       if (r.usage) {
         msg.usage = r.usage;
@@ -2797,7 +2961,11 @@ function createAntigravityAdapter(options) {
           lastTurnStatus: coreSummary ? (coreSummary.lastTurnStatus || '') : '',
           lastTurnError: coreSummary ? (coreSummary.lastTurnError || '') : '',
           lastTurnTs: coreSummary ? (coreSummary.lastTurnTs || 0) : 0,
-          updatedAt: activeSess ? (activeSess.updatedAt || 0) : 0,
+          lastActivityTs: Math.max(
+            coreSummary ? (coreSummary.lastActivityTs || 0) : 0,
+            (matchedConv && Number(matchedConv.modifiedMs)) || 0
+          ),
+          updatedAt: activeSess ? (activeSess.updatedAt || 0) : ((matchedConv && Number(matchedConv.modifiedMs)) || 0),
           messageCount: activeSess && Array.isArray(activeSess.messages) ? activeSess.messages.length : 0,
           recoveryPrompt: buildMemoryRecoveryPrompt(r, 'SimpleFileBrain', '', ''),
         };
@@ -2882,7 +3050,11 @@ function createAntigravityAdapter(options) {
             lastTurnStatus: sessSummary ? (sessSummary.lastTurnStatus || '') : '',
             lastTurnError: sessSummary ? (sessSummary.lastTurnError || '') : '',
             lastTurnTs: sessSummary ? (sessSummary.lastTurnTs || 0) : 0,
-            updatedAt: activeSess ? (activeSess.updatedAt || 0) : 0,
+            lastActivityTs: Math.max(
+              sessSummary ? (sessSummary.lastActivityTs || 0) : 0,
+              (matchedConv && Number(matchedConv.modifiedMs)) || 0
+            ),
+            updatedAt: activeSess ? (activeSess.updatedAt || 0) : ((matchedConv && Number(matchedConv.modifiedMs)) || 0),
             messageCount: activeSess && Array.isArray(activeSess.messages) ? activeSess.messages.length : 0,
             recoveryPrompt: buildMemoryRecoveryPrompt(r, relBrain, sb.project, label),
           };
@@ -3584,6 +3756,7 @@ function createAntigravityAdapter(options) {
   if (typeof heartbeatTimer.unref === 'function') heartbeatTimer.unref();
 
   loadPersistedSessions();
+  loadReadState();
 
   // 优雅空闲重载：监听 tmp/reload-proxy.flag，等待全部活跃会话自然进入 idle 后再落盘退出，由 watchdog 拉起新进程
   const adapterStartedAt = Date.now();
@@ -3829,6 +4002,7 @@ function createAntigravityAdapter(options) {
           workspaces: wsBundle.workspaces,
           defaultWorkspaceId: wsBundle.defaultWorkspaceId,
           studios: discoverFederatedStudios(),
+          readState: getReadStatePayload(),
           activeProcesses: Array.from(sessions.values()).filter((s) => s.processActive).length,
           sessionCount: sessions.size,
         });
@@ -4400,6 +4574,15 @@ function createAntigravityAdapter(options) {
         return true;
       }
 
+      if (p === '/ag/api/conversations/ack' && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const body = await readJsonBody(req);
+        const keys = (body && Array.isArray(body.keys)) ? body.keys : (body && body.key ? [body.key] : []);
+        const nextReadState = acknowledgeConversationRead(keys, body && body.ts, body && body.ackWarn);
+        sendJson(res, 200, { ok: true, readState: nextReadState });
+        return true;
+      }
+
       if (p === '/ag/api/conversations' && req.method === 'GET') {
         res.__tag = 'ag-api';
         const includeInternal = u.searchParams.get('includeInternal') === '1' || u.searchParams.get('includeInternal') === 'true';
@@ -4433,6 +4616,7 @@ function createAntigravityAdapter(options) {
           workspaces: wsBundle.workspaces,
           defaultWorkspaceId: wsBundle.defaultWorkspaceId,
           studios,
+          readState: getReadStatePayload(),
           includeInternal,
           hiddenCount: hiddenSet.size,
           // 兼容旧字段名
@@ -5027,6 +5211,7 @@ function createAntigravityAdapter(options) {
       releaseProcess(s, false);
     }
     persistSessions(true);
+    persistReadState(true);
   }
 
   return {
@@ -5038,6 +5223,8 @@ function createAntigravityAdapter(options) {
       getDriverSlot,
       listAllDriverSlots,
       discoverFederatedStudios,
+      getReadStatePayload,
+      acknowledgeConversationRead,
       memoryArchiver,
       cliDataDir,
       desktopDataDir,

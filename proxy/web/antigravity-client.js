@@ -52,6 +52,9 @@
     unreadConvs: {},
     warnConvs: {},
     warnAckTs: {},
+    readAckTs: {},
+    readBaselineTs: 0,
+    msgFoldOverrides: {},
     openMenuSessKey: '',
     sessMenuMap: {},
     nextAlertQueue: [],
@@ -581,21 +584,143 @@
     return '<div class="msg-head">' + originHtml + (timeStr ? ('<span>' + escHtml(timeStr) + '</span>') : '') + '</div>';
   }
 
+  function getMsgFoldKey(mid) {
+    return (state.activeId || '') + ':' + String(mid || '');
+  }
+
+  function extractFirstMeaningfulLine(rawText) {
+    var lines = String(rawText || '').replace(/\r/g, '').split('\n');
+    for (var i = 0; i < lines.length; i++) {
+      var ln = lines[i].trim().replace(/^[#>*`\-\s]+/, '').replace(/\*\*/g, '').replace(/`/g, '').trim();
+      if (ln) return ln;
+    }
+    return '';
+  }
+
+  function extractTicketSummaryLine(rawText) {
+    var text = String(rawText || '').replace(/\r/g, '');
+    var idMatch = /(?:工单编号|工单号)\*{0,2}[：:\s]*`?([A-Za-z0-9_-]+)`?/.exec(text);
+    var titleMatch = /(?:^|\n)\s*[-*•]?\s*\*{0,2}标题\*{0,2}[：:\s]+([^\n]+)/.exec(text);
+    var ticketId = idMatch ? idMatch[1].trim() : '';
+    var titleText = titleMatch ? titleMatch[1].replace(/\*\*/g, '').replace(/`/g, '').trim() : '';
+    if (ticketId && titleText) return '📋 ' + ticketId + ' · ' + titleText;
+    if (titleText) return '📋 ' + titleText;
+    if (ticketId) {
+      var firstLn = extractFirstMeaningfulLine(text);
+      return '📋 ' + ticketId + (firstLn ? (' · ' + firstLn) : '');
+    }
+    var fallback = extractFirstMeaningfulLine(text);
+    return fallback ? ('📋 ' + fallback) : '📋 工单派发消息';
+  }
+
+  function analyzeMessageFoldMeta(m, isLiveRunning) {
+    var text = String((m && m.text) || '');
+    if (!text) {
+      return { isTicketLike: false, foldable: false, defaultFolded: false, summaryLine: '' };
+    }
+    var normalized = text.replace(/\r/g, '');
+    var lineCount = normalized.split('\n').length;
+    var charCount = normalized.length;
+    if (m.role === 'user') {
+      var head = normalized.slice(0, 180);
+      var isTicketLike = Boolean(
+        /^\s*【(?:跨\s*Agent\s*工单派发|有界自治|按身份找回记忆|自动续跑|系统通知|项目级|验收|波浪式)/.test(head) ||
+        (/工单编号|工单号/.test(head) && /标题/.test(normalized.slice(0, 400)))
+      );
+      if (isTicketLike) {
+        var canFoldTicket = lineCount >= 2 || charCount > 60;
+        return {
+          isTicketLike: true,
+          foldable: canFoldTicket,
+          defaultFolded: canFoldTicket,
+          summaryLine: extractTicketSummaryLine(normalized)
+        };
+      }
+      var canFoldUser = lineCount > 4 || charCount > 180;
+      return {
+        isTicketLike: false,
+        foldable: canFoldUser,
+        defaultFolded: false,
+        summaryLine: extractFirstMeaningfulLine(normalized) || normalized.slice(0, 80)
+      };
+    }
+    if (m.role === 'assistant') {
+      if (isLiveRunning) {
+        return { isTicketLike: false, foldable: false, defaultFolded: false, summaryLine: '' };
+      }
+      var canFoldAssistant = lineCount > 6 || charCount > 260;
+      return {
+        isTicketLike: false,
+        foldable: canFoldAssistant,
+        defaultFolded: false,
+        summaryLine: extractFirstMeaningfulLine(normalized) || normalized.slice(0, 80)
+      };
+    }
+    return { isTicketLike: false, foldable: false, defaultFolded: false, summaryLine: '' };
+  }
+
+  function isMessageFolded(mid, foldMeta) {
+    if (!foldMeta || !foldMeta.foldable) return false;
+    var key = getMsgFoldKey(mid);
+    if (Object.prototype.hasOwnProperty.call(state.msgFoldOverrides, key)) {
+      return Boolean(state.msgFoldOverrides[key]);
+    }
+    return Boolean(foldMeta.defaultFolded);
+  }
+
+  function setMessageFolded(mid, folded, keepInView) {
+    if (!mid) return;
+    var key = getMsgFoldKey(mid);
+    state.msgFoldOverrides[key] = Boolean(folded);
+    var m = findMsg(mid);
+    var existing = findMsgElementById(mid);
+    if (!m || !existing || !existing.parentNode) return;
+    var idxAttr = parseInt(existing.getAttribute('data-idx'), 10);
+    var globalIdx = isNaN(idxAttr) ? 0 : idxAttr;
+    var wrap = document.createElement('div');
+    wrap.innerHTML = renderSingleMsgHtml(m, globalIdx);
+    var nextEl = wrap.firstElementChild;
+    if (!nextEl) return;
+    existing.parentNode.replaceChild(nextEl, existing);
+    if (state.search.open && state.search.query) applySearchHighlights(nextEl);
+    if (folded && keepInView && elChat) {
+      var chatRect = elChat.getBoundingClientRect();
+      var msgRect = nextEl.getBoundingClientRect();
+      if (msgRect.top < chatRect.top + 8) {
+        elChat.scrollTop += (msgRect.top - chatRect.top - 12);
+      }
+    }
+  }
+
   function renderSingleMsgHtml(m, globalIdx) {
     var mid = m.id || ('idx_' + globalIdx);
     var midAttr = ' data-mid="' + escHtml(mid) + '" data-idx="' + globalIdx + '"';
     if (m.role === 'user') {
-      return '<div class="msg user"' + midAttr + '>' + renderMsgHead(m) + '<div class="bubble">' + escHtml(m.text) + '</div></div>';
+      var uFoldMeta = analyzeMessageFoldMeta(m, false);
+      var uFolded = isMessageFolded(mid, uFoldMeta);
+      var uCls = 'msg user' + (uFoldMeta.isTicketLike ? ' is-ticket' : '') + (uFolded ? ' msg-folded' : '');
+      var uBodyHtml = uFolded
+        ? ('<div class="msg-fold-summary" data-toggle-fold="' + escHtml(mid) + '" title="点击展开全文"><span class="msg-fold-text">' + escHtml(uFoldMeta.summaryLine) + '</span></div>')
+        : ('<div class="msg-user-body">' + escHtml(m.text) + '</div>');
+      var uBtns = [];
+      if (m.text) uBtns.push('<button class="msg-act-btn" type="button" data-copy-msg="' + escHtml(mid) + '">复制</button>');
+      if (uFoldMeta.foldable) uBtns.push('<button class="msg-act-btn" type="button" data-toggle-fold="' + escHtml(mid) + '">' + (uFolded ? '展开' : '折叠') + '</button>');
+      var uFooterHtml = uBtns.length ? ('<div class="msg-footer"><span class="msg-actions">' + uBtns.join('') + '</span></div>') : '';
+      return '<div class="' + uCls + '"' + midAttr + '>' + renderMsgHead(m) + '<div class="bubble">' + uBodyHtml + uFooterHtml + '</div></div>';
     }
     if (m.role === 'system') {
       return '<div class="msg system"' + midAttr + '><div class="bubble">' + escHtml(m.text) + '</div></div>';
     }
     var isLiveRunning = m.status === 'RUNNING' && Boolean(state.activeSession && state.activeSession.status === 'running');
     var effectiveStatus = isLiveRunning ? 'RUNNING' : (m.status === 'RUNNING' ? 'INTERRUPTED' : m.status);
-    var toolsHtml = renderToolsGroupHtml(m.tools, effectiveStatus, mid, m.toolSummary);
+    var aFoldMeta = analyzeMessageFoldMeta(m, isLiveRunning);
+    var aFolded = isMessageFolded(mid, aFoldMeta);
+    var toolsHtml = aFolded ? '' : renderToolsGroupHtml(m.tools, effectiveStatus, mid, m.toolSummary);
     var hasTools = Boolean((m.toolSummary && m.toolSummary.count > 0) || (Array.isArray(m.tools) && m.tools.length > 0));
     var bodyHtml = '';
-    if (m.text) {
+    if (aFolded) {
+      bodyHtml = '<div class="msg-fold-summary" data-toggle-fold="' + escHtml(mid) + '" title="点击展开全文"><span class="msg-fold-text">' + escHtml(aFoldMeta.summaryLine) + '</span></div>';
+    } else if (m.text) {
       bodyHtml = '<div class="md">' + renderMd(m.text) + '</div>';
     } else if (isLiveRunning) {
       var liveHint = hasTools ? '正在调用工具与整理回复...' : '正在启动并思考...';
@@ -613,10 +738,14 @@
     if (m.usage && m.usage.total_tokens) {
       metaItems.push('tokens ' + m.usage.total_tokens + (m.usage.cache_read_tokens ? (' (cache ' + m.usage.cache_read_tokens + ')') : ''));
     }
-    var copyBtn = m.text ? ('<button class="msg-act-btn" type="button" data-copy-msg="' + escHtml(mid) + '">复制全文</button>') : '';
-    var metaInner = (metaItems.length ? ('<span>' + escHtml(metaItems.join(' · ')) + '</span>') : '') + copyBtn;
+    var aBtns = [];
+    if (m.text) aBtns.push('<button class="msg-act-btn" type="button" data-copy-msg="' + escHtml(mid) + '">复制</button>');
+    if (aFoldMeta.foldable) aBtns.push('<button class="msg-act-btn" type="button" data-toggle-fold="' + escHtml(mid) + '">' + (aFolded ? '展开' : '折叠') + '</button>');
+    var actionsHtml = aBtns.length ? ('<span class="msg-actions">' + aBtns.join('') + '</span>') : '';
+    var metaInner = (metaItems.length ? ('<span>' + escHtml(metaItems.join(' · ')) + '</span>') : '') + actionsHtml;
     var metaHtml = metaInner ? ('<div class="meta">' + metaInner + '</div>') : '';
-    return '<div class="msg assistant"' + midAttr + '>' + renderMsgHead(m) + '<div class="bubble">' + toolsHtml + bodyHtml + errHtml + metaHtml + '</div></div>';
+    var aCls = 'msg assistant' + (aFolded ? ' msg-folded' : '');
+    return '<div class="' + aCls + '"' + midAttr + '>' + renderMsgHead(m) + '<div class="bubble">' + toolsHtml + bodyHtml + errHtml + metaHtml + '</div></div>';
   }
 
   function findMsgElementById(mid) {
@@ -987,6 +1116,11 @@
   function focusMessageInDom(mid) {
     var el = findMsgElementById(mid);
     if (!el) return;
+    if (el.className && el.className.indexOf('msg-folded') >= 0) {
+      setMessageFolded(mid, false, false);
+      el = findMsgElementById(mid);
+      if (!el) return;
+    }
     applySearchHighlights();
     var firstMark = el.querySelector('mark.hl.current') || el;
     if (firstMark && typeof firstMark.scrollIntoView === 'function') {
@@ -1464,6 +1598,13 @@
         var parsedAck = JSON.parse(savedAck);
         if (parsedAck && typeof parsedAck === 'object') state.warnAckTs = parsedAck;
       }
+      var savedReadAck = localStorage.getItem('ag_read_ack_ts');
+      if (savedReadAck) {
+        var parsedReadAck = JSON.parse(savedReadAck);
+        if (parsedReadAck && typeof parsedReadAck === 'object') state.readAckTs = parsedReadAck;
+      }
+      var savedBaseline = Number(localStorage.getItem('ag_read_baseline_ts') || '0');
+      if (savedBaseline > 0) state.readBaselineTs = savedBaseline;
       var savedHist = localStorage.getItem('ag_input_history');
       if (savedHist) {
         var parsedHist = JSON.parse(savedHist);
@@ -1658,34 +1799,183 @@
     try { localStorage.setItem('ag_warn_ack_ts', JSON.stringify(state.warnAckTs)); } catch (e) {}
   }
 
-  function acknowledgeSessionAlerts(sidOrConvKey) {
+  function saveReadAckTs() {
+    try {
+      localStorage.setItem('ag_read_ack_ts', JSON.stringify(state.readAckTs));
+      if (state.readBaselineTs > 0) localStorage.setItem('ag_read_baseline_ts', String(state.readBaselineTs));
+    } catch (e) {}
+  }
+
+  function mergeServerReadState(rs) {
+    if (!rs || typeof rs !== 'object') return;
+    var changedRead = false;
+    var changedWarn = false;
+    var srvBase = Number(rs.baselineTs) || 0;
+    if (srvBase > 0 && srvBase !== state.readBaselineTs) {
+      state.readBaselineTs = srvBase;
+      changedRead = true;
+    }
+    var srvRead = rs.readAckTs;
+    if (srvRead && typeof srvRead === 'object') {
+      var rKeys = Object.keys(srvRead);
+      for (var i = 0; i < rKeys.length; i++) {
+        var rk = rKeys[i];
+        var rv = Number(srvRead[rk]) || 0;
+        if (rv > (Number(state.readAckTs[rk]) || 0)) {
+          state.readAckTs[rk] = rv;
+          changedRead = true;
+        }
+      }
+    }
+    var srvWarn = rs.warnAckTs;
+    if (srvWarn && typeof srvWarn === 'object') {
+      var wKeys = Object.keys(srvWarn);
+      for (var j = 0; j < wKeys.length; j++) {
+        var wk = wKeys[j];
+        var wv = Number(srvWarn[wk]) || 0;
+        if (wv > (Number(state.warnAckTs[wk]) || 0)) {
+          state.warnAckTs[wk] = wv;
+          changedWarn = true;
+        }
+      }
+    }
+    if (!state.readBaselineTs) {
+      state.readBaselineTs = Date.now();
+      changedRead = true;
+    }
+    if (changedRead) saveReadAckTs();
+    if (changedWarn) saveWarnAckTs();
+  }
+
+  function getEffectiveReadAckTs(convKey, altKeys) {
+    var best = Number(state.readBaselineTs) || 0;
+    var keys = [convKey];
+    if (Array.isArray(altKeys)) {
+      for (var i = 0; i < altKeys.length; i++) {
+        if (altKeys[i]) keys.push(altKeys[i]);
+      }
+    }
+    for (var j = 0; j < keys.length; j++) {
+      var k = keys[j];
+      if (!k) continue;
+      var rv = Number(state.readAckTs[k]) || 0;
+      var wv = Number(state.warnAckTs[k]) || 0;
+      if (rv > best) best = rv;
+      if (wv > best) best = wv;
+    }
+    return best;
+  }
+
+  function getEffectiveWarnAckTs(convKey, altKeys) {
+    var best = 0;
+    var keys = [convKey];
+    if (Array.isArray(altKeys)) {
+      for (var i = 0; i < altKeys.length; i++) {
+        if (altKeys[i]) keys.push(altKeys[i]);
+      }
+    }
+    for (var j = 0; j < keys.length; j++) {
+      var k = keys[j];
+      if (!k) continue;
+      var wv = Number(state.warnAckTs[k]) || 0;
+      if (wv > best) best = wv;
+    }
+    return best;
+  }
+
+  function pushAckToServer(keys, ackTs, ackWarn) {
+    if (!Array.isArray(keys) || !keys.length) return;
+    try {
+      api('POST', '/ag/api/conversations/ack', {
+        keys: keys,
+        ts: ackTs,
+        ackWarn: ackWarn !== false
+      }).catch(function() {});
+    } catch (e) {}
+  }
+
+  function acknowledgeSessionAlerts(sidOrConvKey, explicitActivityTs) {
     if (!sidOrConvKey) return;
     var now = Date.now();
     var targetConv = '';
     var targetRole = '';
-    var targetErrTs = 0;
+    var targetActivityTs = Number(explicitActivityTs) || 0;
+    var keys = [];
+    function addKey(k) {
+      if (k && keys.indexOf(k) < 0) keys.push(k);
+    }
     for (var i = 0; i < state.sessions.length; i++) {
       var s = state.sessions[i];
       if (!s) continue;
       var ck = s.conversationId || ('sess:' + s.id);
-      if (s.id === sidOrConvKey || ck === sidOrConvKey || s.conversationId === sidOrConvKey) {
+      if (s.id === sidOrConvKey || ck === sidOrConvKey || s.conversationId === sidOrConvKey || ('sess:' + s.id) === sidOrConvKey) {
         targetConv = ck;
         targetRole = s.projectId || '';
-        targetErrTs = Math.max(Number(s.lastTurnTs) || 0, Number(s.updatedAt) || 0);
+        targetActivityTs = Math.max(targetActivityTs, Number(s.lastActivityTs) || 0, Number(s.lastTurnTs) || 0, Number(s.updatedAt) || 0);
+        addKey(ck);
+        addKey('sess:' + s.id);
+        if (targetRole) addKey('role:' + targetRole);
         break;
       }
     }
-    if (!targetConv && state.activeSession && (state.activeSession.id === sidOrConvKey || state.activeSession.conversationId === sidOrConvKey)) {
+    if (!targetConv && state.activeSession && (state.activeSession.id === sidOrConvKey || state.activeSession.conversationId === sidOrConvKey || ('sess:' + state.activeSession.id) === sidOrConvKey)) {
       targetConv = state.activeSession.conversationId || ('sess:' + state.activeSession.id);
       targetRole = state.activeSession.projectId || '';
+      targetActivityTs = Math.max(targetActivityTs, Number(state.activeSession.lastActivityTs) || 0, Number(state.activeSession.lastTurnTs) || 0);
+      addKey(targetConv);
+      addKey('sess:' + state.activeSession.id);
+      if (targetRole) addKey('role:' + targetRole);
+    }
+    var studios = Array.isArray(state.studios) ? state.studios : [];
+    for (var si = 0; si < studios.length; si++) {
+      var roleBuckets = [
+        Array.isArray(studios[si].coreRoles) ? studios[si].coreRoles : []
+      ];
+      var sps = Array.isArray(studios[si].subprojects) ? studios[si].subprojects : [];
+      for (var pi = 0; pi < sps.length; pi++) {
+        roleBuckets.push(Array.isArray(sps[pi].roles) ? sps[pi].roles : []);
+      }
+      for (var bi = 0; bi < roleBuckets.length; bi++) {
+        var rlist = roleBuckets[bi];
+        for (var ri = 0; ri < rlist.length; ri++) {
+          var rr = rlist[ri];
+          if (!rr || !rr.id) continue;
+          var rKey = rr.conversationId || (rr.sessionId ? ('sess:' + rr.sessionId) : ('role:' + rr.id));
+          var rSessKey = rr.sessionId ? ('sess:' + rr.sessionId) : '';
+          var rRoleKey = 'role:' + rr.id;
+          if (
+            rr.sessionId === sidOrConvKey ||
+            rr.conversationId === sidOrConvKey ||
+            rKey === sidOrConvKey ||
+            rSessKey === sidOrConvKey ||
+            rRoleKey === sidOrConvKey ||
+            (targetConv && (rr.conversationId === targetConv || rKey === targetConv))
+          ) {
+            if (!targetConv) targetConv = rKey;
+            if (!targetRole) targetRole = rr.id;
+            targetActivityTs = Math.max(targetActivityTs, Number(rr.lastActivityTs) || 0, Number(rr.lastTurnTs) || 0, Number(rr.updatedAt) || 0);
+            addKey(rKey);
+            if (rSessKey) addKey(rSessKey);
+            addKey(rRoleKey);
+          }
+        }
+      }
     }
     if (!targetConv) targetConv = String(sidOrConvKey);
-    delete state.unreadConvs[targetConv];
-    delete state.warnConvs[targetConv];
+    addKey(targetConv);
+    addKey(String(sidOrConvKey));
+    var ackVal = Math.max(targetActivityTs, now);
+    for (var ki = 0; ki < keys.length; ki++) {
+      var ak = keys[ki];
+      delete state.unreadConvs[ak];
+      delete state.warnConvs[ak];
+      state.readAckTs[ak] = Math.max(Number(state.readAckTs[ak]) || 0, ackVal);
+      state.warnAckTs[ak] = Math.max(Number(state.warnAckTs[ak]) || 0, ackVal);
+    }
     if (targetRole) delete state.unreadRoles[targetRole];
-    var ackVal = Math.max(state.warnAckTs[targetConv] || 0, targetErrTs, now);
-    state.warnAckTs[targetConv] = ackVal;
+    saveReadAckTs();
     saveWarnAckTs();
+    pushAckToServer(keys, ackVal, true);
   }
 
   function saveWsExpanded() {
@@ -1785,7 +2075,10 @@
     }
     var lastStatus = lastA ? String(lastA.status || '') : String(s.lastTurnStatus || '');
     var lastErr = (lastA && lastA.error) ? String(lastA.error).slice(0, 140) : String(s.lastTurnError || '');
-    var lastTs = lastA ? (Number(lastA.ts) || Date.now()) : (Number(s.lastTurnTs) || Date.now());
+    var lastTs = lastA
+      ? Math.max(Number(lastA.completedTs) || 0, Number(lastA.ts) || 0)
+      : (Number(s.lastTurnTs) || 0);
+    var lastActTs = Math.max(lastTs, Number(s.lastActivityTs) || 0);
     var hasErr = Boolean(
       s.status !== 'running' &&
       (s.status === 'error' || Boolean(lastErr) || lastStatus === 'ERROR' || lastStatus === 'INTERRUPTED' || lastStatus === 'CANCELED')
@@ -1801,6 +2094,7 @@
         state.sessions[i].lastTurnStatus = lastStatus;
         state.sessions[i].lastTurnError = lastErr;
         state.sessions[i].lastTurnTs = lastTs;
+        state.sessions[i].lastActivityTs = Math.max(lastActTs, Number(state.sessions[i].lastActivityTs) || 0);
         state.sessions[i].updatedAt = Date.now();
         state.sessions[i].messageCount = state.win.totalMessages || (s.messages ? s.messages.length : state.sessions[i].messageCount);
         found = true;
@@ -1821,6 +2115,7 @@
         lastTurnStatus: lastStatus,
         lastTurnError: lastErr,
         lastTurnTs: lastTs,
+        lastActivityTs: lastActTs,
         processActive: Boolean(s.processActive),
         updatedAt: Date.now(),
         messageCount: state.win.totalMessages || (s.messages ? s.messages.length : 0)
@@ -1884,16 +2179,17 @@
     if (curRole) delete state.unreadRoles[curRole];
     if (curConv) delete state.unreadConvs[curConv];
     var seenKeys = {};
-    function trackOne(convKey, isRunning, hasErr, errReason, errTs, msgCnt, isSelf, roleId) {
+    function trackOne(convKey, isRunning, hasErr, errReason, activityTs, msgCnt, isSelf, roleId, altKeys) {
       if (!convKey || seenKeys[convKey]) return;
       seenKeys[convKey] = true;
       var prev = state.roleTracker[convKey];
+      var safeTs = Number(activityTs) || 0;
       if (isRunning) {
         delete state.unreadConvs[convKey];
         delete state.warnConvs[convKey];
       } else if (hasErr) {
-        var ackTs = state.warnAckTs[convKey] || 0;
-        if (errTs > ackTs || (prev && prev.status === 'running')) {
+        var ackTs = getEffectiveWarnAckTs(convKey, altKeys);
+        if (safeTs > ackTs || (prev && prev.status === 'running')) {
           state.warnConvs[convKey] = errReason || '响应异常';
           delete state.unreadConvs[convKey];
         } else {
@@ -1901,10 +2197,20 @@
         }
       } else {
         delete state.warnConvs[convKey];
-        if (prev && !isSelf) {
-          if ((prev.status === 'running' && !isRunning) || (msgCnt > prev.messageCount)) {
+        if (isSelf) {
+          delete state.unreadConvs[convKey];
+          if (prev && ((prev.status === 'running' && !isRunning) || (msgCnt > prev.messageCount)) && !document.hidden) {
+            acknowledgeSessionAlerts(convKey, safeTs);
+          }
+        } else {
+          var readAck = getEffectiveReadAckTs(convKey, altKeys);
+          var hasPersistedUnread = Boolean(safeTs > 0 && readAck > 0 && safeTs > readAck);
+          var hasLiveTransition = Boolean(prev && ((prev.status === 'running' && !isRunning) || (msgCnt > prev.messageCount)));
+          if (hasPersistedUnread || hasLiveTransition) {
             state.unreadConvs[convKey] = true;
             if (roleId) state.unreadRoles[roleId] = true;
+          } else {
+            delete state.unreadConvs[convKey];
           }
         }
       }
@@ -1917,15 +2223,23 @@
       var isSelf = s.id === state.activeId;
       var hasErr = Boolean(s.hasError || s.status === 'error');
       var errReason = s.lastTurnError || (s.lastTurnStatus === 'INTERRUPTED' ? '回合已中断' : (s.lastTurnStatus === 'CANCELED' ? '回合已停止' : (s.lastTurnStatus || '响应异常')));
-      var errTs = Number(s.lastTurnTs) || Number(s.updatedAt) || 0;
-      trackOne(convKey, s.status === 'running', hasErr, errReason, errTs, s.messageCount || 0, isSelf, s.projectId || '');
+      var actTs = Math.max(Number(s.lastActivityTs) || 0, Number(s.lastTurnTs) || 0);
+      var altKeys = ['sess:' + s.id];
+      if (s.projectId) altKeys.push('role:' + s.projectId);
+      trackOne(convKey, s.status === 'running', hasErr, errReason, actTs, s.messageCount || 0, isSelf, s.projectId || '', altKeys);
     }
-    // 统一追踪所有子项目 Agent（与普通会话共用完全一致的 工作中/绿点完成/黄点出错 状态模型）
+    // 统一追踪中台与所有子项目 Agent（与普通会话共用完全一致的 工作中/绿点完成/黄点出错 状态模型）
     var studios = Array.isArray(state.studios) ? state.studios : [];
     for (var si = 0; si < studios.length; si++) {
+      var roleBuckets = [
+        Array.isArray(studios[si].coreRoles) ? studios[si].coreRoles : []
+      ];
       var sps = Array.isArray(studios[si].subprojects) ? studios[si].subprojects : [];
       for (var pi = 0; pi < sps.length; pi++) {
-        var rlist = Array.isArray(sps[pi].roles) ? sps[pi].roles : [];
+        roleBuckets.push(Array.isArray(sps[pi].roles) ? sps[pi].roles : []);
+      }
+      for (var bi = 0; bi < roleBuckets.length; bi++) {
+        var rlist = roleBuckets[bi];
         for (var ri = 0; ri < rlist.length; ri++) {
           var rr = rlist[ri];
           if (!rr || !rr.id) continue;
@@ -1937,12 +2251,25 @@
             (state.activeSession && state.activeSession.projectId === rr.id)
           );
           var rErrReason = rr.lastTurnError || (rr.lastTurnStatus === 'INTERRUPTED' ? '回合已中断' : (rr.lastTurnStatus === 'CANCELED' ? '回合已停止' : (rr.lastTurnStatus || '响应异常')));
-          var rErrTs = Number(rr.lastTurnTs) || Number(rr.updatedAt) || 0;
-          trackOne(rKey, Boolean(rr.isRunning), Boolean(rr.hasError), rErrReason, rErrTs, rr.messageCount || 0, rSelf, rr.id);
+          var rActTs = Math.max(Number(rr.lastActivityTs) || 0, Number(rr.lastTurnTs) || 0);
+          var rAltKeys = ['role:' + rr.id];
+          if (rSessKey) rAltKeys.push(rSessKey);
+          trackOne(rKey, Boolean(rr.isRunning), Boolean(rr.hasError), rErrReason, rActTs, rr.messageCount || 0, rSelf, rr.id, rAltKeys);
           if (rSessKey && rSessKey !== rKey) {
-            trackOne(rSessKey, Boolean(rr.isRunning), Boolean(rr.hasError), rErrReason, rErrTs, rr.messageCount || 0, rSelf, rr.id);
+            trackOne(rSessKey, Boolean(rr.isRunning), Boolean(rr.hasError), rErrReason, rActTs, rr.messageCount || 0, rSelf, rr.id, [rKey, 'role:' + rr.id]);
           }
         }
+      }
+    }
+    // 追踪尚未载入 adapter 内存但已在磁盘完工的 CLI/桌面会话（覆盖夜班后台独立跑完的会话）
+    var diskLists = [state.cliConversations || [], state.desktopConversations || []];
+    for (var di = 0; di < diskLists.length; di++) {
+      var dlist = diskLists[di];
+      for (var dj = 0; dj < dlist.length; dj++) {
+        var dc = dlist[dj];
+        if (!dc || !dc.id) continue;
+        var dSelf = Boolean(state.activeSession && state.activeSession.conversationId === dc.id);
+        trackOne(dc.id, false, false, '', Number(dc.modifiedMs) || 0, 0, dSelf, dc.projectId || '', dc.projectId ? ['role:' + dc.projectId] : []);
       }
     }
     updateDocumentTitle();
@@ -2669,6 +2996,11 @@
     }
     state.activeSession = snap;
     syncWindowMetaFromPayload(snap);
+    var snapActTs = Math.max(Number(snap.lastActivityTs) || 0, Number(snap.lastTurnTs) || 0);
+    var snapConvKey = snap.conversationId || ('sess:' + sid);
+    if (!document.hidden && snap.status !== 'running' && snapActTs > getEffectiveReadAckTs(snapConvKey, ['sess:' + sid])) {
+      acknowledgeSessionAlerts(sid, snapActTs);
+    }
     state.win.lastSlideAt = Date.now() + 350;
     markServerConnected();
     updateHeader();
@@ -2841,6 +3173,8 @@
           state.activeSession.usage = d.session.usage;
           state.activeSession.hasDesktopOrigin = d.session.hasDesktopOrigin;
           state.activeSession.desktopNewer = d.session.desktopNewer;
+          if (Number(d.session.lastTurnTs) > 0) state.activeSession.lastTurnTs = Number(d.session.lastTurnTs);
+          if (Number(d.session.lastActivityTs) > 0) state.activeSession.lastActivityTs = Number(d.session.lastActivityTs);
         }
         updateHeader();
         var idx = findMsgIndex(d.message.id);
@@ -2860,6 +3194,9 @@
         }
         putCachedSessionEntry(sid, state.activeSession, undefined);
         syncActiveSessionIntoList();
+        if (!document.hidden && d.session && d.session.status !== 'error') {
+          acknowledgeSessionAlerts(sid, Math.max(Number(d.session.lastActivityTs) || 0, Number(d.session.lastTurnTs) || 0));
+        }
         loadSessionOutline(sid);
       } catch (err) {}
     });
@@ -3081,6 +3418,7 @@
   function refreshLists() {
     var q = state.showInternalConvs ? '?includeInternal=1' : '';
     return api('GET', '/ag/api/conversations' + q).then(function(data) {
+      if (data.readState) mergeServerReadState(data.readState);
       state.sessions = data.sessions || [];
       state.desktopConversations = data.desktopConversations || [];
       state.cliConversations = data.cliConversations || data.savedConversations || [];
@@ -4672,7 +5010,19 @@
         var copyMsgId = t.getAttribute('data-copy-msg');
         if (copyMsgId) {
           var cm = findMsg(copyMsgId);
-          if (cm && cm.text) copyText(cm.text, '已复制整条回复');
+          if (cm && cm.text) copyText(cm.text, '已复制消息内容');
+          return;
+        }
+        var foldMsgId = t.getAttribute('data-toggle-fold');
+        if (foldMsgId) {
+          e.preventDefault();
+          var fm = findMsg(foldMsgId);
+          if (fm) {
+            var isLive = fm.status === 'RUNNING' && Boolean(state.activeSession && state.activeSession.status === 'running');
+            var fMeta = analyzeMessageFoldMeta(fm, isLive);
+            var currentlyFolded = isMessageFolded(foldMsgId, fMeta);
+            setMessageFolded(foldMsgId, !currentlyFolded, true);
+          }
           return;
         }
         var copyErrId = t.getAttribute('data-copy-tool-err');
@@ -5220,6 +5570,7 @@
   setDrawerTab(state.drawerTab);
   api('GET', '/ag/api/status').then(function(st) {
     state.status = st;
+    if (st.readState) mergeServerReadState(st.readState);
     state.projects = st.projects || [];
     if (Array.isArray(st.workspaces)) state.workspaces = st.workspaces;
     if (st.defaultWorkspaceId) state.defaultWorkspaceId = st.defaultWorkspaceId;

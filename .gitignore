@@ -17,6 +17,7 @@ proxy/proxy.log
 proxy/sessions.json
 
 proxy/ag_sessions.json
+proxy/ag_read_state.json
 /tmp/
 tmp/
 *.tmp

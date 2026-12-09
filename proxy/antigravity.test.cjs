@@ -3865,3 +3865,152 @@ test('有界自动重试策略：根因归类、15s→30s→60s 递增退避、3
   adapter.shutdown();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('未读绿点持久化水位：ag_read_state.json 跨重启留存、POST /ag/api/conversations/ack 单调推进、result/磁盘 transcript 精确产出 lastActivityTs 且前端 ES5 合规', async () => {
+  const { Readable } = require('node:stream');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-read-state-'));
+  const cfgFile = path.join(tmpDir, 'config.json');
+  const sessionsFile = path.join(tmpDir, 'ag_sessions.json');
+  const readStateFile = path.join(tmpDir, 'ag_read_state.json');
+  const cliDir = path.join(tmpDir, 'cli_data');
+  const deskDir = path.join(tmpDir, 'desk_data');
+  const wsDir = path.join(tmpDir, 'MyStudio');
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.mkdirSync(cliDir, { recursive: true });
+  fs.mkdirSync(deskDir, { recursive: true });
+
+  const convId = '11111111-2222-4333-8444-555555555555';
+  const dbPath = path.join(cliDir, 'conversations', convId + '.db');
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  fs.writeFileSync(dbPath, Buffer.from('SQLite format 3\0'));
+  const transcriptPath = path.join(cliDir, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
+  fs.mkdirSync(path.dirname(transcriptPath), { recursive: true });
+  fs.writeFileSync(transcriptPath, JSON.stringify({ role: 'assistant', text: 'done' }) + '\n', 'utf8');
+
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      default_cwd: wsDir,
+      workspaces: [{ id: 'MyStudio', name: 'MyStudio', cwd: wsDir }],
+      projects: [{ id: 'Eng', name: '引擎', cwd: wsDir }],
+    },
+  }), 'utf8');
+
+  const baseTs = Date.now() - 60000;
+  const makeAdapter = () => createAntigravityAdapter({
+    agyBin: process.execPath,
+    configFile: cfgFile,
+    sessionsFile,
+    readStateFile,
+    cliDataDir: cliDir,
+    desktopDataDir: deskDir,
+    initialReadBaselineTs: baseTs,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    deferAutoDriverFirstTick: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+  });
+
+  async function callApi(adapterObj, method, url, body) {
+    const req = body !== undefined ? Readable.from([JSON.stringify(body)]) : Readable.from([]);
+    req.method = method;
+    req.url = url;
+    req.headers = {};
+    let status = 0;
+    const chunks = [];
+    await adapterObj.handleRequest(req, {
+      writeHead(c) { status = c; },
+      end(b) { if (b) chunks.push(Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8')); },
+    });
+    return { status, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
+  }
+
+  const a1 = makeAdapter();
+  try {
+    // 1. 首次启动固化 baselineTs 并落盘 ag_read_state.json
+    assert.equal(fs.existsSync(readStateFile), true);
+    const rs1 = a1._internal.getReadStatePayload();
+    assert.equal(rs1.baselineTs, baseTs);
+
+    // 2. 创建会话并触发 result 完成事件 -> lastActivityTs 大于 baselineTs（驱动刷新后仍亮绿点）
+    const sess = a1._internal.createSession({ projectId: 'Eng', cwd: wsDir, title: '引擎任务', conversationId: convId });
+    a1._internal.handleStreamEvent(sess, {
+      event: 'result',
+      result: { status: 'SUCCESS', response: '任务已完工', conversation_id: convId },
+    });
+    const convResp1 = await callApi(a1, 'GET', '/ag/api/conversations');
+    assert.equal(convResp1.status, 200);
+    assert.ok(convResp1.json.readState && convResp1.json.readState.baselineTs === baseTs);
+    const serialized = convResp1.json.sessions.find((x) => x.id === sess.id);
+    assert.ok(serialized);
+    assert.ok(serialized.lastActivityTs > baseTs, '完工后 lastActivityTs 必须大于 baselineTs');
+    assert.ok(serialized.lastCompletedTurnTs > baseTs, 'result 事件必须记录完成时刻 lastCompletedTurnTs');
+
+    // 3. POST /ag/api/conversations/ack 单调推进水位（忽略更小时间戳）
+    const ackTs = serialized.lastActivityTs + 500;
+    const ackResp = await callApi(a1, 'POST', '/ag/api/conversations/ack', {
+      keys: [convId, 'sess:' + sess.id, 'role:Eng'],
+      ts: ackTs,
+      ackWarn: true,
+    });
+    assert.equal(ackResp.status, 200);
+    assert.equal(ackResp.json.ok, true);
+    assert.equal(ackResp.json.readState.readAckTs[convId], ackTs);
+    assert.equal(ackResp.json.readState.readAckTs['sess:' + sess.id], ackTs);
+    assert.equal(ackResp.json.readState.warnAckTs[convId], ackTs);
+
+    // 尝试回退更小 ts 不得覆盖
+    const olderAck = await callApi(a1, 'POST', '/ag/api/conversations/ack', {
+      keys: [convId],
+      ts: ackTs - 10000,
+    });
+    assert.equal(olderAck.json.readState.readAckTs[convId], ackTs);
+  } finally {
+    a1.shutdown();
+  }
+
+  // 4. 重启新 adapter 实例：ag_read_state.json 中的 baselineTs 与 readAckTs 完整恢复
+  const a2 = makeAdapter();
+  try {
+    const rs2 = a2._internal.getReadStatePayload();
+    assert.equal(rs2.baselineTs, baseTs);
+    assert.ok(rs2.readAckTs[convId] > baseTs, '重启后已读水位必须从 ag_read_state.json 恢复');
+
+    // 5. 模拟后台 CLI 独立追加 transcript.jsonl（更新磁盘 mtime）-> lastActivityTs 自动感知最新时间
+    const futureSec = (Date.now() + 5000) / 1000;
+    fs.utimesSync(transcriptPath, futureSec, futureSec);
+    const convResp2 = await callApi(a2, 'GET', '/ag/api/conversations');
+    const sess2 = convResp2.json.sessions.find((x) => x.conversationId === convId);
+    assert.ok(sess2);
+    assert.ok(sess2.lastActivityTs > rs2.readAckTs[convId], '后台 CLI 刷新 transcript 后 lastActivityTs 必须超过旧已读水位');
+
+    // 6. 前端脚本 ES5 语法校验与持久化绿点关键函数断言
+    const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+    new Function(clientJs);
+    assert.ok(clientJs.includes('mergeServerReadState'));
+    assert.ok(clientJs.includes('getEffectiveReadAckTs'));
+    assert.ok(clientJs.includes('/ag/api/conversations/ack'));
+    assert.ok(clientJs.includes('ag_read_ack_ts'));
+    assert.ok(clientJs.includes('ag_read_baseline_ts'));
+  } finally {
+    a2.shutdown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('消息底栏快捷操作（复制/折叠）与工单默认单行折叠逻辑：前端 ES5 与样式完整存在', () => {
+  const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+  const cssText = fs.readFileSync(path.join(__dirname, 'web', 'antigravity.css'), 'utf8');
+  // 严格 ES5 可解析
+  new Function(clientJs);
+  assert.ok(clientJs.includes('function extractTicketSummaryLine('));
+  assert.ok(clientJs.includes('function analyzeMessageFoldMeta('));
+  assert.ok(clientJs.includes('function setMessageFolded('));
+  assert.ok(clientJs.includes('data-toggle-fold='));
+  assert.ok(clientJs.includes('data-copy-msg='));
+  assert.ok(clientJs.includes('msg-fold-summary'));
+  assert.ok(clientJs.includes('msg-footer'));
+  assert.ok(cssText.includes('.msg-fold-summary'));
+  assert.ok(cssText.includes('.msg.user.is-ticket'));
+  assert.ok(cssText.includes('.msg.user .msg-footer'));
+});
