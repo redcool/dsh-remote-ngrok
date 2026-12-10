@@ -14,6 +14,7 @@ const memoryArchiveMod = require('./memory-archive');
 const htmlTemplates = require('./templates/html-templates');
 const retryPolicy = require('./retry-policy');
 const atomicStore = require('./atomic-file-store');
+const idleWatcherMod = require('./idle-inbox-watcher');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const CONFIG_FILE = path.join(ROOT_DIR, 'config.json');
@@ -3758,6 +3759,86 @@ function createAntigravityAdapter(options) {
   loadPersistedSessions();
   loadReadState();
 
+  function isRoleSessionBusy(roleId) {
+    const cleanRole = String(roleId || '').trim().toLowerCase();
+    if (!cleanRole) return false;
+    for (const s of sessions.values()) {
+      if (!s || s.status !== 'running') continue;
+      if (String(s.projectId || '').trim().toLowerCase() === cleanRole) return true;
+    }
+    return false;
+  }
+
+  function listSubprojectInboxesForWatcher() {
+    const studioRoot = getPrimaryStudioRoot();
+    if (!studioRoot) return [];
+    const brains = memoryArchiveMod.discoverStudioBrains(studioRoot) || [];
+    const out = [];
+    for (const b of brains) {
+      if (!b || b.isCore || !b.project || !b.dir) continue;
+      const roleId = 'PM_Ops_' + b.project;
+      const relBrain = b.relativeBrainPath || b.name || (b.project + '/SimpleFileBrain');
+      out.push({
+        project: b.project,
+        roleId,
+        inboxDir: path.join(b.dir, 'Agent_Inbox'),
+        displayPath: relBrain + '/Agent_Inbox/inbox-' + roleId + '.md',
+      });
+    }
+    return out;
+  }
+
+  function getDriverSlotStateForWatcher(projectName) {
+    const prj = String(projectName || '').trim();
+    const slot = prj ? projectDriverSlots.get(prj) : autoDriver;
+    if (!slot) return { running: false, reviewRoleId: '' };
+    const st = slot.getStatus && slot.getStatus().state;
+    return {
+      running: Boolean(st && st.status === 'RUNNING'),
+      reviewRoleId: (st && st.reviewRoleId) || (prj ? ('PM_Ops_' + prj) : 'PM_Ops'),
+    };
+  }
+
+  const idleWatcherDisableTimer = opts.disableIdleInboxWatcher != null
+    ? Boolean(opts.disableIdleInboxWatcher)
+    : Boolean(opts.disableAutoDriverTimer && !opts.idleWatcherIntervalMs);
+  const idleWatcherStateFile = opts.idleWatcherStateFile || (
+    opts.sessionsFile
+      ? path.join(path.dirname(opts.sessionsFile), 'idle-inbox-watcher-state.json')
+      : path.join(ROOT_DIR, 'tmp', 'idle-inbox-watcher-state.json')
+  );
+  const idleInboxWatcher = idleWatcherMod.createIdleInboxWatcher({
+    stateFile: idleWatcherStateFile,
+    disablePersistence: Boolean(opts.disablePersistence) && !opts.idleWatcherStateFile,
+    disableTimer: idleWatcherDisableTimer,
+    intervalMs: opts.idleWatcherIntervalMs,
+    wakeExistingProposalsOnColdStart: opts.wakeExistingProposalsOnColdStart,
+    nowFn: opts.nowFn,
+    log,
+    getCoreInboxDir: getInboxDir,
+    listSubprojectInboxes: listSubprojectInboxesForWatcher,
+    getDriverSlotState: getDriverSlotStateForWatcher,
+    hasRoleSession: hasMappedRoleSession,
+    isRoleBusy: isRoleSessionBusy,
+    dispatchWake: ({ roleId, prompt }) => {
+      try {
+        if (isRoleSessionBusy(roleId)) {
+          return { ok: false, status: 'skipped-busy', reason: '目标角色会话正在执行中' };
+        }
+        const { targetSession } = resolveOrCreateRoleSession(roleId);
+        if (!targetSession) return { ok: false, status: 'unmapped', reason: '未找到目标角色会话' };
+        if (targetSession.status === 'running') {
+          return { ok: false, status: 'skipped-busy', reason: '目标角色会话正在执行中' };
+        }
+        sendUserMessage(targetSession, prompt);
+        return { ok: true, status: 'woken', sessionId: targetSession.id };
+      } catch (e) {
+        return { ok: false, status: 'dispatch-failed', reason: (e && e.message) || String(e) };
+      }
+    },
+  });
+  idleInboxWatcher.start();
+
   // 优雅空闲重载：监听 tmp/reload-proxy.flag，等待全部活跃会话自然进入 idle 后再落盘退出，由 watchdog 拉起新进程
   const adapterStartedAt = Date.now();
   const reloadFlagFile = opts.reloadFlagFile || path.join(ROOT_DIR, 'tmp', 'reload-proxy.flag');
@@ -4173,6 +4254,20 @@ function createAntigravityAdapter(options) {
           });
         }
         sendJson(res, 200, { roles: map, total: map.length });
+        return true;
+      }
+
+      if (p === '/ag/api/roles/wake' && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const body = await readJsonBody(req);
+        const result = idleInboxWatcher.wakeRole(body || {});
+        sendJson(res, result.ok === false && result.status === 'invalid-role' ? 400 : 200, result);
+        return true;
+      }
+
+      if (p === '/ag/api/idle-watcher/status' && req.method === 'GET') {
+        res.__tag = 'ag-api';
+        sendJson(res, 200, { ok: true, watcher: idleInboxWatcher.getStatus() });
         return true;
       }
 
@@ -5192,6 +5287,7 @@ function createAntigravityAdapter(options) {
   }
 
   function shutdown() {
+    idleInboxWatcher.shutdown();
     autoDriver.shutdown();
     for (const t of upwardWakeTimers) {
       clearTimeout(t);
@@ -5223,6 +5319,7 @@ function createAntigravityAdapter(options) {
       getDriverSlot,
       listAllDriverSlots,
       discoverFederatedStudios,
+      idleInboxWatcher,
       getReadStatePayload,
       acknowledgeConversationRead,
       memoryArchiver,

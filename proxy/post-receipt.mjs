@@ -9,7 +9,11 @@
  * 用法：
  *   node proxy/post-receipt.mjs --inbox <Agent_Inbox目录> --id R-20261208-009 --from ToolsDev --to PM_Ops \
  *     --priority P0 --title "完工验收申请" --detail "详报摘要" [--ticket-file "..."] [--ref "..."] \
- *     [--mode inbox|receipt] [--project <Prj>] [--json]
+ *     [--mode inbox|receipt] [--project <Prj>] [--wake|--no-wake] [--json]
+ *
+ * v0.0.6.0（决策 #43）：落盘成功后默认向本机 127.0.0.1:<proxyPort>/ag/api/roles/wake 发送轻量空闲唤醒
+ * （仅对 P0/P1 且 PENDING/DISPATCHED 且非 N-* 触发，短超时 <=2500ms，失败/BUSY/离线绝不影响落盘成功）；
+ * 可通过 --no-wake 或环境变量 DSH_NO_WAKE=1 关闭唤醒。
  */
 
 import fs from 'node:fs';
@@ -57,6 +61,10 @@ function parseArgs(argv) {
     detail: '',
     reply: '',
     mode: 'inbox', // 'inbox' | 'receipt'
+    noWake: process.env.DSH_NO_WAKE === '1',
+    wakeUrl: '',
+    wakeTimeoutMs: 2000,
+    configFile: DEFAULT_CONFIG_FILE,
     json: false,
     help: false,
   };
@@ -64,6 +72,11 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === '--help' || a === '-h') opts.help = true;
     else if (a === '--json') opts.json = true;
+    else if (a === '--wake') opts.noWake = false;
+    else if (a === '--no-wake') opts.noWake = true;
+    else if (a === '--wake-url' && argv[i + 1]) opts.wakeUrl = argv[++i].trim();
+    else if (a === '--wake-timeout' && argv[i + 1]) opts.wakeTimeoutMs = Number(argv[++i]) || 2000;
+    else if (a === '--config' && argv[i + 1]) opts.configFile = path.resolve(argv[++i].trim());
     else if (a === '--inbox' && argv[i + 1]) opts.inbox = argv[++i].trim();
     else if ((a === '--project' || a === '--scope') && argv[i + 1]) {
       const val = argv[++i].trim();
@@ -131,6 +144,109 @@ function buildReceiptBlock(params) {
   return lines.join('\n') + '\n';
 }
 
+function readProxyWakeConfig(configFile) {
+  let port = Number(process.env.DSH_PROXY_PORT || 3200);
+  let user = process.env.DSH_PROXY_USER || 'dsh';
+  let password = process.env.DSH_PROXY_PASSWORD || '';
+  const cfgPath = configFile || DEFAULT_CONFIG_FILE;
+  try {
+    if (fs.existsSync(cfgPath)) {
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      if (cfg && Number(cfg.proxy_port) > 0) port = Number(cfg.proxy_port);
+      if (cfg && cfg.proxy_user) user = String(cfg.proxy_user);
+      if (!password && cfg && cfg.proxy_password) password = String(cfg.proxy_password);
+    }
+  } catch (e) {}
+  return { port: Number.isFinite(port) && port > 0 ? port : 3200, user, password };
+}
+
+function shouldTriggerLightweightWake({ noWake, alreadyExists, status, priority, id }) {
+  if (noWake || process.env.DSH_NO_WAKE === '1') {
+    return { trigger: false, reason: 'disabled-by-flag-or-env' };
+  }
+  if (alreadyExists) {
+    return { trigger: false, reason: 'receipt-already-exists' };
+  }
+  if (status !== 'PENDING' && status !== 'DISPATCHED') {
+    return { trigger: false, reason: 'status:' + status };
+  }
+  if (priority !== 'P0' && priority !== 'P1') {
+    return { trigger: false, reason: 'priority:' + priority };
+  }
+  if (/^N-/i.test(String(id || ''))) {
+    return { trigger: false, reason: 'notice-prefix' };
+  }
+  return { trigger: true, reason: 'eligible' };
+}
+
+async function sendLightweightWake(params) {
+  const check = shouldTriggerLightweightWake(params);
+  if (!check.trigger) {
+    return { attempted: false, status: 'skipped', reason: check.reason };
+  }
+  const proxyCfg = readProxyWakeConfig(params.configFile);
+  const wakeUrl = params.wakeUrl || ('http://127.0.0.1:' + proxyCfg.port + '/ag/api/roles/wake');
+  const timeoutMs = Math.max(200, Math.min(2500, Number(params.wakeTimeoutMs) || 2000));
+  const headers = { 'Content-Type': 'application/json; charset=utf-8' };
+  if (proxyCfg.password) {
+    headers.Authorization = 'Basic ' + Buffer.from(proxyCfg.user + ':' + proxyCfg.password, 'utf8').toString('base64');
+  }
+  const body = JSON.stringify({
+    roleId: params.to,
+    ticketId: params.id,
+    project: params.projectName || '',
+    title: params.title,
+    priority: params.priority,
+    status: params.status,
+    from: params.from,
+    inboxFile: params.inboxFile,
+  });
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    try { controller.abort(); } catch (e) {}
+  }, timeoutMs);
+  if (timer && typeof timer.unref === 'function') timer.unref();
+
+  try {
+    const resp = await fetch(wakeUrl, {
+      method: 'POST',
+      headers,
+      body,
+      signal: controller.signal,
+    });
+    let data = null;
+    try { data = await resp.json(); } catch (e) {}
+    if (!resp.ok) {
+      return {
+        attempted: true,
+        status: resp.status === 401 ? 'unauthorized' : 'http-error',
+        httpStatus: resp.status,
+        reason: (data && (data.reason || data.error)) || ('HTTP ' + resp.status),
+      };
+    }
+    return {
+      attempted: true,
+      status: (data && data.status) || 'woken',
+      reason: (data && data.reason) || 'ok',
+      sessionId: (data && data.sessionId) || '',
+    };
+  } catch (err) {
+    const isAbort = Boolean(err && (err.name === 'AbortError' || err.name === 'TimeoutError'));
+    const code = (err && err.cause && err.cause.code) || (err && err.code) || '';
+    const isOffline = code === 'ECONNREFUSED' || code === 'ECONNRESET' || code === 'EHOSTUNREACH';
+    return {
+      attempted: true,
+      status: isAbort ? 'timeout' : (isOffline ? 'offline' : 'error'),
+      reason: isAbort
+        ? ('唤醒请求超时（>' + timeoutMs + 'ms），回执已安全落盘')
+        : (isOffline ? '本机代理未运行（ECONNREFUSED），回执已安全落盘' : ((err && err.message) || String(err))),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function postReceipt(rawOpts) {
   const opts = rawOpts || {};
   const projectName = String(opts.project || '').trim();
@@ -171,7 +287,22 @@ export async function postReceipt(rawOpts) {
     const filePath = path.join(receiptsDir, id + '.md');
     const content = '# 原子验收回执 — ' + id + '\n\n' + block;
     await atomicStore.atomicWriteFile(filePath, content, { encoding: 'utf8' });
-    return { ok: true, mode, id, to, from, file: filePath, alreadyExists: false };
+    const wakeResult = await sendLightweightWake({
+      noWake: Boolean(opts.noWake),
+      alreadyExists: false,
+      status,
+      priority,
+      id,
+      to,
+      from,
+      title,
+      projectName,
+      inboxFile: filePath,
+      wakeUrl: opts.wakeUrl,
+      wakeTimeoutMs: opts.wakeTimeoutMs,
+      configFile: opts.configFile,
+    });
+    return { ok: true, mode, id, to, from, file: filePath, alreadyExists: false, wakeResult };
   }
 
   const inboxFile = path.join(inboxDir, 'inbox-' + to + '.md');
@@ -189,7 +320,23 @@ export async function postReceipt(rawOpts) {
     return cur + prefix + normalizedBlock;
   });
 
-  return { ok: true, mode, id, to, from, file: inboxFile, alreadyExists };
+  const wakeResult = await sendLightweightWake({
+    noWake: Boolean(opts.noWake),
+    alreadyExists,
+    status,
+    priority,
+    id,
+    to,
+    from,
+    title,
+    projectName,
+    inboxFile,
+    wakeUrl: opts.wakeUrl,
+    wakeTimeoutMs: opts.wakeTimeoutMs,
+    configFile: opts.configFile,
+  });
+
+  return { ok: true, mode, id, to, from, file: inboxFile, alreadyExists, wakeResult };
 }
 
 async function main() {
@@ -204,6 +351,8 @@ async function main() {
       '  --ticket-file <path>    关联工单文件相对路径',
       '  --ref <paths>           关联交付文件列表',
       '  --mode inbox|receipt    inbox=原子追加至 inbox-<to>.md（默认）；receipt=独立写入 receipts/<id>.md',
+      '  --wake / --no-wake      落盘后默认向本机代理发送轻量空闲唤醒；--no-wake 或 DSH_NO_WAKE=1 关闭',
+      '  --wake-url <url>        覆盖唤醒接口地址（默认 http://127.0.0.1:<proxy_port>/ag/api/roles/wake）',
       '  --json                  以 JSON 格式输出',
     ].join('\n') + '\n');
     return;
@@ -212,7 +361,8 @@ async function main() {
   if (opts.json) {
     process.stdout.write(JSON.stringify(res, null, 2) + '\n');
   } else {
-    process.stdout.write('[post-receipt] ' + (res.alreadyExists ? '已存在跳过: ' : '原子投递成功: ') + res.id + ' -> ' + res.file + '\n');
+    const wakeTxt = res.wakeResult ? (' | wake=' + res.wakeResult.status) : '';
+    process.stdout.write('[post-receipt] ' + (res.alreadyExists ? '已存在跳过: ' : '原子投递成功: ') + res.id + ' -> ' + res.file + wakeTxt + '\n');
   }
 }
 

@@ -225,6 +225,7 @@ test('决策#31 post-receipt.mjs 原子回执投递与 bus.js receipts/ 目录�
   const inboxDir = path.join(tmpDir, 'SimpleFileBrain', 'Agent_Inbox');
   fs.mkdirSync(inboxDir, { recursive: true });
   const cliPath = path.join(__dirname, 'post-receipt.mjs');
+  const offlineEnv = Object.assign({}, process.env, { DSH_NO_WAKE: '1' });
 
   // 1. --mode inbox 原子追加到 inbox-PM_Ops.md，重复投递同一 ID 自动幂等跳过
   const out1 = execFileSync(process.execPath, [
@@ -239,7 +240,7 @@ test('决策#31 post-receipt.mjs 原子回执投递与 bus.js receipts/ 目录�
     '--detail', '单测 100% PASS，请求验收',
     '--mode', 'inbox',
     '--json',
-  ], { encoding: 'utf8' });
+  ], { encoding: 'utf8', env: offlineEnv });
   const res1 = JSON.parse(out1);
   assert.equal(res1.ok, true);
   assert.equal(res1.alreadyExists, false);
@@ -255,7 +256,7 @@ test('决策#31 post-receipt.mjs 原子回执投递与 bus.js receipts/ 目录�
     '--detail', '重复投递测试',
     '--mode', 'inbox',
     '--json',
-  ], { encoding: 'utf8' });
+  ], { encoding: 'utf8', env: offlineEnv });
   assert.equal(JSON.parse(out1Dup).alreadyExists, true);
 
   // 2. --mode receipt 独立写入 receipts/<id>.md，bus.listAllTickets 完整兼容并支持 updateTicketStatus
@@ -270,7 +271,7 @@ test('决策#31 post-receipt.mjs 原子回执投递与 bus.js receipts/ 目录�
     '--detail', '独立回执文件投递测试',
     '--mode', 'receipt',
     '--json',
-  ], { encoding: 'utf8' });
+  ], { encoding: 'utf8', env: offlineEnv });
   const res2 = JSON.parse(out2);
   assert.equal(res2.ok, true);
   assert.equal(fs.existsSync(path.join(inboxDir, 'receipts', 'R-20261208-902.md')), true);
