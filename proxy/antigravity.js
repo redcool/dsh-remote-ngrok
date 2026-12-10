@@ -15,6 +15,7 @@ const htmlTemplates = require('./templates/html-templates');
 const retryPolicy = require('./retry-policy');
 const atomicStore = require('./atomic-file-store');
 const idleWatcherMod = require('./idle-inbox-watcher');
+const flowLoggerMod = require('./flow-logger');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const CONFIG_FILE = path.join(ROOT_DIR, 'config.json');
@@ -3426,6 +3427,15 @@ function createAntigravityAdapter(options) {
     return Boolean(proj.brainName);
   }
 
+  const flowLogger = flowLoggerMod.createFlowLogger({
+    getStudioDir: () => opts.flowLogStudioDir || getPrimaryStudioRoot(),
+    nowFn: opts.nowFn,
+    disableFlowLog: opts.disableFlowLog != null
+      ? Boolean(opts.disableFlowLog)
+      : Boolean(opts.disablePersistence && !opts.flowLogStudioDir),
+    log,
+  });
+
   const memoryArchiver = memoryArchiveMod.createMemoryArchiver({
     getInboxDir,
     studioDir: opts.memoryStudioDir,
@@ -3434,6 +3444,7 @@ function createAntigravityAdapter(options) {
     execFileFn: opts.memoryArchiveExecFileFn,
     nowFn: opts.nowFn,
     log,
+    flowLogger,
     rootDir: opts.rootDir || ROOT_DIR,
     disablePersistence: Boolean(opts.disablePersistence),
     disableTimer: Boolean(opts.disableMemoryArchiveTimer || opts.disableAutoDriverTimer),
@@ -3520,6 +3531,14 @@ function createAntigravityAdapter(options) {
       });
       written = Boolean(updRes && updRes.written);
       log('[ag] subproject upward receipt ' + (alreadyExists ? 'already exists (skipped)' : 'persisted') + ': ' + receiptId + ' -> ' + pmOpsInboxFile);
+      if (written) {
+        flowLogger.appendEvent({
+          scope: prj,
+          action: '回传',
+          project: prj,
+          summary: '子项目停机(' + st + ')回传中台 PM_Ops：' + receiptId + '（' + round + '/' + totalDispatches + '）',
+        }).catch(() => {});
+      }
     } catch (e) {
       log('[ag] subproject upward receipt write failed [' + prj + ']: ' + (e && e.message));
       return { written: false, woken: false, error: e && e.message };
@@ -3549,6 +3568,12 @@ function createAntigravityAdapter(options) {
         }
         const wakePrompt = buildUpwardWakePrompt(prj, receiptId, info);
         sendUserMessage(targetSession, wakePrompt);
+        flowLogger.appendEvent({
+          scope: prj,
+          action: '回传',
+          project: prj,
+          summary: '已异步唤醒空闲中台 PM_Ops 受理子项目结项回执 ' + receiptId,
+        }).catch(() => {});
         log('[ag] upward wake dispatched to idle core PM_Ops for ' + receiptId);
       } catch (wakeErr) {
         log('[ag] upward wake non-fatal error [' + receiptId + ']: ' + (wakeErr && wakeErr.message));
@@ -3576,6 +3601,7 @@ function createAntigravityAdapter(options) {
       getInboxDir: () => bus.resolveInboxDirForProject(getInboxDir(), prj),
       getProjects: () => getProjectsForSlot(prj),
       hasRoleSession: hasMappedRoleSession,
+      flowLogger,
       onStop: (info) => {
         memoryArchiver.onAutoDriverStop(info);
         if (prj) {
@@ -3815,6 +3841,7 @@ function createAntigravityAdapter(options) {
     wakeExistingProposalsOnColdStart: opts.wakeExistingProposalsOnColdStart,
     nowFn: opts.nowFn,
     log,
+    flowLogger,
     getCoreInboxDir: getInboxDir,
     listSubprojectInboxes: listSubprojectInboxesForWatcher,
     getDriverSlotState: getDriverSlotStateForWatcher,
@@ -3911,6 +3938,12 @@ function createAntigravityAdapter(options) {
           atomicStore.atomicWriteFileSync(reloadFlagFile, JSON.stringify(consumedPayload, null, 2), { encoding: 'utf8' });
         } catch (e) {}
         persistSessions(true);
+        persistReadState(true);
+        flowLogger.appendEventSync({
+          scope: '系统',
+          action: '重载',
+          summary: '消费 reload-proxy.flag，执行优雅空闲重载（forced=' + anyRunning + '，reason=' + String((parsed && parsed.reason) || '-') + '）',
+        });
         log('[ag] graceful idle-exit reload executing (forced=' + anyRunning + ')');
         reloadExitFn(0);
       };
@@ -4268,6 +4301,15 @@ function createAntigravityAdapter(options) {
       if (p === '/ag/api/idle-watcher/status' && req.method === 'GET') {
         res.__tag = 'ag-api';
         sendJson(res, 200, { ok: true, watcher: idleInboxWatcher.getStatus() });
+        return true;
+      }
+
+      if (p === '/ag/api/flow-log/today' && req.method === 'GET') {
+        res.__tag = 'ag-api';
+        const reqDate = u.searchParams.get('date') || '';
+        const reqProject = u.searchParams.get('project') || '';
+        const logData = flowLogger.readFlowLog({ date: reqDate, project: reqProject });
+        sendJson(res, logData.ok ? 200 : (logData.statusCode || 400), logData);
         return true;
       }
 
@@ -5320,6 +5362,7 @@ function createAntigravityAdapter(options) {
       listAllDriverSlots,
       discoverFederatedStudios,
       idleInboxWatcher,
+      flowLogger,
       getReadStatePayload,
       acknowledgeConversationRead,
       memoryArchiver,

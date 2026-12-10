@@ -272,6 +272,33 @@ function archiveSubprojectBrain(brain, opts) {
     }
   }
 
+  // 5. ProjectManager/FlowLogs/流程日志-*.md（零物理删除，按日期与内容哈希增量同步至 flow_logs/）
+  const flowLogsDir = path.join(brain.dir, 'ProjectManager', 'FlowLogs');
+  if (fs.existsSync(flowLogsDir)) {
+    try {
+      const targetFlowName = (!o.full && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)) ? ('流程日志-' + dateStr + '.md') : '';
+      for (const fEnt of fs.readdirSync(flowLogsDir, { withFileTypes: true })) {
+        if (!fEnt.isFile() || !fEnt.name.endsWith('.md') || !fEnt.name.startsWith('流程日志-')) continue;
+        if (targetFlowName && fEnt.name !== targetFlowName) continue;
+        const srcFile = path.join(flowLogsDir, fEnt.name);
+        const destFile = path.join(weekDir, 'flow_logs', fEnt.name);
+        const buf = fs.readFileSync(srcFile);
+        if (fs.existsSync(destFile)) {
+          try {
+            if (sha256Buffer(fs.readFileSync(destFile)) === sha256Buffer(buf)) {
+              skippedUnchanged++;
+              continue;
+            }
+          } catch (e) {}
+        }
+        if (!o.dryRun) {
+          atomicStore.atomicWriteFileSync(destFile, buf);
+        }
+        written.push('flow_logs/' + fEnt.name);
+      }
+    } catch (e) {}
+  }
+
   if (written.length > 0 && !o.dryRun) {
     fs.mkdirSync(path.join(weekDir, 'weekly_summary'), { recursive: true });
     const manifestFile = path.join(weekDir, 'MANIFEST.md');
@@ -322,6 +349,48 @@ function createMemoryArchiver(opts) {
   const execFileFn = typeof o.execFileFn === 'function' ? o.execFileFn : execFile;
   const pollMs = o.pollMs != null ? Number(o.pollMs) : DEFAULT_POLL_MS;
   const disablePersistence = Boolean(o.disablePersistence && !o.stateFile);
+  const flowLogger = o.flowLogger || null;
+  const onFlowEvent = typeof o.onFlowEvent === 'function' ? o.onFlowEvent : null;
+
+  function emitArchiveFlowEvent(action, summary) {
+    const payload = { ts: nowFn(), scope: '归档', action, summary, project: '' };
+    try {
+      if (onFlowEvent) onFlowEvent(payload);
+      else if (flowLogger && typeof flowLogger.appendEvent === 'function') {
+        flowLogger.appendEvent(payload).catch(() => {});
+      }
+    } catch (e) {}
+  }
+
+  function archiveCoreFlowLogs(studioDir, dateStr, dryRun, full) {
+    const srcDir = path.join(studioDir, 'SimpleFileBrain', 'ProjectManager', 'FlowLogs');
+    if (!fs.existsSync(srcDir)) return 0;
+    const mDate = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr || ''));
+    const year = mDate ? mDate[1] : String(new Date().getFullYear());
+    const month = mDate ? mDate[2] : pad2(new Date().getMonth() + 1);
+    const weekFolder = 'W' + Math.ceil((mDate ? Number(mDate[3]) : new Date().getDate()) / 7);
+    const destDir = path.join(studioDir, 'SimpleFileBrain', 'MemoryArchive', year, month, weekFolder, 'flow_logs');
+    const targetFlowName = (!full && mDate) ? ('流程日志-' + dateStr + '.md') : '';
+    let count = 0;
+    try {
+      for (const fEnt of fs.readdirSync(srcDir, { withFileTypes: true })) {
+        if (!fEnt.isFile() || !fEnt.name.endsWith('.md') || !fEnt.name.startsWith('流程日志-')) continue;
+        if (targetFlowName && fEnt.name !== targetFlowName) continue;
+        const buf = fs.readFileSync(path.join(srcDir, fEnt.name));
+        const destFile = path.join(destDir, fEnt.name);
+        if (fs.existsSync(destFile)) {
+          try {
+            if (sha256Buffer(fs.readFileSync(destFile)) === sha256Buffer(buf)) continue;
+          } catch (e) {}
+        }
+        if (!dryRun) {
+          atomicStore.atomicWriteFileSync(destFile, buf);
+        }
+        count++;
+      }
+    } catch (e) {}
+    return count;
+  }
 
   let running = false;
   let state = {
@@ -464,10 +533,13 @@ function createMemoryArchiver(opts) {
             state.lastError = (errStr.trim() || err.message || '执行失败').slice(0, 400);
             persistState();
             log('[mem-archive] failed: ' + state.lastError);
+            emitArchiveFlowEvent('失败', targetDate + ' 归档失败（' + reason + '）：' + state.lastError);
             reject(new Error(state.lastError));
             return;
           }
-          // 联邦扩展：同步幂等归档全部子项目独立大脑 SimpleFileBrain_<ProjectName>（零 Token、零物理删除）
+          // 同步归档中台 ProjectManager/FlowLogs/流程日志-*.md（零物理删除）
+          const coreFlowArchived = archiveCoreFlowLogs(studioDir, targetDate, Boolean(p.dryRun), Boolean(p.full));
+          // 联邦扩展：同步幂等归档全部子项目独立大脑 SimpleFileBrain_<ProjectName>（含 FlowLogs/，零 Token、零物理删除）
           const allBrains = discoverStudioBrains(studioDir);
           const subBrains = allBrains.filter((b) => !b.isCore);
           const subResults = [];
@@ -484,9 +556,10 @@ function createMemoryArchiver(opts) {
           state.lastOk = true;
           state.lastError = '';
           const coreSummary = summarizeOutput(outStr);
-          state.lastSummary = subBrains.length > 0
+          const flowNote = coreFlowArchived > 0 ? (' | 中台流程日志 ' + coreFlowArchived + ' 份') : '';
+          state.lastSummary = (subBrains.length > 0
             ? (coreSummary + ' | 联邦子大脑 ' + subBrains.length + ' 个（新增 ' + subWrittenTotal + ' 份）')
-            : coreSummary;
+            : coreSummary) + flowNote;
           if (!p.dryRun && mode === 'yesterday') {
             state.lastArchivedDate = targetDate;
           } else if (!p.dryRun && !state.lastArchivedDate) {
@@ -494,6 +567,7 @@ function createMemoryArchiver(opts) {
           }
           persistState();
           log('[mem-archive] ok (' + targetDate + '): ' + state.lastSummary);
+          emitArchiveFlowEvent('完成', targetDate + ' 归档完成（' + reason + '）：' + state.lastSummary);
           resolve({
             ok: true,
             mode,
@@ -501,6 +575,7 @@ function createMemoryArchiver(opts) {
             dryRun: Boolean(p.dryRun),
             reason,
             summary: state.lastSummary,
+            coreFlowArchived,
             brainsCount: allBrains.length,
             subprojectBrains: subResults,
             stdout: outStr.slice(0, 4000),

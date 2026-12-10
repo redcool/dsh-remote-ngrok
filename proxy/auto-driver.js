@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const bus = require('./bus');
 const retryPolicy = require('./retry-policy');
 const atomicStore = require('./atomic-file-store');
+const flowLoggerMod = require('./flow-logger');
 
 const DEFAULT_POLL_MS = 12000;
 const DEFAULT_CMD_POLL_MS = 2500;
@@ -370,6 +371,61 @@ function createAutoDriver(deps) {
     }
   }
 
+  function emitFlowLogForAudit(event, fields, ts) {
+    const logger = deps && deps.flowLogger;
+    const onFlowEvent = deps && typeof deps.onFlowEvent === 'function' ? deps.onFlowEvent : null;
+    if (!logger && !onFlowEvent) return;
+    const f = fields || {};
+    const scope = projectName || '中台';
+    let action = '';
+    let summary = '';
+
+    if (event === 'START') {
+      action = '启动';
+      summary = '驱动 ' + (state.runId || '') + ' 启动（模式=' + (state.effectiveMode || state.mode || 'day') +
+        ' · 审校=' + (f.reviewRoleId || state.reviewRoleId || 'PM_Ops') +
+        (f.mission ? (' · 目标=' + String(f.mission)) : '') + '）';
+    } else if (event === 'DISPATCH') {
+      const isPmKind = String(f.kind || '').startsWith('pm_');
+      action = isPmKind ? '验收' : '派单';
+      const domainTxt = f.writeDomain ? (' [' + f.writeDomain + ']') : '';
+      const tidTxt = f.ticketId ? (' ' + f.ticketId) : '';
+      summary = (isPmKind ? '交审 ' : '派发 ') + (f.role || '') + domainTxt + tidTxt;
+    } else if (event === 'ADD_TICKETS') {
+      action = '加单';
+      const tList = Array.isArray(f.addedTickets) ? f.addedTickets.join(',') : '';
+      const rList = Array.isArray(f.addedRoles) ? f.addedRoles.join(',') : '';
+      summary = '追加续推工单 ' + (tList || '-') + (rList ? ('（角色=' + rList + '）') : '');
+    } else if (event === 'WORKER_DONE') {
+      action = '完工';
+      summary = (f.role || '') + ' 完成 ' + (f.ticketId || '') + '（耗时 ' + flowLoggerMod.formatDurationHuman(f.durationMs) + '）';
+    } else if (event === 'PM_DONE') {
+      action = '验收';
+      summary = (f.role || state.reviewRoleId || 'PM_Ops') + ' 完成本轮评审（耗时 ' + flowLoggerMod.formatDurationHuman(f.durationMs) + '）';
+    } else if (event === 'WORKER_RETRY_SCHEDULED') {
+      action = '重试';
+      summary = (f.role || '') + ' ' + (f.ticketId || '') + ' 第 ' + (f.retryAttempt || 1) + '/' + (f.maxRetries || 3) +
+        ' 次重试排队（原因=' + (f.reasonLabel || f.reasonCode || '异常') + '）';
+    } else if (event === 'WORKER_RETRY_EXHAUSTED') {
+      action = '熔断';
+      summary = (f.role || '') + ' ' + (f.ticketId || '') + ' 重试耗尽放弃（' + (f.summary || f.giveUpKind || '同因熔断') + '）';
+    } else if (event === 'STOP') {
+      action = '停机';
+      summary = '驱动 ' + (state.runId || '') + ' 结束 ' + (f.status || state.status || '') +
+        (f.reason ? ('：' + String(f.reason)) : '');
+    } else {
+      return;
+    }
+
+    const payload = { ts, scope, action, summary, project: projectName || '' };
+    try {
+      if (onFlowEvent) onFlowEvent(payload);
+      else if (logger && typeof logger.appendEvent === 'function') {
+        logger.appendEvent(payload).catch(() => {});
+      }
+    } catch (e) {}
+  }
+
   function appendAudit(event, fields) {
     try {
       const ts = nowFn();
@@ -382,6 +438,7 @@ function createAutoDriver(deps) {
         mode: state.effectiveMode || resolveEffectiveMode(state.mode, ts),
       }, fields || {});
       atomicStore.atomicAppendFileSync(logFile, JSON.stringify(entry) + '\n', { encoding: 'utf8' });
+      emitFlowLogForAudit(event, fields, ts);
     } catch (e) {
       log('[auto-driver] appendAudit error: ' + e.message);
     }

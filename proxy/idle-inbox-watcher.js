@@ -110,6 +110,17 @@ function createIdleInboxWatcher(options) {
   const hasRoleSession = typeof opts.hasRoleSession === 'function' ? opts.hasRoleSession : () => false;
   const isRoleBusy = typeof opts.isRoleBusy === 'function' ? opts.isRoleBusy : () => false;
   const dispatchWake = typeof opts.dispatchWake === 'function' ? opts.dispatchWake : () => ({ ok: false, reason: 'no-dispatcher' });
+  const flowLogger = opts.flowLogger || null;
+  const onFlowEvent = typeof opts.onFlowEvent === 'function' ? opts.onFlowEvent : null;
+
+  function emitWatcherFlowEvent(payload) {
+    try {
+      if (onFlowEvent) onFlowEvent(payload);
+      else if (flowLogger && typeof flowLogger.appendEvent === 'function') {
+        flowLogger.appendEvent(payload).catch(() => {});
+      }
+    } catch (e) {}
+  }
 
   let timer = null;
   let started = false;
@@ -426,6 +437,13 @@ function createIdleInboxWatcher(options) {
     if (ticketId) {
       recordWokenItems(projectName, roleId, [ticketEntry], 'wake-api', dispatched.sessionId);
     }
+    emitWatcherFlowEvent({
+      ts: nowFn(),
+      scope: '回环',
+      action: '唤醒',
+      project: projectName || '',
+      summary: '回环唤醒空闲 ' + roleId + (ticketId ? (' 处理 ' + ticketId) : '') + (ticketEntry.title ? (' · ' + ticketEntry.title) : ''),
+    });
     log('[idle-watcher] wake-api dispatched to idle ' + roleId + (ticketId ? (' for ' + ticketId) : ''));
     return {
       ok: true,
@@ -516,6 +534,13 @@ function createIdleInboxWatcher(options) {
 
       if (dispatched && dispatched.ok) {
         recordWokenItems(target.projectName, target.roleId, pendingNew, 'watcher', dispatched.sessionId);
+        emitWatcherFlowEvent({
+          ts: nowFn(),
+          scope: '哨兵',
+          action: '唤醒',
+          project: target.projectName || '',
+          summary: '唤醒空闲 ' + target.roleId + ' 处理 ' + pendingNew.map((x) => x.id).join(', '),
+        });
         summary.wokenCount += 1;
         summary.actions.push({
           roleId: target.roleId,

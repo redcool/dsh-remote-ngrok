@@ -25,6 +25,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const atomicStore = require('./atomic-file-store');
 const bus = require('./bus');
+const flowLoggerMod = require('./flow-logger');
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -112,6 +113,16 @@ function resolveInboxDir(explicitDir, projectName) {
   }
   if (!coreInbox) {
     throw new Error('未能定位 Agent_Inbox 目录，请通过 --inbox <目录> 指定或在 config.json 配置 antigravity.inbox_dir');
+  }
+  if (projectName) {
+    const parent1 = path.dirname(coreInbox);
+    const parent2 = path.dirname(parent1);
+    const alreadySubEmbedded = path.basename(parent1).toLowerCase() === 'simplefilebrain' &&
+      path.basename(parent2).toLowerCase() === projectName.toLowerCase();
+    const alreadySubLegacy = path.basename(parent1).toLowerCase() === ('simplefilebrain_' + projectName).toLowerCase();
+    if (alreadySubEmbedded || alreadySubLegacy) {
+      return coreInbox;
+    }
   }
   return bus.resolveInboxDirForProject(coreInbox, projectName);
 }
@@ -247,6 +258,28 @@ async function sendLightweightWake(params) {
   }
 }
 
+async function recordReceiptFlowLog(params) {
+  const p = params || {};
+  if (p.alreadyExists || process.env.DSH_NO_FLOW_LOG === '1') {
+    return { skipped: true };
+  }
+  try {
+    const resolved = flowLoggerMod.resolveStudioAndProjectFromInbox(p.inboxDir, p.projectName);
+    if (!resolved || !resolved.studioDir) return { skipped: true };
+    const logger = flowLoggerMod.createFlowLogger({ studioDir: resolved.studioDir });
+    const scope = resolved.project || '中台';
+    const summary = p.from + ' -> ' + p.to + ' [' + p.priority + '] ' + p.id + ' ' + p.title;
+    return await logger.appendEvent({
+      scope,
+      action: '回执',
+      summary,
+      project: resolved.project || '',
+    });
+  } catch (err) {
+    return { skipped: true, error: (err && err.message) || String(err) };
+  }
+}
+
 export async function postReceipt(rawOpts) {
   const opts = rawOpts || {};
   const projectName = String(opts.project || '').trim();
@@ -287,6 +320,16 @@ export async function postReceipt(rawOpts) {
     const filePath = path.join(receiptsDir, id + '.md');
     const content = '# 原子验收回执 — ' + id + '\n\n' + block;
     await atomicStore.atomicWriteFile(filePath, content, { encoding: 'utf8' });
+    await recordReceiptFlowLog({
+      inboxDir,
+      projectName,
+      alreadyExists: false,
+      from,
+      to,
+      priority,
+      id,
+      title,
+    });
     const wakeResult = await sendLightweightWake({
       noWake: Boolean(opts.noWake),
       alreadyExists: false,
@@ -318,6 +361,17 @@ export async function postReceipt(rawOpts) {
     const normalizedBlock = eol === '\r\n' ? block.replace(/\n/g, '\r\n') : block;
     const prefix = cur.length === 0 ? '' : (cur.endsWith(eol + eol) ? '' : (cur.endsWith(eol) ? eol : (eol + eol)));
     return cur + prefix + normalizedBlock;
+  });
+
+  await recordReceiptFlowLog({
+    inboxDir,
+    projectName,
+    alreadyExists,
+    from,
+    to,
+    priority,
+    id,
+    title,
   });
 
   const wakeResult = await sendLightweightWake({
