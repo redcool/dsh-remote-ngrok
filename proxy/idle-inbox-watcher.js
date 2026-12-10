@@ -422,7 +422,8 @@ function createIdleInboxWatcher(options) {
       triggerSource: 'wake-api',
     });
 
-    const dispatched = dispatchWake({ roleId, prompt, projectName, tickets: [ticketEntry], source: 'wake-api' });
+    const wakeSource = String(p.source || 'wake-api').trim() || 'wake-api';
+    const dispatched = dispatchWake({ roleId, prompt, projectName, tickets: [ticketEntry], source: wakeSource });
     if (!dispatched || !dispatched.ok) {
       const failStatus = (dispatched && dispatched.status) || 'dispatch-failed';
       return {
@@ -435,16 +436,16 @@ function createIdleInboxWatcher(options) {
     }
 
     if (ticketId) {
-      recordWokenItems(projectName, roleId, [ticketEntry], 'wake-api', dispatched.sessionId);
+      recordWokenItems(projectName, roleId, [ticketEntry], wakeSource, dispatched.sessionId);
     }
     emitWatcherFlowEvent({
       ts: nowFn(),
-      scope: '回环',
-      action: '唤醒',
+      scope: String(p.flowScope || '回环').trim() || '回环',
+      action: String(p.flowAction || '唤醒').trim() || '唤醒',
       project: projectName || '',
-      summary: '回环唤醒空闲 ' + roleId + (ticketId ? (' 处理 ' + ticketId) : '') + (ticketEntry.title ? (' · ' + ticketEntry.title) : ''),
+      summary: String(p.flowSummary || ('回环唤醒空闲 ' + roleId + (ticketId ? (' 处理 ' + ticketId) : '') + (ticketEntry.title ? (' · ' + ticketEntry.title) : ''))).trim(),
     });
-    log('[idle-watcher] wake-api dispatched to idle ' + roleId + (ticketId ? (' for ' + ticketId) : ''));
+    log('[idle-watcher] ' + wakeSource + ' dispatched to idle ' + roleId + (ticketId ? (' for ' + ticketId) : ''));
     return {
       ok: true,
       status: 'woken',

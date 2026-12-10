@@ -3455,6 +3455,7 @@ function createAntigravityAdapter(options) {
   const upwardWakeTimers = new Set();
   const UPWARD_CALLBACK_STATUSES = new Set(['GOAL_SATISFIED', 'REDLINE_STOP', 'LIMIT_REACHED', 'FUSE_TRIPPED']);
   const disableUpwardWake = Boolean(opts.disableUpwardWake);
+  const disableCoreStopWake = Boolean(opts.disableCoreStopWake);
   const upwardWakeDelayMs = opts.upwardWakeDelayMs != null ? Math.max(0, Number(opts.upwardWakeDelayMs)) : 300;
 
   function buildUpwardWakePrompt(prj, receiptId, info) {
@@ -3584,6 +3585,143 @@ function createAntigravityAdapter(options) {
     return { written, alreadyExists, woken: true, receiptId };
   }
 
+  function buildCoreStopWakePrompt(receiptId, info) {
+    const status = String((info && info.status) || 'GOAL_SATISFIED').toUpperCase();
+    const isAlert = status !== 'GOAL_SATISFIED';
+    const counters = (info && info.counters) || {};
+    const round = Number(counters.round) || 0;
+    const totalDispatches = Number(counters.totalDispatches) || 0;
+    return [
+      '【中台里程碑收官请示 · 自动上报】中台主槽自治驱动已' + (isAlert ? ('异常停机（' + status + '）') : '达成目标顺利收官（GOAL_SATISFIED）') + '：',
+      '- **请示编号**：`' + receiptId + '`（已原子写入 `SimpleFileBrain/Agent_Inbox/inbox-PM.md`）',
+      '- **runId**：`' + ((info && info.runId) || '') + '` · **轮次/派单**：`' + round + '/' + totalDispatches + '` · **停机原因**：' + String((info && info.reason) || status).replace(/[\r\n]+/g, ' '),
+      (info && info.mission) ? ('- **本轮目标**：' + String(info.mission).replace(/[\r\n]+/g, ' ').slice(0, 200)) : '',
+      (info && info.pmSummary) ? ('- **执行 PM 总结**：' + String(info.pmSummary).replace(/[\r\n]+/g, ' ').slice(0, 360)) : '',
+      '',
+      '请你作为顶层 `PM` 审阅 `SimpleFileBrain/Agent_Inbox/inbox-PM.md` 中的 `' + receiptId + '` 及 `SimpleFileBrain/Agent_Inbox/board.md`：',
+      isAlert
+        ? '1. 本轮为异常停机告警，请优先核查停机原因并决定排查/止损或汇报人类拍板；'
+        : '1. 核对本轮中台里程碑成果、推送状态与待人类确认事项，并向人类汇总或批示下一阶段任务；',
+      '2. 处理完毕后请将 `' + receiptId + '` 标为 `[DONE]`（本自动上报遵循单 ID 幂等防刷屏，仅唤醒 1 次）。',
+    ].filter(Boolean).join('\n');
+  }
+
+  // 决策 #47（dsh-remote v0.0.6.2）：中台主槽里程碑停机自动落盘 P-UP-CORE-<runId> 并复走空闲哨兵温和唤醒顶层 PM（零打扰/严格幂等）
+  function handleCoreDriverStop(info) {
+    if (!info) return { written: false, woken: false, skipped: 'empty' };
+    const st = String(info.status || '').toUpperCase();
+    if (!UPWARD_CALLBACK_STATUSES.has(st)) {
+      return { written: false, woken: false, skipped: 'non-callback-status:' + st };
+    }
+    const initiator = String(info.initiator || '').trim().toUpperCase();
+    if (initiator !== 'PM') {
+      return { written: false, woken: false, skipped: 'non-pm-initiator:' + (initiator || 'empty') };
+    }
+    const coreInbox = getInboxDir();
+    if (!coreInbox) return { written: false, woken: false, skipped: 'no-core-inbox' };
+
+    const runId = String(info.runId || 'unknown').trim() || 'unknown';
+    const receiptId = 'P-UP-CORE-' + runId;
+    const priority = st === 'GOAL_SATISFIED' ? 'P1' : 'P0';
+    const fromRole = String(info.reviewRoleId || 'PM_Ops').trim() || 'PM_Ops';
+    const counters = info.counters || {};
+    const round = Number(counters.round) || 0;
+    const totalDispatches = Number(counters.totalDispatches) || 0;
+    const stopTs = info.stoppedAt != null
+      ? info.stoppedAt
+      : (typeof opts.nowFn === 'function' ? opts.nowFn() : Date.now());
+    const nowStr = formatLocalTime(stopTs).slice(0, 16);
+    const titleTag = st === 'GOAL_SATISFIED' ? '中台里程碑收官请示' : ('中台主槽异常停机告警 · ' + st);
+    const title = '[' + titleTag + '] 中台主槽停机（' + runId + '）';
+    const refText = '`SimpleFileBrain/Agent_Inbox/board.md`, `SimpleFileBrain/Agent_Inbox/auto-driver-state.json`';
+    const detailParts = [
+      '中台主槽自治驱动（`runId=' + runId + '`）已停机，状态=`' + st + '`',
+      '原因：' + String(info.reason || st).replace(/[\r\n]+/g, ' '),
+      '轮次/派单：' + round + '/' + totalDispatches,
+    ];
+    if (info.mission) detailParts.push('目标：' + String(info.mission).replace(/[\r\n]+/g, ' ').slice(0, 200));
+    if (info.pmSummary) detailParts.push('执行 PM 总结：' + String(info.pmSummary).replace(/[\r\n]+/g, ' ').slice(0, 320));
+    const block = [
+      '### [PENDING] ' + receiptId + ' | ' + title,
+      '- **from**: ' + fromRole,
+      '- **to**: PM',
+      '- **priority**: ' + priority,
+      '- **created**: ' + nowStr,
+      '- **ref**: ' + refText,
+      '- **detail**: ' + detailParts.join('；'),
+      '- **reply**: （待顶层 PM 审阅本轮中台里程碑并批示下一阶段后标为 [DONE]）',
+    ].join('\n') + '\n';
+
+    const pmInboxFile = path.join(coreInbox, 'inbox-PM.md');
+    let written = false;
+    let alreadyExists = false;
+    try {
+      const updRes = atomicStore.atomicUpdateFileSync(pmInboxFile, (existing, exists) => {
+        const cur = exists && existing ? existing : '# 收件箱 — PM\n\n> 协议说明：见 `./README.md`\n';
+        const dupRe = new RegExp('^###\\s+\\[(?:PENDING|DISPATCHED|DONE|REJECTED)\\]\\s+' + receiptId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*\\|', 'm');
+        if (dupRe.test(cur)) {
+          alreadyExists = true;
+          return undefined;
+        }
+        const eol = cur.includes('\r\n') ? '\r\n' : '\n';
+        const normalizedBlock = eol === '\r\n' ? block.replace(/\n/g, '\r\n') : block;
+        const prefix = cur.length === 0 ? '' : (cur.endsWith(eol + eol) ? '' : (cur.endsWith(eol) ? eol : (eol + eol)));
+        return cur + prefix + normalizedBlock;
+      });
+      written = Boolean(updRes && updRes.written);
+      log('[ag] core stop report ' + (alreadyExists ? 'already exists (skipped)' : 'persisted') + ': ' + receiptId + ' -> ' + pmInboxFile);
+      if (written) {
+        flowLogger.appendEvent({
+          ts: stopTs,
+          scope: '中台',
+          action: '上报',
+          project: '',
+          summary: '中台主槽停机(' + st + ')上报顶层 PM：' + receiptId + '（' + round + '/' + totalDispatches + '）',
+        }).catch(() => {});
+      }
+    } catch (e) {
+      log('[ag] core stop report write failed: ' + (e && e.message));
+      return { written: false, woken: false, error: e && e.message };
+    }
+
+    if (disableCoreStopWake || alreadyExists) {
+      return { written, alreadyExists, woken: false, receiptId };
+    }
+
+    if (!hasMappedRoleSession('PM')) {
+      log('[ag] core stop wake skipped: top-level PM role not mapped (report ' + receiptId + ' persisted)');
+      return { written, alreadyExists, woken: false, receiptId, wakeSkipped: 'unmapped' };
+    }
+
+    const timer = setTimeout(() => {
+      upwardWakeTimers.delete(timer);
+      try {
+        if (!idleInboxWatcher || typeof idleInboxWatcher.wakeRole !== 'function') return;
+        const wakeRes = idleInboxWatcher.wakeRole({
+          roleId: 'PM',
+          project: '',
+          ticketId: receiptId,
+          priority,
+          status: 'PENDING',
+          from: fromRole,
+          title,
+          inboxDisplayPath: 'SimpleFileBrain/Agent_Inbox/inbox-PM.md',
+          prompt: buildCoreStopWakePrompt(receiptId, info),
+          source: 'core-stop',
+          flowScope: '中台',
+          flowAction: '唤醒',
+          flowSummary: '已异步温和唤醒空闲顶层 PM 批示中台结项请示 ' + receiptId,
+        });
+        log('[ag] core stop wake result [' + receiptId + ']: ' + ((wakeRes && wakeRes.status) || 'unknown'));
+      } catch (wakeErr) {
+        log('[ag] core stop wake non-fatal error [' + receiptId + ']: ' + (wakeErr && wakeErr.message));
+      }
+    }, upwardWakeDelayMs);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    upwardWakeTimers.add(timer);
+    return { written, alreadyExists, woken: true, receiptId };
+  }
+
   function getProjectsForSlot(projectName) {
     const base = getProjects();
     if (!projectName) return base;
@@ -3609,6 +3747,12 @@ function createAntigravityAdapter(options) {
             handleSubprojectDriverStop(prj, info);
           } catch (e) {
             log('[ag] handleSubprojectDriverStop error [' + prj + ']: ' + (e && e.message));
+          }
+        } else {
+          try {
+            handleCoreDriverStop(info);
+          } catch (e) {
+            log('[ag] handleCoreDriverStop error [core]: ' + (e && e.message));
           }
         }
       },
@@ -5363,6 +5507,8 @@ function createAntigravityAdapter(options) {
       discoverFederatedStudios,
       idleInboxWatcher,
       flowLogger,
+      handleCoreDriverStop,
+      handleSubprojectDriverStop,
       getReadStatePayload,
       acknowledgeConversationRead,
       memoryArchiver,

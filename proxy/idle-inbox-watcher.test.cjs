@@ -439,3 +439,283 @@ test('方案 A 场景 5 & 6：post-receipt.mjs --wake 走真实 POST /ag/api/rol
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+// ==================== 决策 #47（dsh-remote v0.0.6.2）：中台主槽停机自动上报 P-UP-CORE-<runId> 与温和唤醒顶层 PM（5 大场景） ====================
+
+function createCoreStopHarness(opts = {}) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-core-stop-'));
+  const studioDir = path.join(tmpDir, 'Studio');
+  const coreInbox = path.join(studioDir, 'SimpleFileBrain', 'Agent_Inbox');
+  const subInbox = path.join(studioDir, 'FeiTuGameWorld', 'SimpleFileBrain', 'Agent_Inbox');
+  const cfgFile = path.join(tmpDir, 'config.json');
+  const sessionsFile = path.join(tmpDir, 'ag_sessions.json');
+  const watcherStateFile = path.join(tmpDir, 'idle-inbox-watcher-state.json');
+  const cliDir = path.join(tmpDir, 'cli_data');
+  const deskDir = path.join(tmpDir, 'desk_data');
+  fs.mkdirSync(coreInbox, { recursive: true });
+  fs.mkdirSync(subInbox, { recursive: true });
+  fs.mkdirSync(cliDir, { recursive: true });
+  fs.mkdirSync(deskDir, { recursive: true });
+  writeInboxFile(path.join(coreInbox, 'inbox-PM.md'), '# 收件箱 — PM\n');
+  writeInboxFile(path.join(coreInbox, 'inbox-PM_Ops.md'), '# 收件箱 — PM_Ops\n');
+  writeInboxFile(path.join(subInbox, 'inbox-PM_Ops_FeiTuGameWorld.md'), '# 收件箱 — PM_Ops_FeiTuGameWorld\n');
+
+  const pmConvId = '11111111-2222-4333-8444-555555555551';
+  const pmOpsConvId = '11111111-2222-4333-8444-555555555552';
+  for (const cid of [pmConvId, pmOpsConvId]) {
+    const dbp = path.join(cliDir, 'conversations', cid + '.db');
+    fs.mkdirSync(path.dirname(dbp), { recursive: true });
+    fs.writeFileSync(dbp, Buffer.from('SQLite format 3\0'));
+  }
+
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      default_cwd: studioDir,
+      inbox_dir: coreInbox,
+      workspaces: [{ id: 'Studio', name: 'Studio', cwd: studioDir }],
+      projects: [
+        { id: 'PM', name: '总控PM', cwd: studioDir, default_conversation_id: pmConvId },
+        { id: 'PM_Ops', name: '执行PM', cwd: studioDir, default_conversation_id: pmOpsConvId },
+      ],
+    },
+  }), 'utf8');
+
+  const wakes = [];
+  const fixedNow = opts.nowMs || new Date(2026, 11, 10, 14, 20, 0).getTime();
+  const adapter = createAntigravityAdapter({
+    agyBin: process.execPath,
+    configFile: cfgFile,
+    sessionsFile,
+    idleWatcherStateFile: watcherStateFile,
+    disableIdleInboxWatcher: true,
+    upwardWakeDelayMs: 20,
+    nowFn: () => fixedNow,
+    cliDataDir: cliDir,
+    desktopDataDir: deskDir,
+    spawnFn: (_bin, args) => {
+      const convIdx = Array.isArray(args) ? args.indexOf('--conversation') : -1;
+      const cid = convIdx >= 0 ? args[convIdx + 1] : '';
+      const role = cid === pmConvId ? 'PM' : (cid === pmOpsConvId ? 'PM_Ops' : cid);
+      return createFakeSpawnProcess((chunk) => wakes.push({ role, chunk }));
+    },
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    deferAutoDriverFirstTick: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+  });
+
+  return {
+    tmpDir,
+    studioDir,
+    coreInbox,
+    subInbox,
+    pmConvId,
+    pmOpsConvId,
+    wakes,
+    fixedNow,
+    adapter,
+    cleanup() {
+      adapter.shutdown();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    },
+  };
+}
+
+function waitMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+test('决策#47 场景 1 & 2：中台主槽 GOAL_SATISFIED 落盘 P1 P-UP-CORE 并幂等唤醒 PM 1 次；REDLINE_STOP/FUSE_TRIPPED 升级 P0', async () => {
+  const h = createCoreStopHarness();
+  try {
+    // 场景 1：GOAL_SATISFIED + initiator=PM + PM IDLE
+    const r1 = h.adapter._internal.handleCoreDriverStop({
+      status: 'GOAL_SATISFIED',
+      runId: 'ad_core0001',
+      initiator: 'PM',
+      reviewRoleId: 'PM_Ops',
+      mission: 'FTEditor Stage 1 闭环',
+      reason: 'PM_Ops 复测全绿并推送',
+      pmSummary: 'FTCommonTools v0.0.1.25 130/130 PASS',
+      stoppedAt: h.fixedNow,
+      counters: { round: 2, totalDispatches: 3 },
+    });
+    assert.equal(r1.written, true);
+    assert.equal(r1.woken, true);
+    assert.equal(r1.receiptId, 'P-UP-CORE-ad_core0001');
+
+    // 等待异步定时器触发温和唤醒与 FlowLogs 原子刷盘
+    await waitMs(90);
+
+    const pmInboxText = fs.readFileSync(path.join(h.coreInbox, 'inbox-PM.md'), 'utf8');
+    assert.ok(pmInboxText.includes('### [PENDING] P-UP-CORE-ad_core0001 |'), '应写入 [PENDING] P-UP-CORE');
+    assert.ok(pmInboxText.includes('- **priority**: P1'), 'GOAL_SATISFIED 应记 P1');
+    assert.ok(pmInboxText.includes('- **from**: PM_Ops'));
+    assert.ok(pmInboxText.includes('- **to**: PM'));
+    assert.ok(pmInboxText.includes('FTCommonTools v0.0.1.25'));
+
+    // PM 仅被唤醒 1 次，且 wokenIds 已登记 core:pm:P-UP-CORE-ad_core0001
+    const pmWakes1 = h.wakes.filter((w) => w.role === 'PM');
+    assert.equal(pmWakes1.length, 1);
+    assert.ok(pmWakes1[0].chunk.includes('P-UP-CORE-ad_core0001'));
+    const watcherStatus = h.adapter._internal.idleInboxWatcher.getStatus();
+    assert.ok(watcherStatus.wokenIds['core:pm:P-UP-CORE-ad_core0001'], '应写入统一 wokenIds 幂等键');
+
+    // 二次重复触发 handleCoreDriverStop 与后续哨兵 tick() 必须 0 重复写单、0 重复唤醒
+    const rDup = h.adapter._internal.handleCoreDriverStop({
+      status: 'GOAL_SATISFIED',
+      runId: 'ad_core0001',
+      initiator: 'PM',
+      reviewRoleId: 'PM_Ops',
+      stoppedAt: h.fixedNow,
+    });
+    assert.equal(rDup.alreadyExists, true);
+    assert.equal(rDup.woken, false);
+
+    // 将 PM 置回 idle 后手动跑哨兵 tick()，依旧严格幂等 0 重复唤醒
+    for (const s of h.adapter._internal.sessions.values()) {
+      if (s.projectId === 'PM') s.status = 'idle';
+    }
+    const tickAfter = h.adapter._internal.idleInboxWatcher.tick();
+    assert.equal(tickAfter.wokenCount, 0);
+    await waitMs(50);
+    assert.equal(h.wakes.filter((w) => w.role === 'PM').length, 1);
+
+    // FlowLogs 应落盘 [中台·上报] 与 [中台·唤醒]
+    const flowLogFile = path.join(h.studioDir, 'SimpleFileBrain', 'ProjectManager', 'FlowLogs', '流程日志-2026-12-10.md');
+    assert.equal(fs.existsSync(flowLogFile), true);
+    const flowText = fs.readFileSync(flowLogFile, 'utf8');
+    assert.ok(flowText.includes('[中台·上报]') && flowText.includes('P-UP-CORE-ad_core0001'), 'missing [中台·上报]:\n' + flowText);
+    assert.ok(flowText.includes('[中台·唤醒]') && flowText.includes('P-UP-CORE-ad_core0001'), 'missing [中台·唤醒]:\n' + flowText);
+
+    // 场景 2：REDLINE_STOP 与 FUSE_TRIPPED 告警升级为 P0
+    const rAlert1 = h.adapter._internal.handleCoreDriverStop({
+      status: 'REDLINE_STOP',
+      runId: 'ad_alert01',
+      initiator: 'PM',
+      reviewRoleId: 'PM_Ops',
+      reason: '触及合规红线',
+      stoppedAt: h.fixedNow,
+    });
+    const rAlert2 = h.adapter._internal.handleCoreDriverStop({
+      status: 'FUSE_TRIPPED',
+      runId: 'ad_alert02',
+      initiator: 'PM',
+      reviewRoleId: 'PM_Ops',
+      reason: '连续失败熔断',
+      stoppedAt: h.fixedNow,
+    });
+    assert.equal(rAlert1.written, true);
+    assert.equal(rAlert2.written, true);
+    const pmInboxAfterAlerts = fs.readFileSync(path.join(h.coreInbox, 'inbox-PM.md'), 'utf8');
+    const seg1 = pmInboxAfterAlerts.slice(pmInboxAfterAlerts.indexOf('P-UP-CORE-ad_alert01'));
+    const seg2 = pmInboxAfterAlerts.slice(pmInboxAfterAlerts.indexOf('P-UP-CORE-ad_alert02'));
+    assert.ok(seg1.includes('- **priority**: P0'), 'REDLINE_STOP 应升级为 P0');
+    assert.ok(seg2.includes('- **priority**: P0'), 'FUSE_TRIPPED 应升级为 P0');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('决策#47 场景 3：中台主槽 GOAL_SATISFIED 时 PM 处于 BUSY -> 落盘但零打断且不占 wokenIds，转 IDLE 后哨兵精准补醒 1 次', async () => {
+  const h = createCoreStopHarness();
+  try {
+    // 先创建 PM 会话并标记为 running（模拟正在陪人类对话）
+    const pmSess = h.adapter._internal.createSession({ projectId: 'PM', title: '总控PM', conversationId: h.pmConvId });
+    pmSess.status = 'running';
+
+    const rBusy = h.adapter._internal.handleCoreDriverStop({
+      status: 'GOAL_SATISFIED',
+      runId: 'ad_busy001',
+      initiator: 'PM',
+      reviewRoleId: 'PM_Ops',
+      reason: '全部任务完成',
+      stoppedAt: h.fixedNow,
+      counters: { round: 1, totalDispatches: 2 },
+    });
+    assert.equal(rBusy.written, true);
+
+    await waitMs(80);
+
+    // PM BUSY 期间：文件已落盘，但 0 打断且绝不提前占 wokenIds
+    const pmInboxText = fs.readFileSync(path.join(h.coreInbox, 'inbox-PM.md'), 'utf8');
+    assert.ok(pmInboxText.includes('### [PENDING] P-UP-CORE-ad_busy001 |'));
+    assert.equal(h.wakes.filter((w) => w.role === 'PM').length, 0, 'PM BUSY 时绝不可打断');
+    assert.equal(Boolean(h.adapter._internal.idleInboxWatcher.getStatus().wokenIds['core:pm:P-UP-CORE-ad_busy001']), false);
+
+    // 模拟 PM 回合结束转为空闲，哨兵巡检精准补醒 1 次
+    pmSess.status = 'idle';
+    const tickRes = h.adapter._internal.idleInboxWatcher.tick();
+    assert.equal(tickRes.wokenCount, 1);
+    assert.equal(h.wakes.filter((w) => w.role === 'PM').length, 1);
+    assert.ok(h.wakes[0].chunk.includes('P-UP-CORE-ad_busy001'));
+    assert.ok(h.adapter._internal.idleInboxWatcher.getStatus().wokenIds['core:pm:P-UP-CORE-ad_busy001']);
+
+    // 再次置空闲并巡检：严格幂等 0 重复唤醒
+    pmSess.status = 'idle';
+    const tickRes2 = h.adapter._internal.idleInboxWatcher.tick();
+    assert.equal(tickRes2.wokenCount, 0);
+    assert.equal(h.wakes.filter((w) => w.role === 'PM').length, 1);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('决策#47 场景 4 & 5：STOPPED_BY_HUMAN/非 PM 发起不写单不唤醒；子项目停机仍仅报 PM_Ops，inbox-PM 保持 0 写入 0 唤醒', async () => {
+  const h = createCoreStopHarness();
+  try {
+    // 场景 4a：STOPPED_BY_HUMAN 绝不触发
+    const rHumanStop = h.adapter._internal.handleCoreDriverStop({
+      status: 'STOPPED_BY_HUMAN',
+      runId: 'ad_hstop01',
+      initiator: 'PM',
+      reviewRoleId: 'PM_Ops',
+      stoppedAt: h.fixedNow,
+    });
+    assert.equal(rHumanStop.written, false);
+    assert.equal(rHumanStop.woken, false);
+
+    // 场景 4b：initiator !== 'PM'（如 HUMAN 或 PM_Ops 调试运行）绝不触发
+    const rNonPm1 = h.adapter._internal.handleCoreDriverStop({
+      status: 'GOAL_SATISFIED',
+      runId: 'ad_human01',
+      initiator: 'HUMAN',
+      reviewRoleId: 'PM_Ops',
+      stoppedAt: h.fixedNow,
+    });
+    const rNonPm2 = h.adapter._internal.handleCoreDriverStop({
+      status: 'GOAL_SATISFIED',
+      runId: 'ad_ops01',
+      initiator: 'PM_Ops',
+      reviewRoleId: 'PM_Ops',
+      stoppedAt: h.fixedNow,
+    });
+    assert.equal(rNonPm1.written, false);
+    assert.equal(rNonPm2.written, false);
+
+    // 场景 5：子项目槽位停机仍只写中台 inbox-PM_Ops.md 并唤醒 PM_Ops，inbox-PM.md 0 写入、PM 0 唤醒
+    const rSub = h.adapter._internal.handleSubprojectDriverStop('FeiTuGameWorld', {
+      status: 'GOAL_SATISFIED',
+      runId: 'ad_sub0001',
+      initiator: 'PM',
+      reviewRoleId: 'PM_Ops_FeiTuGameWorld',
+      reason: '子项目完成',
+      stoppedAt: h.fixedNow,
+    });
+    assert.equal(rSub.written, true);
+    assert.equal(rSub.woken, true);
+
+    await waitMs(80);
+
+    const pmInboxText = fs.readFileSync(path.join(h.coreInbox, 'inbox-PM.md'), 'utf8');
+    const pmOpsInboxText = fs.readFileSync(path.join(h.coreInbox, 'inbox-PM_Ops.md'), 'utf8');
+    assert.equal(pmInboxText.includes('P-UP-CORE-'), false, '场景 4 & 5 不得写入 inbox-PM.md');
+    assert.equal(pmInboxText.includes('ad_sub0001'), false);
+    assert.ok(pmOpsInboxText.includes('R-UP-FeiTuGameWorld-ad_sub0001'), '子项目停机仍应写入 inbox-PM_Ops.md');
+    assert.equal(h.wakes.filter((w) => w.role === 'PM').length, 0, '顶层 PM 必须 0 唤醒');
+    assert.equal(h.wakes.filter((w) => w.role === 'PM_Ops').length, 1, '中台 PM_Ops 应被唤醒 1 次');
+  } finally {
+    h.cleanup();
+  }
+});

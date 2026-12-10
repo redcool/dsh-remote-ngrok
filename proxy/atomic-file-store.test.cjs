@@ -445,8 +445,13 @@ test('决策#32 子项目 auto-driver 停机自动向中台写原子回执并异
   await new Promise((r) => setTimeout(r, 80));
 
   const pmOpsMd4 = fs.readFileSync(path.join(coreInbox, 'inbox-PM_Ops.md'), 'utf8');
-  assert.equal(pmOpsMd4.includes(coreRunId), false, '中台主槽停机绝对禁止向自身写 R-UP 回执');
-  assert.equal(wokenPrompts.length, prevWakeCount, '中台主槽停机绝对禁止自我递归唤醒');
+  const pmMd4 = fs.readFileSync(path.join(coreInbox, 'inbox-PM.md'), 'utf8');
+  assert.equal(pmOpsMd4.includes(coreRunId), false, '中台主槽停机绝对禁止向自身 PM_Ops 写 R-UP 回执');
+  assert.equal(wokenPrompts.some((p) => p.includes('R-UP-') && p.includes(coreRunId)), false, '中台主槽停机绝对禁止自我递归唤醒 PM_Ops');
+  // 决策 #47：由 PM 发起的中台主槽 GOAL_SATISFIED 应自动向 inbox-PM.md 写 P-UP-CORE-<runId> 并温和唤醒空闲顶层 PM（1 次）
+  assert.equal(pmMd4.includes('### [PENDING] P-UP-CORE-' + coreRunId + ' |'), true, '决策#47：应写入 P-UP-CORE 请示单至 inbox-PM.md');
+  assert.equal(wokenPrompts.length, prevWakeCount + 1, '决策#47：应温和唤醒空闲顶层 PM 1 次');
+  assert.ok(wokenPrompts[wokenPrompts.length - 1].includes('P-UP-CORE-' + coreRunId));
   assert.deepEqual(fs.readdirSync(coreInbox).filter((f) => f.endsWith('.tmp')), []);
 
   adapter.shutdown();
