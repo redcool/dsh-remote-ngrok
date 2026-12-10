@@ -4340,6 +4340,7 @@ function createAntigravityAdapter(options) {
           date: body && body.date,
           dryRun: Boolean(body && body.dryRun),
           full: Boolean(body && body.full),
+          noCompact: Boolean(body && (body.noCompact || body.disableCompaction)),
           reason: 'hub-manual',
         });
         sendJson(res, 200, result);

@@ -8,6 +8,468 @@ const atomicStore = require('./atomic-file-store');
 
 const DEFAULT_POLL_MS = 10 * 60 * 1000;
 const AUTO_AFTER_MINUTE_OF_DAY = 5; // 每日 00:05 之后触发前一日归档
+const DEFAULT_COMPACT_RETENTION_HOURS = 48;
+const DEFAULT_COMPACT_KEEP_RECENT_DONE = 20;
+const DEFAULT_COMPACT_KEEP_RECENT_BOARD_ROWS = 15;
+const INBOX_ARCHIVE_FOOTER_PREFIX = '> 📦 历史 `[DONE]` 归档：';
+const BOARD_ARCHIVE_FOOTER_PREFIX = '> 📦 历史 `[DONE]` 工单行已滚存至';
+
+function escapeRegExp(s) {
+  return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function parseFlexibleLocalDateMs(rawText) {
+  const s = String(rawText || '').trim();
+  if (!s) return NaN;
+  const m = /(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?/.exec(s);
+  if (!m) return NaN;
+  const dt = new Date(
+    Number(m[1]),
+    Number(m[2]) - 1,
+    Number(m[3]),
+    m[4] ? Number(m[4]) : 0,
+    m[5] ? Number(m[5]) : 0,
+    m[6] ? Number(m[6]) : 0
+  );
+  return Number.isNaN(dt.getTime()) ? NaN : dt.getTime();
+}
+
+function parseDateFromTicketIdMs(ticketId) {
+  const m = /(?:^|[-_])(20\d{2})(\d{2})(\d{2})(?:[-_]|$)/.exec(String(ticketId || ''));
+  if (!m) return NaN;
+  const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0);
+  return Number.isNaN(dt.getTime()) ? NaN : dt.getTime();
+}
+
+function getYearMonthParts(ms) {
+  const d = new Date(Number.isFinite(ms) ? ms : Date.now());
+  return {
+    year: String(d.getFullYear()),
+    month: pad2(d.getMonth() + 1),
+  };
+}
+
+/**
+ * 决策 #49：单份活跃收件箱（inbox-<Role>.md）48h 零删除滚存瘦身。
+ * - 绝对保留全部非 [DONE] 条目（PENDING/DISPATCHED/IN_PROGRESS/BLOCKED/REVIEWING/REJECTED）；
+ * - [DONE] 条目保留「最近 retentionHours 小时内完成 OR 最新前 keepRecentDone 条」；
+ * - 超出阈值的老 [DONE] 条目先按工单 ID 幂等追加至 MemoryArchive/YYYY/MM/inbox-<Role>-archive.md，
+ *   确认落盘后再原子重写活跃收件箱（零物理删除、防撕裂）。
+ */
+function compactInboxFile(inboxFilePath, brainDir, options) {
+  const opts = options || {};
+  const nowMs = opts.nowMs != null ? Number(opts.nowMs) : Date.now();
+  const retentionHours = opts.retentionHours != null ? Math.max(0, Number(opts.retentionHours)) : DEFAULT_COMPACT_RETENTION_HOURS;
+  const keepRecentDone = opts.keepRecentDone != null ? Math.max(0, Number(opts.keepRecentDone)) : DEFAULT_COMPACT_KEEP_RECENT_DONE;
+  const dryRun = Boolean(opts.dryRun);
+
+  if (!inboxFilePath || !fs.existsSync(inboxFilePath)) {
+    return { file: inboxFilePath, archivedCount: 0, keptCount: 0, totalEntries: 0, archiveFiles: [] };
+  }
+  const raw = fs.readFileSync(inboxFilePath, 'utf8');
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+  const normalized = raw.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+
+  const headerRe = /^###\s+\[([^\]]+)\]\s+([A-Za-z0-9_-]+)\s*\|\s*(.*)$/;
+  const entryStarts = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = headerRe.exec(lines[i].trim());
+    if (m) {
+      entryStarts.push({
+        lineIndex: i,
+        status: String(m[1] || '').trim().toUpperCase(),
+        id: String(m[2] || '').trim(),
+      });
+    }
+  }
+  if (entryStarts.length === 0) {
+    return { file: inboxFilePath, archivedCount: 0, keptCount: 0, totalEntries: 0, archiveFiles: [] };
+  }
+
+  const preamble = lines.slice(0, entryStarts[0].lineIndex).join('\n').replace(/\n+$/, '');
+  const entries = [];
+  for (let idx = 0; idx < entryStarts.length; idx++) {
+    const start = entryStarts[idx].lineIndex;
+    const end = idx + 1 < entryStarts.length ? entryStarts[idx + 1].lineIndex : lines.length;
+    const blockLines = lines.slice(start, end);
+    // 剔除此前滚存追加的末尾归档跳转提示行，避免重复嵌套
+    while (blockLines.length > 0) {
+      const tail = blockLines[blockLines.length - 1].trim();
+      if (!tail || tail.startsWith(INBOX_ARCHIVE_FOOTER_PREFIX)) {
+        blockLines.pop();
+      } else {
+        break;
+      }
+    }
+    const blockText = blockLines.join('\n').trimEnd();
+    const compMatch = /^-\s+\*\*completed_at\*\*\s*:\s*(.+)$/m.exec(blockText);
+    const createdMatch = /^-\s+\*\*created\*\*\s*:\s*(.+)$/m.exec(blockText);
+    let tsMs = parseFlexibleLocalDateMs(compMatch ? compMatch[1] : '');
+    if (!Number.isFinite(tsMs)) tsMs = parseFlexibleLocalDateMs(createdMatch ? createdMatch[1] : '');
+    if (!Number.isFinite(tsMs)) tsMs = parseDateFromTicketIdMs(entryStarts[idx].id);
+
+    entries.push({
+      index: idx,
+      status: entryStarts[idx].status,
+      id: entryStarts[idx].id,
+      blockText,
+      tsMs,
+    });
+  }
+
+  const doneEntries = entries.filter((e) => e.status === 'DONE');
+  const sortedDoneNewestFirst = doneEntries.slice().sort((a, b) => {
+    const ta = Number.isFinite(a.tsMs) ? a.tsMs : -1;
+    const tb = Number.isFinite(b.tsMs) ? b.tsMs : -1;
+    if (tb !== ta) return tb - ta;
+    return b.index - a.index;
+  });
+  const keepRecentSet = new Set(sortedDoneNewestFirst.slice(0, keepRecentDone).map((e) => e.index));
+  const retentionMs = retentionHours * 3600 * 1000;
+
+  const keptEntries = [];
+  const toArchiveEntries = [];
+  for (const entry of entries) {
+    if (entry.status !== 'DONE') {
+      keptEntries.push(entry);
+      continue;
+    }
+    const withinRetention = Number.isFinite(entry.tsMs) && (nowMs - entry.tsMs) <= retentionMs;
+    if (withinRetention || keepRecentSet.has(entry.index)) {
+      keptEntries.push(entry);
+    } else {
+      toArchiveEntries.push(entry);
+    }
+  }
+
+  if (toArchiveEntries.length === 0) {
+    return {
+      file: inboxFilePath,
+      archivedCount: 0,
+      keptCount: keptEntries.length,
+      totalEntries: entries.length,
+      archiveFiles: [],
+    };
+  }
+
+  const baseName = path.basename(inboxFilePath, '.md'); // e.g. inbox-PM_Ops
+  const buckets = new Map();
+  for (const entry of toArchiveEntries) {
+    const ym = getYearMonthParts(Number.isFinite(entry.tsMs) ? entry.tsMs : nowMs);
+    const key = ym.year + '/' + ym.month;
+    if (!buckets.has(key)) buckets.set(key, { year: ym.year, month: ym.month, items: [] });
+    buckets.get(key).items.push(entry);
+  }
+
+  const archiveFiles = [];
+  const latestYm = Array.from(buckets.values()).sort((a, b) => (b.year + b.month).localeCompare(a.year + a.month))[0];
+
+  if (!dryRun) {
+    // 第一步：先将待迁移条目按工单 ID 幂等追加至 MemoryArchive/YYYY/MM/<inbox>-archive.md
+    for (const bucket of buckets.values()) {
+      const archiveFile = path.join(brainDir, 'MemoryArchive', bucket.year, bucket.month, baseName + '-archive.md');
+      archiveFiles.push(archiveFile);
+      atomicStore.atomicUpdateFileSync(archiveFile, (existing, exists) => {
+        const cur = exists && existing
+          ? existing.replace(/\r\n/g, '\n')
+          : ('# 历史收件箱归档 — ' + baseName + '（' + bucket.year + '-' + bucket.month + '）\n\n> 由 `dsh-remote` 48h 零删除滚存归档（按工单 ID 幂等去重）。\n');
+        const additions = [];
+        for (const item of bucket.items) {
+          const dupRe = new RegExp('^###\\s+\\[[^\\]]+\\]\\s+' + escapeRegExp(item.id) + '\\s*\\|', 'm');
+          if (dupRe.test(cur)) continue;
+          additions.push(item.blockText);
+        }
+        if (additions.length === 0) return undefined;
+        const prefix = cur.endsWith('\n\n') ? '' : (cur.endsWith('\n') ? '\n' : '\n\n');
+        return cur + prefix + additions.join('\n\n') + '\n';
+      });
+    }
+
+    // 第二步：归档落盘成功后，再原子重写活跃收件箱
+    const footerRel = '../MemoryArchive/' + latestYm.year + '/' + latestYm.month + '/' + baseName + '-archive.md';
+    const footerLine = INBOX_ARCHIVE_FOOTER_PREFIX + '超出 48h 且超过近 ' + keepRecentDone + ' 条的老旧 `[DONE]` 条目已零删除滚存至 `' + footerRel + '`。';
+    const rebuiltParts = [];
+    if (preamble) rebuiltParts.push(preamble);
+    for (const item of keptEntries) rebuiltParts.push(item.blockText);
+    rebuiltParts.push(footerLine);
+    const rebuilt = rebuiltParts.join('\n\n') + '\n';
+    const outContent = eol === '\r\n' ? rebuilt.replace(/\n/g, '\r\n') : rebuilt;
+    atomicStore.atomicWriteFileSync(inboxFilePath, outContent, { encoding: 'utf8' });
+  } else {
+    for (const bucket of buckets.values()) {
+      archiveFiles.push(path.join(brainDir, 'MemoryArchive', bucket.year, bucket.month, baseName + '-archive.md'));
+    }
+  }
+
+  return {
+    file: inboxFilePath,
+    archivedCount: toArchiveEntries.length,
+    keptCount: keptEntries.length,
+    totalEntries: entries.length,
+    archiveFiles,
+  };
+}
+
+/**
+ * 决策 #49：总控板（board.md）历史 [DONE] 行零删除滚存瘦身。
+ * - 完整保留顶部摘要、架构图、部门表、依赖表、人类决策记录与工单表表头；
+ * - 仅对含「工单号 + 状态」列的工单追踪表，保留全部非 [DONE] 行 + 最近 keepRecentBoardRows 条 [DONE] 行；
+ * - 更早的 [DONE] 行按工单 ID 幂等滚存至 MemoryArchive/YYYY/MM/board-archive-YYYY-MM.md，并在表末加 1 行跳转提示。
+ */
+function compactBoardFile(boardFilePath, brainDir, options) {
+  const opts = options || {};
+  const nowMs = opts.nowMs != null ? Number(opts.nowMs) : Date.now();
+  const keepRecentBoardRows = opts.keepRecentBoardRows != null
+    ? Math.max(0, Number(opts.keepRecentBoardRows))
+    : DEFAULT_COMPACT_KEEP_RECENT_BOARD_ROWS;
+  const dryRun = Boolean(opts.dryRun);
+
+  if (!boardFilePath || !fs.existsSync(boardFilePath)) {
+    return { file: boardFilePath, archivedCount: 0, keptCount: 0, archiveFiles: [] };
+  }
+  const raw = fs.readFileSync(boardFilePath, 'utf8');
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+  const lines = raw.replace(/\r\n/g, '\n').split('\n');
+
+  // 查找工单追踪表表头：包含「工单号」与「状态」且紧跟分隔行 | --- |
+  let tableHeaderIdx = -1;
+  for (let i = 0; i < lines.length - 1; i++) {
+    const ln = lines[i].trim();
+    const nextLn = lines[i + 1].trim();
+    if (
+      ln.startsWith('|') &&
+      ln.includes('工单号') &&
+      ln.includes('状态') &&
+      /^\|[\s:|-]+\|$/.test(nextLn)
+    ) {
+      tableHeaderIdx = i;
+      break;
+    }
+  }
+  if (tableHeaderIdx < 0) {
+    return { file: boardFilePath, archivedCount: 0, keptCount: 0, archiveFiles: [] };
+  }
+
+  const headerLine = lines[tableHeaderIdx];
+  const sepLine = lines[tableHeaderIdx + 1];
+  const dataStartIdx = tableHeaderIdx + 2;
+  let dataEndIdx = dataStartIdx;
+  while (dataEndIdx < lines.length && lines[dataEndIdx].trim().startsWith('|')) {
+    dataEndIdx++;
+  }
+
+  const rowRecords = [];
+  for (let i = dataStartIdx; i < dataEndIdx; i++) {
+    const rowText = lines[i];
+    const cells = rowText.split('|').slice(1, -1).map((c) => c.trim());
+    const idRaw = (cells[0] || '').replace(/`/g, '').trim();
+    const statusRaw = cells[1] || '';
+    const isDone = /\[DONE\]/i.test(statusRaw);
+    rowRecords.push({
+      index: i - dataStartIdx,
+      id: idRaw,
+      isDone,
+      rowText,
+      tsMs: parseDateFromTicketIdMs(idRaw),
+    });
+  }
+
+  const doneRows = rowRecords.filter((r) => r.isDone);
+  if (doneRows.length <= keepRecentBoardRows) {
+    return { file: boardFilePath, archivedCount: 0, keptCount: rowRecords.length, archiveFiles: [] };
+  }
+
+  const keepDoneIndices = new Set(doneRows.slice(-keepRecentBoardRows).map((r) => r.index));
+  const keptRows = [];
+  const archivedRows = [];
+  for (const r of rowRecords) {
+    if (!r.isDone || keepDoneIndices.has(r.index)) {
+      keptRows.push(r);
+    } else {
+      archivedRows.push(r);
+    }
+  }
+
+  const buckets = new Map();
+  for (const row of archivedRows) {
+    const ym = getYearMonthParts(Number.isFinite(row.tsMs) ? row.tsMs : nowMs);
+    const key = ym.year + '/' + ym.month;
+    if (!buckets.has(key)) buckets.set(key, { year: ym.year, month: ym.month, items: [] });
+    buckets.get(key).items.push(row);
+  }
+
+  const archiveFiles = [];
+  const latestYm = Array.from(buckets.values()).sort((a, b) => (b.year + b.month).localeCompare(a.year + a.month))[0];
+
+  if (!dryRun) {
+    // 第一步：先按工单 ID 幂等滚存至 MemoryArchive/YYYY/MM/board-archive-YYYY-MM.md
+    for (const bucket of buckets.values()) {
+      const archiveFile = path.join(
+        brainDir,
+        'MemoryArchive',
+        bucket.year,
+        bucket.month,
+        'board-archive-' + bucket.year + '-' + bucket.month + '.md'
+      );
+      archiveFiles.push(archiveFile);
+      atomicStore.atomicUpdateFileSync(archiveFile, (existing, exists) => {
+        const cur = exists && existing
+          ? existing.replace(/\r\n/g, '\n')
+          : (
+            '# 总控板历史工单归档（' + bucket.year + '-' + bucket.month + '）\n\n' +
+            '> 由 `dsh-remote` 零删除滚存归档（按工单号幂等去重）。\n\n' +
+            headerLine + '\n' + sepLine + '\n'
+          );
+        const additions = [];
+        for (const item of bucket.items) {
+          if (item.id) {
+            const dupRe = new RegExp('^\\|\\s*`?' + escapeRegExp(item.id) + '`?\\s*\\|', 'm');
+            if (dupRe.test(cur)) continue;
+          } else if (cur.includes(item.rowText)) {
+            continue;
+          }
+          additions.push(item.rowText);
+        }
+        if (additions.length === 0) return undefined;
+        const prefix = cur.endsWith('\n') ? '' : '\n';
+        return cur + prefix + additions.join('\n') + '\n';
+      });
+    }
+
+    // 第二步：归档落盘成功后原子重写 board.md（保留全部表前/表后结构，表末插入/刷新 1 行跳转提示）
+    const beforeLines = lines.slice(0, dataStartIdx);
+    const afterLines = lines.slice(dataEndIdx);
+    // 清理表后紧邻的旧跳转提示行避免重复
+    let trimPos = 0;
+    while (trimPos < afterLines.length && afterLines[trimPos].trim() === '') trimPos++;
+    if (trimPos < afterLines.length && afterLines[trimPos].trim().startsWith(BOARD_ARCHIVE_FOOTER_PREFIX)) {
+      afterLines.splice(trimPos, 1);
+      if (trimPos < afterLines.length && afterLines[trimPos].trim() === '') {
+        afterLines.splice(trimPos, 1);
+      }
+    }
+    const relArch = '../MemoryArchive/' + latestYm.year + '/' + latestYm.month + '/board-archive-' + latestYm.year + '-' + latestYm.month + '.md';
+    const pointerLine = BOARD_ARCHIVE_FOOTER_PREFIX + ' `' + relArch + '`（零物理删除，保留全部未完单与最近 ' + keepRecentBoardRows + ' 条 `[DONE]`）。';
+
+    const newLines = beforeLines
+      .concat(keptRows.map((r) => r.rowText))
+      .concat(['', pointerLine])
+      .concat(afterLines);
+    const rebuilt = newLines.join('\n');
+    const outContent = eol === '\r\n' ? rebuilt.replace(/\n/g, '\r\n') : rebuilt;
+    atomicStore.atomicWriteFileSync(boardFilePath, outContent, { encoding: 'utf8' });
+  } else {
+    for (const bucket of buckets.values()) {
+      archiveFiles.push(path.join(
+        brainDir,
+        'MemoryArchive',
+        bucket.year,
+        bucket.month,
+        'board-archive-' + bucket.year + '-' + bucket.month + '.md'
+      ));
+    }
+  }
+
+  return {
+    file: boardFilePath,
+    archivedCount: archivedRows.length,
+    keptCount: keptRows.length,
+    archiveFiles,
+  };
+}
+
+/**
+ * 遍历全工作室（中台 SimpleFileBrain + 全部子项目大脑）执行收件箱与总控板 48h 零删除滚存瘦身。
+ * 自动跳过 archive_legacy/ 等子目录。
+ */
+function compactInboxesAndBoards(studioDir, options) {
+  const opts = options || {};
+  const brains = discoverStudioBrains(studioDir);
+  let totalArchivedInboxes = 0;
+  let totalArchivedBoardRows = 0;
+  const details = [];
+
+  for (const brain of brains) {
+    const inboxRoot = path.join(brain.dir, 'Agent_Inbox');
+    if (!fs.existsSync(inboxRoot)) continue;
+    try {
+      const entries = fs.readdirSync(inboxRoot, { withFileTypes: true });
+      for (const ent of entries) {
+        // 仅处理顶层 inbox-*.md 文件，自动忽略 archive_legacy/、receipts/ 等子目录
+        if (!ent.isFile()) continue;
+        if (!/^inbox-.+\.md$/i.test(ent.name)) continue;
+        const fullPath = path.join(inboxRoot, ent.name);
+        try {
+          const r = compactInboxFile(fullPath, brain.dir, opts);
+          if (r.archivedCount > 0) {
+            totalArchivedInboxes += r.archivedCount;
+            details.push({ kind: 'inbox', brain: brain.name, file: ent.name, archivedCount: r.archivedCount });
+          }
+        } catch (e) {}
+      }
+    } catch (e) {}
+
+    const boardFile = path.join(inboxRoot, 'board.md');
+    if (fs.existsSync(boardFile)) {
+      try {
+        const br = compactBoardFile(boardFile, brain.dir, opts);
+        if (br.archivedCount > 0) {
+          totalArchivedBoardRows += br.archivedCount;
+          details.push({ kind: 'board', brain: brain.name, file: 'board.md', archivedCount: br.archivedCount });
+        }
+      } catch (e) {}
+    }
+  }
+
+  return {
+    totalArchived: totalArchivedInboxes + totalArchivedBoardRows,
+    totalArchivedInboxes,
+    totalArchivedBoardRows,
+    brainsChecked: brains.length,
+    details,
+  };
+}
+
+/**
+ * 解析 archive-daily-memory.mjs 标准输出（支持 JSON 结构或普通文本），杜绝原始 JSON 碎片拼入 FlowLogs。
+ */
+function parseCoreArchiveMetrics(stdout) {
+  const raw = String(stdout || '').trim();
+  if (!raw) return { parsed: false, coreNewCount: 0, fallbackText: '无新增改动' };
+  const firstBrace = raw.indexOf('{');
+  const lastBrace = raw.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    try {
+      const obj = JSON.parse(raw.slice(firstBrace, lastBrace + 1));
+      if (obj && typeof obj === 'object') {
+        const writtenCount = Number(obj.writtenCount) || 0;
+        const writtenTicketsCount = Number(obj.writtenTicketsCount) || 0;
+        const writtenMeetingsCount = Number(obj.writtenMeetingsCount) || 0;
+        const tempMaterializedTicketsCount = Number(obj.tempMaterializedTicketsCount) || 0;
+        const coreNewCount = writtenCount + writtenTicketsCount + writtenMeetingsCount + tempMaterializedTicketsCount;
+        return {
+          parsed: true,
+          coreNewCount,
+          writtenCount,
+          writtenTicketsCount,
+          writtenMeetingsCount,
+          tempMaterializedTicketsCount,
+          status: String(obj.status || ''),
+        };
+      }
+    } catch (e) {}
+  }
+  const cleanLines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !/^[{}\[\],"]/.test(l));
+  return {
+    parsed: false,
+    coreNewCount: 0,
+    fallbackText: cleanLines.length ? cleanLines[cleanLines.length - 1].slice(0, 80) : '完成',
+  };
+}
 
 function pad2(n) {
   return n < 10 ? '0' + n : String(n);
@@ -351,6 +813,7 @@ function createMemoryArchiver(opts) {
   const disablePersistence = Boolean(o.disablePersistence && !o.stateFile);
   const flowLogger = o.flowLogger || null;
   const onFlowEvent = typeof o.onFlowEvent === 'function' ? o.onFlowEvent : null;
+  const disableCompactionDefault = Boolean(o.disableCompaction);
 
   function emitArchiveFlowEvent(action, summary) {
     const payload = { ts: nowFn(), scope: '归档', action, summary, project: '' };
@@ -539,6 +1002,22 @@ function createMemoryArchiver(opts) {
           }
           // 同步归档中台 ProjectManager/FlowLogs/流程日志-*.md（零物理删除）
           const coreFlowArchived = archiveCoreFlowLogs(studioDir, targetDate, Boolean(p.dryRun), Boolean(p.full));
+          // 决策 #49：收件箱与总控板 48h 零删除滚存瘦身（默认开启，支持 disableCompaction / noCompact 关闭）
+          const skipCompact = Boolean(disableCompactionDefault || p.disableCompaction || p.noCompact);
+          let compactResult = { totalArchived: 0, totalArchivedInboxes: 0, totalArchivedBoardRows: 0, brainsChecked: 0, details: [] };
+          if (!skipCompact) {
+            try {
+              compactResult = compactInboxesAndBoards(studioDir, {
+                nowMs: nowFn(),
+                retentionHours: p.retentionHours != null ? p.retentionHours : o.retentionHours,
+                keepRecentDone: p.keepRecentDone != null ? p.keepRecentDone : o.keepRecentDone,
+                keepRecentBoardRows: p.keepRecentBoardRows != null ? p.keepRecentBoardRows : o.keepRecentBoardRows,
+                dryRun: Boolean(p.dryRun),
+              });
+            } catch (cmpErr) {
+              log('[mem-archive] compaction non-fatal error: ' + (cmpErr && cmpErr.message));
+            }
+          }
           // 联邦扩展：同步幂等归档全部子项目独立大脑 SimpleFileBrain_<ProjectName>（含 FlowLogs/，零 Token、零物理删除）
           const allBrains = discoverStudioBrains(studioDir);
           const subBrains = allBrains.filter((b) => !b.isCore);
@@ -555,11 +1034,16 @@ function createMemoryArchiver(opts) {
           }
           state.lastOk = true;
           state.lastError = '';
-          const coreSummary = summarizeOutput(outStr);
-          const flowNote = coreFlowArchived > 0 ? (' | 中台流程日志 ' + coreFlowArchived + ' 份') : '';
-          state.lastSummary = (subBrains.length > 0
-            ? (coreSummary + ' | 联邦子大脑 ' + subBrains.length + ' 个（新增 ' + subWrittenTotal + ' 份）')
-            : coreSummary) + flowNote;
+          const coreMetrics = parseCoreArchiveMetrics(outStr);
+          const summarySegments = [
+            '中台新增 ' + coreMetrics.coreNewCount + ' 份',
+            '收件箱/看板滚存瘦身 ' + compactResult.totalArchived + ' 条',
+          ];
+          if (subBrains.length > 0) {
+            summarySegments.push('联邦 ' + subBrains.length + ' 脑新增 ' + subWrittenTotal + ' 份');
+          }
+          summarySegments.push('流程日志 ' + coreFlowArchived + ' 份');
+          state.lastSummary = summarySegments.join(' · ');
           if (!p.dryRun && mode === 'yesterday') {
             state.lastArchivedDate = targetDate;
           } else if (!p.dryRun && !state.lastArchivedDate) {
@@ -576,6 +1060,7 @@ function createMemoryArchiver(opts) {
             reason,
             summary: state.lastSummary,
             coreFlowArchived,
+            compaction: compactResult,
             brainsCount: allBrains.length,
             subprojectBrains: subResults,
             stdout: outStr.slice(0, 4000),
@@ -694,6 +1179,10 @@ module.exports = {
   resolveStudioDirFromInbox,
   discoverStudioBrains,
   archiveSubprojectBrain,
+  compactInboxFile,
+  compactBoardFile,
+  compactInboxesAndBoards,
+  parseCoreArchiveMetrics,
   formatYmd,
   getYesterdayYmd,
   getWeekParts,

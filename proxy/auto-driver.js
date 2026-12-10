@@ -63,27 +63,57 @@ function normalizeDomainPath(p) {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
+function sanitizeExplicitWriteDomain(rawValue) {
+  const cleaned = String(rawValue || '')
+    .trim()
+    .replace(/^[`'"\s]+|[`'"\s]+$/g, '')
+    .toLowerCase();
+  if (!cleaned) return '';
+  return /^[a-z0-9][a-z0-9:_-]{1,79}$/.test(cleaned) ? cleaned : '';
+}
+
 /**
- * 决策 #31：将同项目并发锁从粗粒度「整 cwd 互斥」升级为「正交角色写域互斥」。
- * 同项目内 Dev(code) / Designer(design) / Art(art) / QA(qa) 可真正并发，
- * 同时严格保障同一代码仓 cwd 下同一时刻最多 1 个业务源码写者！
+ * 决策 #31 + 决策 #49：正交角色写域与中台分仓真并发写域解析。
+ * - 若工单元数据显式标注 `write_domain:`（如 `code:ftengine`），经安全清洗后优先采信；
+ * - 中台共享专家按真实仓库职责区分独立写域，消除根 cwd = openGamePrj 上的伪碰撞：
+ *     FTEngineMaster -> code:ftengine
+ *     ToolsDev       -> code:tools
+ *     AssetDev       -> assets:sharedassets
+ *     WorldWriter    -> lore:worldlore
+ *     PM / PM_Ops    -> pm:<brain>
+ * - 子项目与游戏仓仍按同仓 `code:<projectCwd>` 严格互斥，绝不放松单仓防冲突红线！
  */
-function resolveRoleWriteDomain(roleId, cwd, brainDir, studioRoot) {
+function resolveRoleWriteDomain(roleId, cwd, brainDir, studioRoot, ticket) {
+  let effectiveBrainDir = brainDir;
+  let effectiveTicket = ticket;
+  if (brainDir && typeof brainDir === 'object') {
+    effectiveTicket = brainDir;
+    effectiveBrainDir = '';
+  } else if (studioRoot && typeof studioRoot === 'object') {
+    effectiveTicket = studioRoot;
+  }
+
+  const explicitDomain = sanitizeExplicitWriteDomain(
+    effectiveTicket && (effectiveTicket.write_domain || effectiveTicket.writeDomain)
+  );
+  if (explicitDomain) return explicitDomain;
+
   const rid = String(roleId || '').trim();
   const cwdKey = normalizeDomainPath(cwd);
-  const brainKey = normalizeDomainPath(brainDir || cwd);
-  const studioKey = normalizeDomainPath(studioRoot || (brainDir ? path.dirname(path.resolve(brainDir)) : cwd));
+  const brainKey = normalizeDomainPath(effectiveBrainDir || cwd);
 
   if (/^(?:PM|PM_Ops(?:_|$))/i.test(rid)) return 'pm:' + brainKey;
   if (/^(?:Designer(?:_|$)|GameDesigner$|GD(?:_|$))/i.test(rid)) return 'design:' + brainKey;
   if (/^(?:Art(?:_|$)|ArtDirector$)/i.test(rid)) return 'art:' + brainKey;
   if (/^QA(?:_|$)/i.test(rid)) return 'qa:' + brainKey;
-  if (/^WorldWriter$/i.test(rid)) return 'lore:' + brainKey;
-  if (/^AssetDev$/i.test(rid)) return 'assets:' + studioKey;
-  if (/^(?:Dev(?:_|$)|FeiTuGame|FeiTuTeam|FeiTuFortress|FeiTuCart|FTEngineMaster$|ToolsDev$)/i.test(rid)) {
+  if (/^WorldWriter$/i.test(rid)) return 'lore:worldlore';
+  if (/^AssetDev$/i.test(rid)) return 'assets:sharedassets';
+  if (/^FTEngineMaster$/i.test(rid)) return 'code:ftengine';
+  if (/^ToolsDev$/i.test(rid)) return 'code:tools';
+  if (/^(?:Dev(?:_|$)|FeiTuGame|FeiTuTeam|FeiTuFortress|FeiTuCart)/i.test(rid)) {
     return 'code:' + cwdKey;
   }
-  // 未知角色采取保守策略，归入 code 域防止双写代码仓
+  // 未知角色采取保守策略，归入 code:<cwd> 域防止同仓双写
   return 'code:' + cwdKey;
 }
 
@@ -846,7 +876,7 @@ function createAutoDriver(deps) {
     return inboxDir ? bus.resolveStudioRootFromCoreInbox(inboxDir) : rootDir;
   }
 
-  function dispatchNow(roleId, prompt, kind, ticketId) {
+  function dispatchNow(roleId, prompt, kind, ticketId, ticketObj) {
     const res = dispatchRolePrompt({ roleId, prompt, ticketId: ticketId || '' });
     state.counters.totalDispatches = (state.counters.totalDispatches || 0) + 1;
     state.counters.round = (state.counters.round || 0) + 1;
@@ -859,7 +889,7 @@ function createAutoDriver(deps) {
     } else if (kind === 'pm_review' || kind === 'pm_final') {
       state.counters.pmReviewDispatches = (state.counters.pmReviewDispatches || 0) + 1;
     }
-    const writeDomain = resolveRoleWriteDomain(roleId, res.cwd || '', getBrainDirForDomain(), getStudioRootForDomain());
+    const writeDomain = resolveRoleWriteDomain(roleId, res.cwd || '', getBrainDirForDomain(), getStudioRootForDomain(), ticketObj);
     state.activeDispatches.push({
       sessionId: res.sessionId,
       roleId,
@@ -1050,7 +1080,7 @@ function createAutoDriver(deps) {
           return false;
         }
         const roleCwd = projMap.get(roleId).cwd || '';
-        const domain = resolveRoleWriteDomain(roleId, roleCwd, curBrainDir, curStudioRoot);
+        const domain = resolveRoleWriteDomain(roleId, roleCwd, curBrainDir, curStudioRoot, t);
         if (domain && activeWriteDomains.has(domain)) return false;
         return true;
       });
@@ -1065,11 +1095,11 @@ function createAutoDriver(deps) {
         const roleId = picked.to || picked.inboxRole;
         if (activeRoles.has(roleId)) continue;
         const roleCwd = projMap.get(roleId).cwd || '';
-        const domain = resolveRoleWriteDomain(roleId, roleCwd, curBrainDir, curStudioRoot);
+        const domain = resolveRoleWriteDomain(roleId, roleCwd, curBrainDir, curStudioRoot, picked);
         if (domain && activeWriteDomains.has(domain)) continue;
         const rMeta = retryMetaMap[picked.id] || null;
         try {
-          dispatchNow(roleId, buildWorkerBoundedPrompt(picked, rMeta), 'worker', picked.id);
+          dispatchNow(roleId, buildWorkerBoundedPrompt(picked, rMeta), 'worker', picked.id, picked);
           activeRoles.add(roleId);
           if (domain) activeWriteDomains.add(domain);
           dispatchedThisTick++;

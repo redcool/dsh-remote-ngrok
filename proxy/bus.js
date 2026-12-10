@@ -112,6 +112,7 @@ function parseInboxMarkdown(mdText, inboxRole, filePath) {
         score: null,
         reply: '',
         review_swot: '',
+        write_domain: '',
         inboxRole: inboxRole || '',
         file: filePath || '',
         headerLineIndex: i,
