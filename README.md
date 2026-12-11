@@ -1,8 +1,8 @@
-# dsh-remote — DSH 远程访问工具集（独立可复用模块）
+# dsh-remote — DSH 远程访问与 Antigravity Web 总控网关（`v0.0.6.5`）
 
-> 通过 ngrok 让**手机/任意浏览器**访问本机 DSH web 的完整方案：**一键启动脚本 + 反向代理源码 + 完整手册**。
+> 通过 ngrok 让**手机/任意浏览器**访问本机 DSH Web（`:3080`）与 **Antigravity Web 总控台（`/ag`、`/hub`，`:3200`）**的完整方案：**一键启动脚本 + 反向代理 + FT 联邦多项目有界自治引擎 + 记忆系统 v2.1 + 完整手册**（全套 96 条零依赖单测全绿）。
 > 可独立提交 git 仓库，作为子模块/子目录被其他项目引用。
-> 适用场景：iOS 16.4 等旧浏览器、中国大陆网络环境（Tailscale/ngrok OAuth 等不可用）。
+> 适用场景：iOS 16.4 等旧浏览器（前端严格 ES5 兼容）、中国大陆网络环境（Tailscale/ngrok OAuth 等不可用）。
 
 ## 1. 架构总览
 
@@ -285,3 +285,50 @@ curl.exe -s -b $env:TEMP\c.txt -H "Origin: https://<ngrok-url>" -w "`n%{http_cod
 3. 无痕窗口走完整链路（§7 验证命令 + 下面完整链路）：登录 proxy → `GET /`（302 换票）→ `/?token=`（303+Set-Cookie）→ `GET /` **200 且含 polyfill**。
 4. 手机实测一遍；若出现「需要 dsh web 授权」→ 查 §8 对应行；若 401 文案/换票参数已变 → 对照 §13.2 表改 `server.js` 对应处。
 5. 把新基线版本与改动补进 §13.1 与 §12 变更记录。
+
+---
+
+## 14. Antigravity Web 总控台（`/ag` & `/hub`）与 FT 联邦自治引擎（`v0.0.6.5` 基线）
+
+自 `v0.0.4.0` 起，`proxy/server.js` 在保留全部 DSH 反向代理能力的基础上，内置完整的 **Antigravity（`agy`）Web 控制台与多项目有界自治引擎**（共享 Cookie 鉴权，零新增第三方 npm 依赖，前端严格 ES5 兼容 iOS 16.4 Safari）。
+
+### 14.1 核心模块一览（`proxy/`）
+
+| 文件 | 职责 |
+|---|---|
+| `proxy/antigravity.js` | `/ag` & `/hub` HTTP/SSE 主适配层、FT 联邦工作室发现（中台 `SimpleFileBrain/` + 项目内嵌 `<Project>/SimpleFileBrain/`）、会话状态机、文件树与持久化已读水位（`ag_read_state.json`） |
+| `proxy/antigravity.html` + `proxy/web/antigravity.{css,js}` | 外置精简骨架（`<350` 行）+ 100% ES5 前端：3-Tab 左侧栏（项目/工作室/直达）、`112px` 精简折叠栏、左下角 Gemini 账号与实时额度卡片、消息底栏快捷复制/工单折叠、双层滑动窗口、右侧 Q&A 刻度轨、传图与文件停靠栏 |
+| `proxy/agy-account.js` | **(`v0.0.6.4`)** 官方 `agy` CLI 账号与实时额度服务：`agy login --status`、`agy usage --json`（60s 缓存 + `?refresh=1` + 异常优雅降级零 500）、`agy login --no-browser`（单例防并发 `409` + 5min 超时 + `shutdown()` 清理）与 `agy logout`，内置日志脱敏 |
+| `proxy/auto-driver.js` + `proxy/auto-driver-cli.mjs` | 多项目并行槽位有界自治调度器（中台默认分仓写域 `FTEngineMaster→code:ftengine` / `ToolsDev→code:tools` / `AssetDev→assets:sharedassets` / `WorldWriter→lore:worldlore`，支持工单 `write_domain:` 覆盖；同子项目同仓仍严格互斥）、中台/子项目停机自动上报（Step 6C `P-UP-CORE-*` / `R-UP-*`） |
+| `proxy/retry-policy.js` | **(`v0.0.6.4`)** 有界自动重试与根因分类：瞬时故障支持 `15s→30s→60s` 递增退避与 3 次同因放弃；429 / `RESOURCE_EXHAUSTED` / `Individual quota reached` / `quota exceeded` 归类为 `QUOTA_EXHAUSTED`（`retryable: false`），保留 `Resets in ...` 提示并在**第 1 次失败即触发 `FUSE_TRIPPED` 秒停（0 无效重试）** |
+| `proxy/atomic-file-store.js` + `proxy/post-receipt.mjs` | 按路径串行写队列 + `.tmp` 原子替换（Windows `EPERM/EBUSY/EACCES` 6 次退避重试）；`post-receipt.mjs` 原子投递工单回执并默认轻量唤醒（支持 `--no-wake` / `DSH_NO_WAKE=1`） |
+| `proxy/idle-inbox-watcher.js` | 空闲态收件箱哨兵（方案 A）：30s 轮询 `P0`/`P1` 未处理单，单 ID 幂等唤醒、目标忙碌零打断转空闲补醒、`auto-driver` 运行态让位 |
+| `proxy/flow-logger.js` | 每日零 Token 单行流程运行日志（`FlowLogs/流程日志-YYYY-MM-DD.md`，子项目双写），支持 `GET /ag/api/flow-log/today` 只读查询 |
+| `proxy/memory-archive.js` | **(`v0.0.6.3` → `v0.0.6.5`)** 每日 00:05 / 停机零 Token 联邦记忆归档、48h 收件箱与 `board.md` 零删除滚存瘦身、派生摘要防套娃过滤，以及归档后**自动链式触发 `summarize-memory.mjs --scope all`** 刷新日/周/月摘要与 `_ACTIVE_MEMORY_VIEW.md`（故障静默降级） |
+
+### 14.2 关键新增 API 与 CLI 速查（`v0.0.6.0` ~ `v0.0.6.5`）
+
+- **账号与实时额度（`v0.0.6.4` · 均受 Cookie 鉴权保护）**：
+  - `GET /ag/api/account/status[?refresh=1]`：读取 `agy login --status` 与 `agy usage --json`（含 `Gemini Models` / `Claude and GPT models` 的 `5h` & `weekly` 百分比与重置倒计时）
+  - `POST /ag/api/account/login/start` / `POST /ag/api/account/login/code` / `POST /ag/api/account/login/cancel` / `POST /ag/api/account/logout`：无浏览器 3 步 OAuth 远程登录/切号与安全退出
+- **记忆系统 v2.1 与流程日志（`v0.0.6.1` ~ `v0.0.6.5`）**：
+  - `POST /ag/api/memory/refresh-view`：按需 0 Token 重算滑动视图与日/周/月摘要，接受 `{ scope: "daily|weekly|monthly|view|all", date: "YYYY-MM-DD", week: "YYYY-MM_Wx", month: "YYYY-MM", project: "all|<Prj>", dryRun }`（非法入参返回 `400`）
+  - `GET /ag/api/memory/status` / `POST /ag/api/memory/archive` / `POST /ag/api/memory/remind-weekly`
+  - `GET /ag/api/flow-log/today[?date=YYYY-MM-DD&project=<Prj>]`
+  - Web AG「🧠 按身份找回记忆」（`recoveryPrompt`）已统一引导中台与子项目 Agent 优先阅读 `<brain>/MemoryArchive/_ACTIVE_MEMORY_VIEW.md`
+- **自治驱动器 CLI（`proxy/auto-driver-cli.mjs`）**：
+  ```powershell
+  node proxy/auto-driver-cli.mjs status [--project <Prj>]
+  node proxy/auto-driver-cli.mjs start --mission "..." [--project <Prj>] [--initiator PM|PM_Ops|HUMAN] [--review-role PM_Ops|PM] [--mode auto|day|night] [--priority ALL|P0_ONLY|P0_P1] [--tickets T-1,T-2] [--roles R1,R2] [--max-total 8] [--max-retry 2] [--max-conc 2]
+  node proxy/auto-driver-cli.mjs add --run <runId> --tickets T-3,T-4 [--project <Prj>]
+  node proxy/auto-driver-cli.mjs signal --run <runId> --status GOAL_SATISFIED|REDLINE_STOP [--summary "..."] [--project <Prj>]
+  node proxy/auto-driver-cli.mjs stop [--reason "..."] [--project <Prj>]
+  ```
+- **优雅空闲重载**：向 `tmp/reload-proxy.flag` 写入 JSON 或文本即可安排 `3200` 等待全部会话自然 `idle` 后安全退出由看门狗拉起（严禁在并发自治驱动运行中强杀 `3200`）。
+
+### 14.3 全量自动化验证（96/96 PASS）
+
+```powershell
+# 运行 proxy 下全部零依赖单元测试（覆盖代理、Brotli、Web AG、账号与 OAuth、429 秒停、原子写、哨兵、FlowLogs、48h 瘦身与记忆 v2.1）
+node --test proxy\*.test.cjs
+```
