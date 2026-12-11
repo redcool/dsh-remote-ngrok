@@ -67,6 +67,20 @@
         <div id="roleQuickList"></div>
       </div>
     </div>
+    <div class="drawer-account" id="drawerAccount">
+      <div class="acct-card" id="acctCardBtn" role="button" tabindex="0" title="点击查看全模型实时额度、登录或切换账号">
+        <div class="acct-top-row">
+          <span class="acct-avatar" id="acctAvatar">G</span>
+          <div class="acct-info"><div class="acct-name" id="acctName">检测账号中...</div><div class="acct-sub" id="acctSub">Gemini 实时额度</div></div>
+          <button class="acct-refresh-btn" id="btnRefreshAccount" type="button" title="刷新账号与实时额度">↻</button>
+        </div>
+        <div class="acct-collapsed-pct" id="acctCollapsedPct" title="Gemini 剩余额度">--%</div>
+        <div class="acct-mini-bars" id="acctMiniBars">
+          <div class="acct-mini-row"><span class="acct-mini-lbl">5h</span><span class="acct-bar-track"><span class="acct-bar-fill" id="acctBar5h" style="width:0%"></span></span><span class="acct-mini-val" id="acctPct5h">--%</span></div>
+          <div class="acct-mini-row"><span class="acct-mini-lbl">周</span><span class="acct-bar-track"><span class="acct-bar-fill" id="acctBarWk" style="width:0%"></span></span><span class="acct-mini-val" id="acctPctWk">--%</span></div>
+        </div>
+      </div>
+    </div>
     <div class="drawer-resizer" id="drawerResizer" title="拖动调节左侧栏宽度"></div>
   </aside>
 
@@ -284,6 +298,34 @@
           <button class="btn sm" id="btnToggleDoc" type="button">展开/收起文档</button>
         </div>
         <pre class="doc-preview" id="handoffDocPreview"></pre>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-mask center-modal" id="accountMask">
+    <div class="modal acct-modal">
+      <div class="modal-head">
+        <strong>👤 账号与实时额度</strong>
+        <div style="display:flex;gap:6px"><button class="btn sm" id="btnRefreshAccountModal" type="button">↻ 刷新</button><button class="btn sm" id="btnCloseAccount" type="button">关闭</button></div>
+      </div>
+      <div class="modal-body">
+        <div class="acct-modal-summary" id="acctModalSummary">正在读取官方 agy 账号与实时额度...</div>
+        <div class="acct-quota-groups" id="acctQuotaGroups"></div>
+        <div class="modal-actions" id="acctMainActions"><button class="btn primary" id="btnStartOAuth" type="button">🔑 登录 / 切换账号</button><button class="btn danger" id="btnAskLogout" type="button">退出登录</button></div>
+        <div class="acct-confirm-box" id="acctLogoutConfirm" style="display:none">
+          <div class="acct-confirm-text">确认退出当前 agy 账号并清除已保存登录态？</div>
+          <div class="acct-confirm-btns"><button class="btn sm danger" id="btnConfirmLogout" type="button">确认退出</button><button class="btn sm" id="btnCancelLogout" type="button">取消</button></div>
+        </div>
+        <div class="acct-oauth-box" id="acctOAuthBox" style="display:none">
+          <div class="acct-oauth-step"><strong>步骤 1</strong>：点击下方链接在新标签页完成 Google 授权（支持手机与 PC 远程切号）</div>
+          <div class="acct-oauth-link-row"><a class="btn sm primary" id="acctOAuthLink" href="#" target="_blank" rel="noopener noreferrer">打开 Google 登录页</a><button class="btn sm" id="btnCopyOAuthUrl" type="button">复制链接</button></div>
+          <div class="acct-oauth-url" id="acctOAuthUrlText"></div>
+          <div class="acct-oauth-step"><strong>步骤 2</strong>：复制 Google 页面显示的授权码粘贴到下方</div>
+          <input class="modal-input" id="acctOAuthCode" type="text" autocomplete="off" spellcheck="false" placeholder="粘贴授权码...">
+          <div class="acct-oauth-step"><strong>步骤 3</strong>：提交授权码完成登录</div>
+          <div class="modal-actions"><button class="btn primary" id="btnSubmitOAuthCode" type="button">提交完成登录</button><button class="btn" id="btnCancelOAuth" type="button">取消</button></div>
+          <div class="acct-oauth-status" id="acctOAuthStatus"></div>
+        </div>
       </div>
     </div>
   </div>

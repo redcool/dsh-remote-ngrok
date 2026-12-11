@@ -8,6 +8,14 @@ function cleanErrorDetail(rawText) {
   return s.length > 180 ? (s.slice(0, 180) + '…') : s;
 }
 
+function extractQuotaResetHint(rawText) {
+  const s = String(rawText || '').replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  const m = /(?:resets?\s+in|refresh(?:es)?\s+in|retry\s+after)\s+([0-9a-zA-Z\s:,.-]{1,42}?)(?=[.;)\]]|$)/i.exec(s);
+  if (m) return m[0].trim();
+  return '';
+}
+
 /**
  * 归类 Agent 执行失败的根因码，区分「不可自愈硬错误（不重试）」与「可恢复瞬态错误（允许递增退避重试）」。
  */
@@ -25,7 +33,24 @@ function classifyFailureReason(errorText, opts) {
     };
   }
 
-  if (/(?:\b401\b|\b403\b|unauthori|forbidden|invalid api key|api key.*invalid|not logged in|login required|authentication failed|insufficient_quota|quota exceeded|credit balance|billing|payment required)/i.test(low)) {
+  const isQuotaExhausted =
+    /(?:individual\s+quota\s+reached|quota\s+exceeded|insufficient_quota|quota_exhausted|quota\s+reached|quota\s+limit\s+reached|weekly\s+limit\s+reached|five.?hour\s+limit|5.?hour\s+limit|out\s+of\s+quota)/i.test(low) ||
+    (/resource_exhausted/i.test(low) && /(?:quota|\b429\b|resets?\s+in|limit|exhausted)/i.test(low)) ||
+    (/\b429\b/.test(low) && /(?:quota|resource_exhausted|resets?\s+in)/i.test(low));
+
+  if (isQuotaExhausted) {
+    const resetHint = extractQuotaResetHint(errorText);
+    return {
+      code: 'QUOTA_EXHAUSTED',
+      label: '模型额度已耗尽 (429)',
+      retryable: false,
+      quotaExhausted: true,
+      resetHint,
+      detail: detail || '模型账号额度已耗尽 (429 RESOURCE_EXHAUSTED)',
+    };
+  }
+
+  if (/(?:\b401\b|\b403\b|unauthori|forbidden|invalid api key|api key.*invalid|not logged in|login required|authentication failed|credit balance|billing|payment required)/i.test(low)) {
     return {
       code: 'AUTH_OR_QUOTA',
       label: '认证失败或额度不足',
@@ -106,9 +131,11 @@ function evaluateRetryDecision(prevFailures, classification, policy) {
   history.push(entry);
 
   if (!classification.retryable) {
+    const isQuota = classification.code === 'QUOTA_EXHAUSTED' || Boolean(classification.quotaExhausted);
+    const resetPart = classification.resetHint ? ('（' + classification.resetHint + '）') : '';
     return {
       shouldRetry: false,
-      giveUpKind: 'NON_RETRYABLE',
+      giveUpKind: isQuota ? 'QUOTA_EXHAUSTED' : 'NON_RETRYABLE',
       retryAttempt: 0,
       maxRetries,
       delayMs: 0,
@@ -116,7 +143,9 @@ function evaluateRetryDecision(prevFailures, classification, policy) {
       allSameReason: false,
       classification,
       history,
-      summary: '检测到不可自动恢复的错误（' + classification.label + '：' + classification.detail + '），已停止重试，请人工处理后继续。',
+      summary: isQuota
+        ? ('检测到模型额度已耗尽（' + classification.label + resetPart + '：' + classification.detail + '），已第 1 次立即熔断秒停（0 无效重试），请在 Web AG 左下角切换账号或等待重置后一键续跑。')
+        : ('检测到不可自动恢复的错误（' + classification.label + '：' + classification.detail + '），已停止重试，请人工处理后继续。'),
     };
   }
 
@@ -188,6 +217,7 @@ function buildRetryResumePrompt(opts) {
 module.exports = {
   DEFAULT_MAX_RETRIES,
   DEFAULT_RETRY_DELAYS_MS,
+  extractQuotaResetHint,
   classifyFailureReason,
   evaluateRetryDecision,
   buildRetryResumePrompt,

@@ -856,7 +856,25 @@ function createAutoDriver(deps) {
         const revRole = item.roleId || getActiveReviewRoleId();
         if (sessError) {
           state.counters.consecutiveFailures = (state.counters.consecutiveFailures || 0) + 1;
-          appendAudit('PM_ERROR', { role: revRole, durationMs, status: 'ERROR' });
+          const rawPmErr = extractSessionFailureDetail(sess);
+          const pmCls = retryPolicy.classifyFailureReason(rawPmErr, { incomplete: false });
+          appendAudit('PM_ERROR', { role: revRole, durationMs, status: 'ERROR', reasonCode: pmCls.code, reason: pmCls.detail });
+          if (pmCls.code === 'QUOTA_EXHAUSTED' || pmCls.quotaExhausted) {
+            const pmDecision = retryPolicy.evaluateRetryDecision([], pmCls, { maxRetries: 0, now: nowFn() });
+            appendAudit('WORKER_RETRY_EXHAUSTED', {
+              role: revRole,
+              ticketId: item.ticketId || 'PM_REVIEW',
+              giveUpKind: 'QUOTA_EXHAUSTED',
+              reasonCode: pmCls.code,
+              reasonLabel: pmCls.label,
+              sameReasonCount: 1,
+              summary: pmDecision.summary,
+            });
+            pendingFatalStop = {
+              reason: '角色 ' + revRole + ' ' + pmDecision.summary,
+              notice: '⚠️ 角色 ' + revRole + '：' + pmDecision.summary,
+            };
+          }
         } else {
           state.counters.consecutiveFailures = 0;
           appendAudit('PM_DONE', { role: revRole, durationMs, status: 'IDLE' });

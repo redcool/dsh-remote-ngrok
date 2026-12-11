@@ -426,6 +426,11 @@ details.sec-group summary::-webkit-details-marker{display:none}
   .drawer.collapsed .ws-sess-row{padding:6px 5px;gap:4px}
   .drawer.collapsed .ws-sess-title{font-size:11.5px}
   .drawer.collapsed .role-badge-run{padding:1px 3px;font-size:10px}
+  .drawer.collapsed .drawer-account{padding:6px 5px}
+  .drawer.collapsed .acct-card{padding:7px 4px;align-items:center}
+  .drawer.collapsed .acct-top-row{justify-content:center}
+  .drawer.collapsed .acct-info,.drawer.collapsed .acct-refresh-btn,.drawer.collapsed .acct-mini-bars{display:none!important}
+  .drawer.collapsed .acct-collapsed-pct{display:inline-flex}
   .drawer-resizer{display:block;position:absolute;top:0;bottom:0;right:-4px;width:8px;cursor:col-resize;z-index:25}
   .drawer-resizer:hover,.drawer-resizer.dragging{background:rgba(75,119,245,.48)}
   #btnMenu,#btnCloseDrawer{display:none!important}
@@ -449,3 +454,64 @@ details.sec-group summary::-webkit-details-marker{display:none}
   .modal-mask.open .modal{max-width:none;max-height:none;height:100%;border:0;border-radius:0;padding-bottom:10px;background:#131823}
   .doc-preview{max-height:none;flex:1}
 }
+
+/* ===== 左下角账号信息与 Gemini 实时额度面板（v0.0.6.4 · 决策 #51） ===== */
+.drawer-account{flex:0 0 auto;border-top:1px solid #222b3f;padding:8px 9px calc(8px + env(safe-area-inset-bottom));background:#111623}
+.acct-card{display:flex;flex-direction:column;gap:6px;padding:8px 9px;border-radius:10px;background:#171e2e;border:1px solid #27334c;cursor:pointer;transition:border-color .14s ease,background .14s ease;min-width:0;max-width:100%;box-sizing:border-box}
+.acct-card:hover{border-color:#4468b8;background:#1b2438}
+.acct-card.warn{border-color:#a16207}
+.acct-card.danger{border-color:#b91c1c}
+.acct-top-row{display:flex;align-items:center;gap:7px;min-width:0}
+.acct-avatar{width:26px;height:26px;border-radius:50%;background:linear-gradient(135deg,#3b82f6,#6366f1);color:#fff;font-size:12px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;text-transform:uppercase}
+.acct-avatar.signed-out{background:#334155;color:#cbd5e1}
+.acct-info{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+.acct-name{font-size:12px;font-weight:600;color:#eef3ff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.acct-sub{font-size:10.5px;color:#8a9ab8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.acct-refresh-btn{flex:0 0 auto;width:24px;height:24px;border-radius:7px;border:1px solid #2a3650;background:#121826;color:#9bb3d8;font-size:12px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;padding:0}
+.acct-refresh-btn:hover{color:#fff;border-color:#4b77f5;background:#1d2842}
+.acct-refresh-btn.loading{opacity:.55;pointer-events:none}
+.acct-collapsed-pct{display:none;margin-top:2px;padding:1px 6px;border-radius:99px;font-size:10.5px;font-weight:600;font-family:ui-monospace,Menlo,monospace;background:#122b22;color:#5ce0a0;border:1px solid #1f5440;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.acct-collapsed-pct.warn{background:#3a270c;color:#fbbf24;border-color:#854d0e}
+.acct-collapsed-pct.danger{background:#3d1519;color:#fca5a5;border-color:#991b1b}
+.acct-collapsed-pct.muted{background:#1b2234;color:#8a9ab8;border-color:#2b364f}
+.acct-mini-bars{display:flex;flex-direction:column;gap:4px;min-width:0}
+.acct-mini-row{display:flex;align-items:center;gap:6px;min-width:0}
+.acct-mini-lbl{width:16px;font-size:10px;color:#8a9ab8;flex:0 0 auto}
+.acct-bar-track{flex:1;min-width:0;height:5px;border-radius:99px;background:#0c111d;overflow:hidden;border:1px solid #222d44}
+.acct-bar-fill{display:block;height:100%;border-radius:99px;background:#34d399;transition:width .25s ease}
+.acct-bar-fill.warn{background:#f59e0b}
+.acct-bar-fill.danger{background:#ef4444}
+.acct-mini-val{width:30px;text-align:right;font-size:10.5px;font-family:ui-monospace,Menlo,monospace;color:#cbd6ea;flex:0 0 auto}
+.acct-mini-val.warn{color:#fbbf24}
+.acct-mini-val.danger{color:#f87171;font-weight:700}
+
+/* 账号与额度弹窗 */
+.acct-modal-summary{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:11px;background:#101521;border:1px solid #253048;min-width:0}
+.acct-modal-meta{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+.acct-modal-email{font-size:13.5px;font-weight:600;color:#f8fafc;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.acct-modal-provider{font-size:11.5px;color:#94a3b8}
+.acct-status-pill{font-size:11px;padding:2px 8px;border-radius:99px;flex:0 0 auto;background:#122b22;color:#5ce0a0;border:1px solid #1f5440}
+.acct-status-pill.signed-out{background:#3d1519;color:#fca5a5;border-color:#991b1b}
+.acct-quota-groups{display:flex;flex-direction:column;gap:9px}
+.acct-quota-group{background:#101521;border:1px solid #24304a;border-radius:11px;padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+.acct-quota-group-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.acct-quota-group-title{font-size:13px;font-weight:600;color:#eef3ff}
+.acct-quota-group-desc{font-size:11px;color:#7f90ae;line-height:1.4}
+.acct-quota-row{display:flex;flex-direction:column;gap:4px}
+.acct-quota-row-top{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px}
+.acct-quota-row-name{color:#d3def3}
+.acct-quota-row-pct{font-family:ui-monospace,Menlo,monospace;font-weight:600;color:#5ce0a0}
+.acct-quota-row-pct.warn{color:#fbbf24}
+.acct-quota-row-pct.danger{color:#f87171}
+.acct-quota-bar-lg{flex:0 0 auto;width:100%;height:7px}
+.acct-quota-reset{font-size:11px;color:#8092b3}
+.acct-confirm-box{background:#2b161b;border:1px solid #7f2936;border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+.acct-confirm-text{font-size:12.5px;color:#fecaca}
+.acct-confirm-btns{display:flex;gap:8px;justify-content:flex-end}
+.acct-oauth-box{background:#101624;border:1px solid #2b3f66;border-radius:11px;padding:11px 12px;display:flex;flex-direction:column;gap:8px}
+.acct-oauth-step{font-size:12px;color:#cbd6ea;line-height:1.45}
+.acct-oauth-link-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.acct-oauth-url{font-family:ui-monospace,Menlo,monospace;font-size:11px;color:#8bb4ff;background:#0b101b;border:1px solid #222e47;border-radius:8px;padding:6px 8px;word-break:break-all;max-height:64px;overflow-y:auto}
+.acct-oauth-status{font-size:12px;color:#93c5fd;min-height:16px;word-break:break-word}
+.acct-oauth-status.err{color:#fca5a5}
+.acct-oauth-status.ok{color:#6ee7b7}

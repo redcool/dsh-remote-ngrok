@@ -16,6 +16,7 @@ const retryPolicy = require('./retry-policy');
 const atomicStore = require('./atomic-file-store');
 const idleWatcherMod = require('./idle-inbox-watcher');
 const flowLoggerMod = require('./flow-logger');
+const agyAccountMod = require('./agy-account');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const CONFIG_FILE = path.join(ROOT_DIR, 'config.json');
@@ -3436,6 +3437,20 @@ function createAntigravityAdapter(options) {
     log,
   });
 
+  const agyAccount = agyAccountMod.createAgyAccountService({
+    agyBin: resolveAgyBin(),
+    execFileFn: opts.accountExecFileFn || opts.execFileFn,
+    spawnFn: opts.accountSpawnFn || opts.spawnFn,
+    buildEnvFn: buildCleanAgyEnv,
+    nowFn: opts.nowFn,
+    cacheTtlMs: opts.accountCacheTtlMs,
+    cmdTimeoutMs: opts.accountCmdTimeoutMs,
+    loginUrlWaitMs: opts.accountLoginUrlWaitMs,
+    loginCodeWaitMs: opts.accountLoginCodeWaitMs,
+    loginTimeoutMs: opts.accountLoginTimeoutMs,
+    log,
+  });
+
   const memoryArchiver = memoryArchiveMod.createMemoryArchiver({
     getInboxDir,
     studioDir: opts.memoryStudioDir,
@@ -4458,6 +4473,43 @@ function createAntigravityAdapter(options) {
         return true;
       }
 
+      if (p === '/ag/api/account/status' && req.method === 'GET') {
+        res.__tag = 'ag-api';
+        const forceRefresh = u.searchParams.get('refresh') === '1' || u.searchParams.get('refresh') === 'true';
+        const accStatus = await agyAccount.getStatus({ refresh: forceRefresh });
+        sendJson(res, 200, accStatus);
+        return true;
+      }
+
+      if (p === '/ag/api/account/login/start' && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const startRes = await agyAccount.startLogin();
+        sendJson(res, startRes.ok ? 200 : (startRes.statusCode || 500), startRes);
+        return true;
+      }
+
+      if (p === '/ag/api/account/login/code' && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const body = await readJsonBody(req);
+        const codeRes = await agyAccount.submitLoginCode(body || {});
+        sendJson(res, codeRes.ok ? 200 : (codeRes.statusCode || 400), codeRes);
+        return true;
+      }
+
+      if (p === '/ag/api/account/login/cancel' && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const cancelRes = agyAccount.cancelLogin();
+        sendJson(res, 200, cancelRes);
+        return true;
+      }
+
+      if (p === '/ag/api/account/logout' && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const logoutRes = await agyAccount.logout();
+        sendJson(res, logoutRes.ok ? 200 : (logoutRes.statusCode || 500), logoutRes);
+        return true;
+      }
+
       const roleNotifyMatch = /^\/ag\/api\/roles\/([A-Za-z0-9_-]+)\/notify$/.exec(p);
       if (roleNotifyMatch && req.method === 'POST') {
         res.__tag = 'ag-api';
@@ -5474,6 +5526,7 @@ function createAntigravityAdapter(options) {
   }
 
   function shutdown() {
+    agyAccount.shutdown();
     idleInboxWatcher.shutdown();
     autoDriver.shutdown();
     for (const t of upwardWakeTimers) {
@@ -5508,6 +5561,7 @@ function createAntigravityAdapter(options) {
       discoverFederatedStudios,
       idleInboxWatcher,
       flowLogger,
+      agyAccount,
       handleCoreDriverStop,
       handleSubprojectDriverStop,
       getReadStatePayload,
