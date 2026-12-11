@@ -611,6 +611,19 @@ function sha256Buffer(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
+const DERIVED_MEMORY_DIRS = new Set(['daily_summary', 'weekly_summary']);
+
+function isDerivedMemoryArtifactName(fileName) {
+  const base = path.basename(String(fileName || ''));
+  if (!base) return false;
+  if (base === '_ACTIVE_MEMORY_VIEW.md') return true;
+  if (/^MONTHLY-SUMMARY(?:_[\d-]+)?\.md$/i.test(base)) return true;
+  if (/^日摘要_\d{4}-\d{2}-\d{2}\.md$/i.test(base)) return true;
+  if (/^_StudioSummary_\d{4}-\d{2}_W\d+\.md$/i.test(base)) return true;
+  if (/^.+_摘要_\d{4}-\d{2}-\d{2}\.md$/i.test(base)) return true;
+  return false;
+}
+
 function findLatestArchivedHash(archiveRoot, agentFolder, prefixName) {
   let bestDate = '';
   let bestHash = '';
@@ -621,8 +634,10 @@ function findLatestArchivedHash(archiveRoot, agentFolder, prefixName) {
     for (const ent of ents) {
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) {
+        if (DERIVED_MEMORY_DIRS.has(ent.name)) continue;
         walk(full);
       } else if (ent.name.startsWith(prefixName + '_') && ent.name.endsWith('.md')) {
+        if (isDerivedMemoryArtifactName(ent.name)) continue;
         const dm = /(\d{4}-\d{2}-\d{2})\.md$/.exec(ent.name);
         const dt = dm ? dm[1] : '';
         if (dt && dt > bestDate && path.basename(path.dirname(full)) === agentFolder) {
@@ -682,22 +697,22 @@ function archiveSubprojectBrain(brain, opts) {
   if (fs.existsSync(syncRoot)) {
     try {
       for (const ent of fs.readdirSync(syncRoot, { withFileTypes: true })) {
-        if (!ent.isFile() || !ent.name.endsWith('.md')) continue;
+        if (!ent.isFile() || !ent.name.endsWith('.md') || isDerivedMemoryArtifactName(ent.name)) continue;
         const mRole = /^Agent同步状态-(.+)\.md$/i.exec(ent.name);
         const roleTag = mRole ? mRole[1].replace(/[\\/:*?"<>|\s]+/g, '_') : ent.name.replace(/\.md$/i, '');
         archiveOne(path.join(syncRoot, ent.name), roleTag, roleTag);
       }
     } catch (e) {}
 
-    // 3. Human_AI_Sync_Info/agents/<RoleId>/*.md（只增不覆写）
+    // 3. Human_AI_Sync_Info/agents/<RoleId>/*.md（只增不覆写，严防派生摘要入档）
     const agentsDir = path.join(syncRoot, 'agents');
     if (fs.existsSync(agentsDir)) {
       try {
         for (const roleEnt of fs.readdirSync(agentsDir, { withFileTypes: true })) {
-          if (!roleEnt.isDirectory()) continue;
+          if (!roleEnt.isDirectory() || DERIVED_MEMORY_DIRS.has(roleEnt.name)) continue;
           const rDir = path.join(agentsDir, roleEnt.name);
           for (const fEnt of fs.readdirSync(rDir, { withFileTypes: true })) {
-            if (!fEnt.isFile() || !fEnt.name.endsWith('.md')) continue;
+            if (!fEnt.isFile() || !fEnt.name.endsWith('.md') || isDerivedMemoryArtifactName(fEnt.name)) continue;
             const destDir = path.join(weekDir, 'agents', roleEnt.name);
             const destFile = path.join(destDir, fEnt.name);
             if (fs.existsSync(destFile)) {
@@ -718,7 +733,7 @@ function archiveSubprojectBrain(brain, opts) {
     if (fs.existsSync(meetDir)) {
       try {
         for (const fEnt of fs.readdirSync(meetDir, { withFileTypes: true })) {
-          if (!fEnt.isFile() || !fEnt.name.endsWith('.md')) continue;
+          if (!fEnt.isFile() || !fEnt.name.endsWith('.md') || isDerivedMemoryArtifactName(fEnt.name)) continue;
           const destDir = path.join(weekDir, 'meetings');
           const destFile = path.join(destDir, fEnt.name);
           if (fs.existsSync(destFile)) {
@@ -866,6 +881,10 @@ function createMemoryArchiver(opts) {
     lastError: '',
     lastWeeklyRemindedKey: '',
     lastWeeklyRemindedAt: 0,
+    lastViewRefreshAt: 0,
+    lastViewOk: null,
+    lastViewSummary: '',
+    lastViewError: '',
     totalRuns: 0,
   };
 
@@ -900,7 +919,103 @@ function createMemoryArchiver(opts) {
           : '')
     ).trim();
     const scriptExists = Boolean(scriptPath && fs.existsSync(scriptPath));
-    return { studioDir, scriptPath, scriptExists };
+    const summarizeScriptPath = String(
+      o.summarizeScriptPath ||
+        (studioDir
+          ? path.join(studioDir, 'FTAgentSkills', 'ft-multi-agent-game-studio', 'scripts', 'summarize-memory.mjs')
+          : '')
+    ).trim();
+    const summarizeScriptExists = Boolean(summarizeScriptPath && fs.existsSync(summarizeScriptPath));
+    return { studioDir, scriptPath, scriptExists, summarizeScriptPath, summarizeScriptExists };
+  }
+
+  function refreshMemoryView(params) {
+    const p = params || {};
+    const { studioDir, summarizeScriptPath, summarizeScriptExists } = resolvePaths();
+    if (!studioDir) {
+      return Promise.reject(new Error('未配置工作室目录（请检查 inbox_dir 配置）'));
+    }
+    if (!summarizeScriptExists) {
+      return Promise.reject(new Error('摘要脚本不存在：' + summarizeScriptPath));
+    }
+    const scope = String(p.scope || 'all').trim().toLowerCase();
+    if (!/^(daily|weekly|monthly|view|all)$/.test(scope)) {
+      return Promise.reject(new Error('非法 scope 参数：' + scope));
+    }
+    const dateStr = p.date ? String(p.date).trim() : formatYmd(nowFn());
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+      return Promise.reject(new Error('非法 date 参数，应为 YYYY-MM-DD'));
+    }
+    const weekStr = p.week ? String(p.week).trim() : '';
+    if (weekStr && !/^\d{4}-\d{2}_W[1-5]$/.test(weekStr)) {
+      return Promise.reject(new Error('非法 week 参数，应为 YYYY-MM_Wx'));
+    }
+    const monthStr = p.month ? String(p.month).trim() : '';
+    if (monthStr && !/^\d{4}-\d{2}$/.test(monthStr)) {
+      return Promise.reject(new Error('非法 month 参数，应为 YYYY-MM'));
+    }
+    const projectStr = p.project ? String(p.project).trim() : 'all';
+    if (projectStr && !/^[A-Za-z0-9_-]+$/.test(projectStr)) {
+      return Promise.reject(new Error('非法 project 参数'));
+    }
+
+    const args = [summarizeScriptPath, '--target', studioDir, '--scope', scope, '--date', dateStr, '--project', projectStr, '--json'];
+    if (weekStr) args.push('--week', weekStr);
+    if (monthStr) args.push('--month', monthStr);
+    if (p.dryRun) args.push('--dry-run');
+    const reason = String(p.reason || 'manual-refresh');
+
+    return new Promise((resolve, reject) => {
+      execFileFn(
+        process.execPath,
+        args,
+        { cwd: studioDir, timeout: 60000, windowsHide: true },
+        (err, stdout, stderr) => {
+          const outStr = String(stdout || '').trim();
+          const errStr = String(stderr || '').trim();
+          state.lastViewRefreshAt = nowFn();
+          if (err) {
+            state.lastViewOk = false;
+            state.lastViewError = (errStr || err.message || '摘要刷新失败').slice(0, 400);
+            persistState();
+            log('[mem-archive] refreshMemoryView failed: ' + state.lastViewError);
+            reject(new Error(state.lastViewError));
+            return;
+          }
+          let parsed = null;
+          try {
+            const fb = outStr.indexOf('{');
+            const lb = outStr.lastIndexOf('}');
+            if (fb >= 0 && lb > fb) parsed = JSON.parse(outStr.slice(fb, lb + 1));
+          } catch (e) {}
+          const brainsCount = parsed ? Number(parsed.brainsCount) || 0 : 0;
+          const totalWritten = parsed ? Number(parsed.totalWritten) || 0 : 0;
+          const totalRaw = parsed ? Number(parsed.totalRawRecords) || 0 : 0;
+          const summaryText =
+            'scope=' + scope + ' · ' + brainsCount + ' 脑 · 原档 ' + totalRaw + ' 份 · 刷新摘要 ' + totalWritten + ' 份';
+          state.lastViewOk = true;
+          state.lastViewError = '';
+          state.lastViewSummary = summaryText;
+          persistState();
+          if (!p.dryRun && !p.silentFlowLog) {
+            emitArchiveFlowEvent('摘要', dateStr + ' 记忆视图刷新（' + reason + '）：' + summaryText);
+          }
+          resolve({
+            ok: true,
+            scope,
+            date: dateStr,
+            week: weekStr || null,
+            month: monthStr || null,
+            project: projectStr,
+            dryRun: Boolean(p.dryRun),
+            reason,
+            summary: summaryText,
+            report: parsed,
+            state: Object.assign({}, state),
+          });
+        }
+      );
+    });
   }
 
   function getWeeklyStatus(ms) {
@@ -1052,20 +1167,51 @@ function createMemoryArchiver(opts) {
           persistState();
           log('[mem-archive] ok (' + targetDate + '): ' + state.lastSummary);
           emitArchiveFlowEvent('完成', targetDate + ' 归档完成（' + reason + '）：' + state.lastSummary);
-          resolve({
-            ok: true,
-            mode,
+
+          // 决策 #52（v0.0.6.5）：归档完成后自动链式触发 summarize-memory.mjs --scope all 刷新日/周/月摘要与 _ACTIVE_MEMORY_VIEW.md（异常静默降级不阻塞主流程）
+          const finalize = (summarizeResult) => {
+            resolve({
+              ok: true,
+              mode,
+              date: targetDate,
+              dryRun: Boolean(p.dryRun),
+              reason,
+              summary: state.lastSummary,
+              coreFlowArchived,
+              compaction: compactResult,
+              brainsCount: allBrains.length,
+              subprojectBrains: subResults,
+              summarize: summarizeResult,
+              stdout: outStr.slice(0, 4000),
+              state: Object.assign({}, state),
+            });
+          };
+
+          const shouldSummarize = !p.skipSummarize && !o.disableAutoSummarize && resolvePaths().summarizeScriptExists;
+          if (!shouldSummarize) {
+            finalize({ skipped: true, reason: p.skipSummarize || o.disableAutoSummarize ? 'disabled' : 'script-missing' });
+            return;
+          }
+          refreshMemoryView({
+            scope: 'all',
             date: targetDate,
+            project: 'all',
             dryRun: Boolean(p.dryRun),
-            reason,
-            summary: state.lastSummary,
-            coreFlowArchived,
-            compaction: compactResult,
-            brainsCount: allBrains.length,
-            subprojectBrains: subResults,
-            stdout: outStr.slice(0, 4000),
-            state: Object.assign({}, state),
-          });
+            reason: 'archive-chain:' + reason,
+            silentFlowLog: true,
+          })
+            .then((sumRes) => {
+              finalize({
+                ok: true,
+                summary: sumRes.summary,
+                totalWritten: sumRes.report ? sumRes.report.totalWritten : 0,
+                brainsCount: sumRes.report ? sumRes.report.brainsCount : 0,
+              });
+            })
+            .catch((sumErr) => {
+              log('[mem-archive] auto-summarize non-fatal error: ' + (sumErr && sumErr.message));
+              finalize({ ok: false, error: (sumErr && sumErr.message) || 'summarize failed' });
+            });
         }
       );
     });
@@ -1120,13 +1266,15 @@ function createMemoryArchiver(opts) {
   }
 
   function getStatus() {
-    const { studioDir, scriptPath, scriptExists } = resolvePaths();
+    const { studioDir, scriptPath, scriptExists, summarizeScriptPath, summarizeScriptExists } = resolvePaths();
     const brains = discoverStudioBrains(studioDir);
     return {
       ok: true,
       studioDir,
       scriptPath,
       scriptExists,
+      summarizeScriptPath,
+      summarizeScriptExists,
       running,
       brains: brains.map((b) => ({ name: b.name, project: b.project, isCore: b.isCore })),
       state: Object.assign({}, state),
@@ -1167,6 +1315,7 @@ function createMemoryArchiver(opts) {
     getStatus,
     getWeeklyStatus,
     runArchive,
+    refreshMemoryView,
     checkAndRunDailyAutoArchive,
     onAutoDriverStop,
     markWeeklyReminded,
@@ -1179,6 +1328,7 @@ module.exports = {
   resolveStudioDirFromInbox,
   discoverStudioBrains,
   archiveSubprojectBrain,
+  isDerivedMemoryArtifactName,
   compactInboxFile,
   compactBoardFile,
   compactInboxesAndBoards,

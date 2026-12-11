@@ -2911,17 +2911,20 @@ function createAntigravityAdapter(options) {
     const syncRel = brain + '/Human_AI_Sync_Info/' + ((role && role.syncFile) || ('Agent同步状态-' + label + '.md'));
     const inboxRel = brain + '/Agent_Inbox/' + ((role && role.inboxFile) || ('inbox-' + rid + '.md'));
     const agentsRel = brain + '/Human_AI_Sync_Info/agents/' + rid + '/';
+    const activeViewRel = brain + '/MemoryArchive/_ACTIVE_MEMORY_VIEW.md';
     if (projectName) {
       return '【按身份找回记忆】你好！你是子项目「' + (projectLabel || projectName) + '（' + projectName + '）」专职「' + label + '」（角色 ID：' + rid + '）。' +
         '请立即按顺序重读：1) 中台 SimpleFileBrain/docsRules/（Agent工作纪律.md 含中台PM单口网关纪律）；' +
         '2) 本项目大脑 ' + brain + '/Readme.md、' + brain + '/Agent_Inbox/README.md 与 ' + brain + '/Agent_Inbox/board.md；' +
-        '3) 你的同步档案 ' + syncRel + '、收件箱 ' + inboxRel + ' 及工单目录 ' + agentsRel + '。' +
+        '3) 你的同步档案 ' + syncRel + '、收件箱 ' + inboxRel + ' 及工单目录 ' + agentsRel + '；' +
+        '4) 优先阅读只读滑动记忆视图 ' + activeViewRel + '（含 [PINNED] 永不遗忘项、近 2 日详版与周/月摘要索引，按需下钻冷库）。' +
         '读完后请简述你当前状态与待办事项，无缝接续工作！';
     }
     return '【按身份找回记忆】你好！你是本工作室专职「' + label + '」（角色 ID：' + rid + '）。' +
       '请立即按顺序重读：1) SimpleFileBrain/Readme.txt 与 SimpleFileBrain/docsRules/（Agent工作纪律.md、Agent代码工程纪律.md）；' +
       '2) 全局路由 SimpleFileBrain/Agent_Inbox/README.md、看板 SimpleFileBrain/Agent_Inbox/board.md 与你的同步档案 ' + syncRel + '；' +
-      '3) 你的收件箱 ' + inboxRel + ' 及工单目录 ' + agentsRel + '。' +
+      '3) 你的收件箱 ' + inboxRel + ' 及工单目录 ' + agentsRel + '；' +
+      '4) 优先阅读只读滑动记忆视图 SimpleFileBrain/MemoryArchive/_ACTIVE_MEMORY_VIEW.md（含 [PINNED] 永不遗忘项、近 2 日详版与周/月摘要索引，按需下钻冷库）。' +
       '读完后请简述你当前状态与待办事项，无缝接续工作！';
   }
 
@@ -3455,6 +3458,7 @@ function createAntigravityAdapter(options) {
     getInboxDir,
     studioDir: opts.memoryStudioDir,
     archiveScriptPath: opts.memoryArchiveScriptPath,
+    summarizeScriptPath: opts.memorySummarizeScriptPath,
     stateFile: opts.memoryArchiveStateFile,
     execFileFn: opts.memoryArchiveExecFileFn,
     nowFn: opts.nowFn,
@@ -4359,6 +4363,50 @@ function createAntigravityAdapter(options) {
           reason: 'hub-manual',
         });
         sendJson(res, 200, result);
+        return true;
+      }
+      if (p === '/ag/api/memory/refresh-view' && req.method === 'POST') {
+        res.__tag = 'ag-api';
+        const body = (await readJsonBody(req)) || {};
+        const scope = body.scope ? String(body.scope).trim().toLowerCase() : 'all';
+        const date = body.date ? String(body.date).trim() : '';
+        const week = body.week ? String(body.week).trim() : '';
+        const month = body.month ? String(body.month).trim() : '';
+        const project = body.project ? String(body.project).trim() : 'all';
+        if (!/^(daily|weekly|monthly|view|all)$/.test(scope)) {
+          sendJson(res, 400, { ok: false, error: 'INVALID_SCOPE', message: 'scope 必须为 daily|weekly|monthly|view|all' });
+          return true;
+        }
+        if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+          sendJson(res, 400, { ok: false, error: 'INVALID_DATE', message: 'date 格式必须为 YYYY-MM-DD' });
+          return true;
+        }
+        if (week && !/^\d{4}-\d{2}_W[1-5]$/.test(week)) {
+          sendJson(res, 400, { ok: false, error: 'INVALID_WEEK', message: 'week 格式必须为 YYYY-MM_Wx' });
+          return true;
+        }
+        if (month && !/^\d{4}-\d{2}$/.test(month)) {
+          sendJson(res, 400, { ok: false, error: 'INVALID_MONTH', message: 'month 格式必须为 YYYY-MM' });
+          return true;
+        }
+        if (project && !/^[A-Za-z0-9_-]+$/.test(project)) {
+          sendJson(res, 400, { ok: false, error: 'INVALID_PROJECT', message: 'project 参数包含非法字符' });
+          return true;
+        }
+        try {
+          const result = await memoryArchiver.refreshMemoryView({
+            scope,
+            date: date || undefined,
+            week: week || undefined,
+            month: month || undefined,
+            project,
+            dryRun: Boolean(body.dryRun),
+            reason: 'api-refresh-view',
+          });
+          sendJson(res, 200, result);
+        } catch (err) {
+          sendJson(res, 500, { ok: false, error: 'REFRESH_VIEW_FAILED', message: (err && err.message) || '刷新失败' });
+        }
         return true;
       }
       if (p === '/ag/api/memory/remind-weekly' && req.method === 'POST') {
