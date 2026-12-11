@@ -394,7 +394,11 @@
   }
 
   function api(method, url, body) {
-    var opts = { method: method, credentials: 'same-origin', headers: {} };
+    var opts = {
+      method: method,
+      credentials: 'same-origin',
+      headers: { 'ngrok-skip-browser-warning': '1' }
+    };
     if (body !== undefined) {
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
@@ -403,6 +407,10 @@
       if (r.status === 401) {
         location.reload();
         throw new Error('需要重新登录');
+      }
+      var ct = (r.headers && r.headers.get && r.headers.get('content-type')) || '';
+      if (ct && ct.indexOf('application/json') < 0 && ct.indexOf('+json') < 0) {
+        throw new Error('网关返回非 JSON 响应（可能是 ngrok 拦截页或重连中）');
       }
       return r.json().then(function(data) {
         if (!r.ok) throw new Error((data && data.error) || ('HTTP ' + r.status));
@@ -781,13 +789,114 @@
   }
 
   function restoreAnchor(anchor) {
-    if (!anchor || !anchor.mid) return;
-    var target = findMsgElementById(anchor.mid);
-    if (!target) return;
-    var delta = target.getBoundingClientRect().top - anchor.prevTop;
-    if (Math.abs(delta) > 0.5) {
-      elChat.scrollTop += delta;
+    if (!anchor) return;
+    if (anchor.mid) {
+      var target = findMsgElementById(anchor.mid);
+      if (target) {
+        if (typeof anchor.relTop === 'number') {
+          var chatRect = elChat.getBoundingClientRect();
+          var curRelTop = target.getBoundingClientRect().top - chatRect.top;
+          var deltaRel = curRelTop - anchor.relTop;
+          if (Math.abs(deltaRel) > 0.5) {
+            elChat.scrollTop += deltaRel;
+          }
+          return;
+        }
+        if (typeof anchor.prevTop === 'number') {
+          var delta = target.getBoundingClientRect().top - anchor.prevTop;
+          if (Math.abs(delta) > 0.5) {
+            elChat.scrollTop += delta;
+          }
+          return;
+        }
+      }
     }
+    if (typeof anchor.scrollTop === 'number' && anchor.scrollTop >= 0) {
+      elChat.scrollTop = anchor.scrollTop;
+    }
+  }
+
+  var SCROLL_POS_STORAGE_KEY = 'ag_chat_scroll_pos_v1';
+  var SCROLL_POS_TTL_MS = 12 * 3600 * 1000;
+  var scrollPosSaveTimer = null;
+
+  function captureReadingAnchor() {
+    if (!elChat || !elChatStream) return null;
+    var atBottom = isNearBottom();
+    var nodes = elChatStream.querySelectorAll('.msg[data-mid]');
+    var chatRect = elChat.getBoundingClientRect();
+    var bestNode = null;
+    for (var i = 0; i < nodes.length; i++) {
+      var r = nodes[i].getBoundingClientRect();
+      if (r.bottom > chatRect.top + 4 && r.top < chatRect.bottom) {
+        bestNode = nodes[i];
+        break;
+      }
+    }
+    if (!bestNode && nodes.length > 0) bestNode = nodes[0];
+    var mid = bestNode ? (bestNode.getAttribute('data-mid') || '') : '';
+    var rawIdx = bestNode ? parseInt(bestNode.getAttribute('data-idx'), 10) : -1;
+    var relTop = bestNode ? (bestNode.getBoundingClientRect().top - chatRect.top) : 0;
+    return {
+      mid: mid,
+      idx: isNaN(rawIdx) ? -1 : rawIdx,
+      relTop: Math.round(relTop * 10) / 10,
+      scrollTop: Math.round(elChat.scrollTop),
+      atBottom: atBottom,
+      savedAt: Date.now()
+    };
+  }
+
+  function loadScrollPosMap() {
+    try {
+      var raw = localStorage.getItem(SCROLL_POS_STORAGE_KEY);
+      if (!raw) return {};
+      var parsed = JSON.parse(raw);
+      return (parsed && typeof parsed === 'object') ? parsed : {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function saveSessionScrollPos(sid, forceAtBottom) {
+    if (!sid || !state.activeSession || state.activeId !== sid) return;
+    if (!state.activeSession.messages || !state.activeSession.messages.length) return;
+    var anchor = captureReadingAnchor();
+    if (!anchor) return;
+    if (forceAtBottom) anchor.atBottom = true;
+    try {
+      var map = loadScrollPosMap();
+      map[sid] = anchor;
+      var keys = Object.keys(map);
+      if (keys.length > 20) {
+        keys.sort(function(a, b) {
+          return ((map[b] && map[b].savedAt) || 0) - ((map[a] && map[a].savedAt) || 0);
+        });
+        var trimmed = {};
+        for (var i = 0; i < 20; i++) trimmed[keys[i]] = map[keys[i]];
+        map = trimmed;
+      }
+      localStorage.setItem(SCROLL_POS_STORAGE_KEY, JSON.stringify(map));
+    } catch (e) {}
+  }
+
+  function loadSessionScrollPos(sid) {
+    if (!sid) return null;
+    var map = loadScrollPosMap();
+    var rec = map[sid];
+    if (!rec || typeof rec !== 'object') return null;
+    if (rec.savedAt && (Date.now() - Number(rec.savedAt)) > SCROLL_POS_TTL_MS) return null;
+    return rec;
+  }
+
+  function scheduleSaveSessionScrollPos() {
+    if (!state.activeId) return;
+    if (scrollPosSaveTimer) clearTimeout(scrollPosSaveTimer);
+    var sid = state.activeId;
+    scrollPosSaveTimer = setTimeout(function() {
+      scrollPosSaveTimer = null;
+      if (state.activeId === sid) saveSessionScrollPos(sid, false);
+    }, 160);
   }
 
   function clearSearchMarks(rootEl) {
@@ -1037,6 +1146,7 @@
     if (!state.activeId || !state.activeSession) return;
     if (isAtWindowTail() && !state.win.hasUnreadBelow) {
       scrollToBottom(true);
+      saveSessionScrollPos(state.activeId, true);
       return;
     }
     if (state.win.loading) return;
@@ -1048,6 +1158,7 @@
         state.activeSession.messages = d.messages;
         syncWindowMetaFromPayload(d);
         renderChat(true);
+        saveSessionScrollPos(state.activeId, true);
       })
       .catch(function() { state.win.loading = false; });
   }
@@ -1055,6 +1166,7 @@
   function onChatScroll() {
     updateJumpBtn();
     updateActiveQaTick();
+    scheduleSaveSessionScrollPos();
     if (!state.activeSession || state.win.loading) return;
     var now = Date.now();
     if (now - state.win.lastSlideAt < 140) return;
@@ -2983,8 +3095,17 @@
     }
   }
 
-  function applyLoadedSessionPayload(sid, snap, outline, isSwrRefresh) {
+  function hasMsgIdInList(msgs, mid) {
+    if (!mid || !Array.isArray(msgs)) return false;
+    for (var i = 0; i < msgs.length; i++) {
+      if (msgs[i] && msgs[i].id === mid) return true;
+    }
+    return false;
+  }
+
+  function applyLoadedSessionPayload(sid, snap, outline, isSwrRefresh, renderOpts) {
     if (!snap || sid !== state.activeId) return;
+    var opts = renderOpts || {};
     var prevDigest = isSwrRefresh ? buildSessionSnapDigest(state.activeSession) : '';
     var nextDigest = buildSessionSnapDigest(snap);
     putCachedSessionEntry(sid, snap, outline !== undefined ? outline : undefined);
@@ -2994,6 +3115,38 @@
       }
       return;
     }
+
+    // 决定渲染后的滚动行为：后台切回/SWR刷新/重载恢复均优先尊重用户当前或记忆的阅读锚点
+    var restoreAnchorObj = null;
+    var needAroundIdx = -1;
+    var shouldScrollBottom = true;
+    if (opts.preserveScroll) {
+      if (opts.anchor && !opts.anchor.atBottom) {
+        restoreAnchorObj = opts.anchor;
+        shouldScrollBottom = false;
+      }
+    } else if (isSwrRefresh && state.activeSession && !isNearBottom()) {
+      restoreAnchorObj = captureReadingAnchor();
+      shouldScrollBottom = false;
+    } else if (!isSwrRefresh) {
+      var savedPos = loadSessionScrollPos(sid);
+      if (savedPos && !savedPos.atBottom) {
+        if (hasMsgIdInList(snap.messages, savedPos.mid)) {
+          restoreAnchorObj = savedPos;
+          shouldScrollBottom = false;
+        } else if (typeof savedPos.idx === 'number' && savedPos.idx >= 0) {
+          var nextWinStart = typeof snap.windowStart === 'number'
+            ? snap.windowStart
+            : Math.max(0, (typeof snap.totalMessages === 'number' ? snap.totalMessages : (snap.messages || []).length) - (snap.messages || []).length);
+          if (savedPos.idx < nextWinStart) {
+            restoreAnchorObj = savedPos;
+            needAroundIdx = savedPos.idx;
+            shouldScrollBottom = false;
+          }
+        }
+      }
+    }
+
     state.activeSession = snap;
     syncWindowMetaFromPayload(snap);
     var snapActTs = Math.max(Number(snap.lastActivityTs) || 0, Number(snap.lastTurnTs) || 0);
@@ -3005,7 +3158,25 @@
     markServerConnected();
     updateHeader();
     syncActiveSessionIntoList();
-    renderChat(true);
+    if (restoreAnchorObj) {
+      renderChat(false, restoreAnchorObj);
+    } else {
+      renderChat(shouldScrollBottom);
+    }
+    if (needAroundIdx >= 0 && !state.win.loading) {
+      var restoreSeq = state.switchSeq;
+      state.win.loading = true;
+      api('GET', '/ag/api/sessions/' + encodeURIComponent(sid) + '/messages?around=' + needAroundIdx + '&limit=' + state.win.windowSize + '&compactTools=1')
+        .then(function(d) {
+          state.win.loading = false;
+          if (restoreSeq !== state.switchSeq || sid !== state.activeId || !state.activeSession || !d || !Array.isArray(d.messages)) return;
+          state.activeSession.messages = d.messages;
+          syncWindowMetaFromPayload(d);
+          state.win.lastSlideAt = Date.now() + 350;
+          renderChat(false, restoreAnchorObj);
+        })
+        .catch(function() { state.win.loading = false; });
+    }
     if (outline) {
       applyOutlineData(outline);
     } else {
@@ -3016,29 +3187,68 @@
     if (elFilesMask.className.indexOf('open') >= 0) initFilesPanel(true);
   }
 
-  function connectSession(sid, preloaded) {
+  function connectSession(sid, preloaded, opts) {
+    var connectOpts = opts || {};
+    var isSameSessionReconnect = Boolean(connectOpts.preserveScroll && state.activeId === sid && state.activeSession);
     if (state.activeId && state.activeId !== sid) {
+      saveSessionScrollPos(state.activeId, false);
       saveSessionDraft(state.activeId);
       if (state.activeSession) putCachedSessionEntry(state.activeId, state.activeSession, undefined);
+    }
+    var reconnectAnchor = isSameSessionReconnect ? captureReadingAnchor() : null;
+    if (isSameSessionReconnect) {
+      saveSessionScrollPos(sid, false);
     }
     flushPendingDelta();
     closeSse();
     state.activeId = sid;
     var seq = ++state.switchSeq;
     acknowledgeSessionAlerts(sid);
-    state.attachments = [];
-    renderAttachmentsBar();
-    state.win.loading = false;
-    state.win.hasUnreadBelow = false;
-    state.search.matches = [];
-    state.search.activeIdx = -1;
-    state.search.focusMsgId = '';
-    if (state.search.open) renderSearchResultsList();
-    restoreSessionDraft(sid);
+    if (!isSameSessionReconnect) {
+      state.attachments = [];
+      renderAttachmentsBar();
+      state.win.loading = false;
+      state.win.hasUnreadBelow = false;
+      state.search.matches = [];
+      state.search.activeIdx = -1;
+      state.search.focusMsgId = '';
+      if (state.search.open) renderSearchResultsList();
+      restoreSessionDraft(sid);
+    }
     try { localStorage.setItem('ag_last_session', sid); } catch (e) {}
 
     var cachedEntry = getCachedSessionEntry(sid);
-    if (preloaded && preloaded.session) {
+    if (isSameSessionReconnect) {
+      // 同会话后台切回/闪断静默重连：绝不闪骨架屏，也不把用户阅读位置强拉回底部
+      api('GET', '/ag/api/sessions/' + encodeURIComponent(sid) + '?limit=' + state.win.windowSize + '&compactTools=1&withOutline=1')
+        .then(function(d) {
+          if (seq !== state.switchSeq || sid !== state.activeId || !d || !d.session) return;
+          if (!isAtWindowTail()) {
+            // 用户正在翻看更早的历史滑动窗口：原地保持窗口与滚动位置，仅同步元数据与新消息角标
+            var nextTotal = typeof d.session.totalMessages === 'number'
+              ? d.session.totalMessages
+              : (Array.isArray(d.session.messages) ? d.session.messages.length : state.win.totalMessages);
+            if (nextTotal > state.win.totalMessages) {
+              state.win.totalMessages = nextTotal;
+              state.win.hasUnreadBelow = true;
+            }
+            state.activeSession.status = d.session.status;
+            state.activeSession.title = d.session.title;
+            if (d.session.lastActivityTs) state.activeSession.lastActivityTs = d.session.lastActivityTs;
+            markServerConnected();
+            updateHeader();
+            syncActiveSessionIntoList();
+            updateJumpBtn();
+            if (d.outline) applyOutlineData(d.outline);
+            return;
+          }
+          applyLoadedSessionPayload(sid, d.session, d.outline || null, true, {
+            preserveScroll: true,
+            anchor: reconnectAnchor
+          });
+        })
+        .catch(function() {});
+    } else if (preloaded && preloaded.session) {
       applyLoadedSessionPayload(sid, preloaded.session, preloaded.outline || null, false);
     } else if (cachedEntry && cachedEntry.snap) {
       // 0ms 瞬切已缓存会话，同时后台走 Brotli 静默刷新最新增量（SWR）
@@ -3083,7 +3293,10 @@
       try {
         var snap = JSON.parse(e.data);
         state.sseConnected = true;
-        applyLoadedSessionPayload(sid, snap, undefined, false);
+        var snapOpts = (state.activeSession && !isNearBottom())
+          ? { preserveScroll: true, anchor: captureReadingAnchor() }
+          : null;
+        applyLoadedSessionPayload(sid, snap, undefined, false, snapOpts);
       } catch (err) {}
     });
 
@@ -3650,12 +3863,12 @@
   function startConnProbe() {
     if (connState.probeTimer) return;
     connState.probeTimer = setInterval(function() {
-      fetch('/ag/api/status', { credentials: 'same-origin', cache: 'no-store' })
+      fetch('/ag/api/status', { credentials: 'same-origin', cache: 'no-store', headers: { 'ngrok-skip-browser-warning': '1' } })
         .then(function(r) {
           if (r.ok) {
             markServerConnected();
             if (state.activeId && !state.sseConnected) {
-              connectSession(state.activeId);
+              connectSession(state.activeId, null, { preserveScroll: true });
             }
           }
         })
@@ -3669,10 +3882,10 @@
     connState.offlineTimer = setTimeout(function() {
       connState.offlineTimer = null;
       if (state.sseConnected) return;
-      fetch('/ag/api/status', { credentials: 'same-origin', cache: 'no-store' })
+      fetch('/ag/api/status', { credentials: 'same-origin', cache: 'no-store', headers: { 'ngrok-skip-browser-warning': '1' } })
         .then(function(r) {
           if (r.ok) {
-            if (state.activeId && !state.sseConnected) connectSession(state.activeId);
+            if (state.activeId && !state.sseConnected) connectSession(state.activeId, null, { preserveScroll: true });
           } else {
             markServerDisconnected(msg);
           }
@@ -3705,6 +3918,10 @@
       connState.offlineTimer = null;
     }
     stopConnProbe();
+    var wasOffline = Boolean(connState.offline);
+    if (typeof accountState !== 'undefined' && (wasOffline || accountState.networkError || !accountState.data) && !accountState.loading) {
+      if (typeof loadAccountStatus === 'function') loadAccountStatus(false);
+    }
     if (!elConnBanner || !connState.offline) return;
     connState.offline = false;
     elConnBannerText.textContent = '🟢 本地网关已连接';
@@ -5551,11 +5768,21 @@
     });
   }
 
-  // 后台切回前台仅在 SSE 实际断开时静默重连，避免每次切标签误闪重连条
+  // 切到后台（如手机切去备忘录）时立即保存当前阅读位置；切回前台若 SSE 断开则保位静默重连，绝不跳回底部
   document.addEventListener('visibilitychange', function() {
-    if (!document.hidden && state.activeId && (!state.sseConnected || !state.es || state.es.readyState === 2)) {
-      connectSession(state.activeId);
+    if (document.hidden) {
+      saveSessionScrollPos(state.activeId, false);
+      return;
     }
+    if (state.activeId && (!state.sseConnected || !state.es || state.es.readyState === 2)) {
+      connectSession(state.activeId, null, { preserveScroll: true });
+    }
+    if ((!accountState.data || accountState.networkError) && !accountState.loading) {
+      loadAccountStatus(false);
+    }
+  });
+  window.addEventListener('pagehide', function() {
+    saveSessionScrollPos(state.activeId, false);
   });
 
   if (elBtnCollapseDrawer) {
@@ -5598,6 +5825,7 @@
   var accountState = {
     data: null,
     loading: false,
+    networkError: '',
     loginSessionId: '',
     authUrl: ''
   };
@@ -5654,6 +5882,14 @@
     elAcctCardBtn.classList.remove('warn', 'danger');
     if (!d) {
       if (elAcctAvatar) { elAcctAvatar.textContent = 'G'; elAcctAvatar.className = 'acct-avatar'; }
+      if (accountState.networkError) {
+        if (elAcctName) elAcctName.textContent = accountState.loading ? '重新连接中...' : '网关重连中';
+        if (elAcctSub) elAcctSub.textContent = '网络波动，连上后自动恢复（点 ↻ 重试）';
+        if (elAcctMiniBars) elAcctMiniBars.style.display = 'none';
+        if (elAcctCollapsedPct) { elAcctCollapsedPct.textContent = '重连'; elAcctCollapsedPct.className = 'acct-collapsed-pct warn'; }
+        elAcctCardBtn.classList.add('warn');
+        return;
+      }
       if (elAcctName) elAcctName.textContent = accountState.loading ? '检测账号中...' : '点击查看额度';
       if (elAcctSub) elAcctSub.textContent = 'Gemini 实时额度';
       if (elAcctCollapsedPct) { elAcctCollapsedPct.textContent = '--%'; elAcctCollapsedPct.className = 'acct-collapsed-pct muted'; }
@@ -5726,7 +5962,9 @@
     if (!elAcctModalSummary || !elAcctQuotaGroups) return;
     var d = accountState.data;
     if (!d) {
-      elAcctModalSummary.innerHTML = '<span style="font-size:12.5px;color:#94a3b8">正在读取官方 agy 账号与实时额度...</span>';
+      elAcctModalSummary.innerHTML = accountState.networkError
+        ? ('<span style="font-size:12.5px;color:#fbbf24">暂时无法连接网关：' + escHtml(accountState.networkError) + '（请点击右上角「刷新」重试）</span>')
+        : '<span style="font-size:12.5px;color:#94a3b8">正在读取官方 agy 账号与实时额度...</span>';
       elAcctQuotaGroups.innerHTML = '';
       return;
     }
@@ -5795,14 +6033,14 @@
     setAccountLoadingUi(true);
     var url = forceRefresh ? '/ag/api/account/status?refresh=1' : '/ag/api/account/status';
     return api('GET', url).then(function(data) {
+      accountState.networkError = '';
       accountState.data = data;
       renderAccountSidebarCard();
       renderAccountModalContent();
       return data;
     }).catch(function(err) {
-      if (!accountState.data) {
-        accountState.data = { ok: false, signedIn: false, cliAvailable: false, cliError: (err && err.message) || '获取账号状态失败', groups: [] };
-      }
+      // 网络波动或 ngrok 拦截页导致请求失败时，绝不误报为「CLI 不可用」，保留旧有效数据并在网关恢复后自动重拉
+      accountState.networkError = (err && err.message) || '网络波动，暂无法获取账号状态';
       renderAccountSidebarCard();
       renderAccountModalContent();
     }).then(function(res) {

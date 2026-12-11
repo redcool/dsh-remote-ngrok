@@ -37,6 +37,7 @@
 const http = require('http');
 const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { URL } = require('url');
 const zlib = require('zlib');
@@ -636,7 +637,49 @@ const agAdapter = createAntigravityAdapter({ log: logLine });
 process.on('SIGTERM', () => { agAdapter.shutdown(); process.exit(0); });
 process.on('SIGINT', () => { agAdapter.shutdown(); process.exit(0); });
 setInterval(persistSessions, 60000); // 周期性落盘（过期项在 persistSessions 内被裁剪）
-server.listen(PORT, '127.0.0.1', () => {
-  logLine(`[dsh-proxy] listening on http://127.0.0.1:${PORT} -> ${TARGET} (+ Antigravity /ag, /hub) (PID ${process.pid})`);
+function resolveListenHost(envObj, configFilePath) {
+  const env = envObj || process.env;
+  const explicit = String(env.DSH_PROXY_HOST || '').trim();
+  if (explicit) return explicit;
+  const envLan = String(env.DSH_PROXY_LISTEN_LAN || '').trim().toLowerCase();
+  if (envLan === '1' || envLan === 'true' || envLan === 'yes') return '0.0.0.0';
+  if (envLan === '0' || envLan === 'false' || envLan === 'no') return '127.0.0.1';
+  const cfgPath = configFilePath || path.join(__dirname, '..', 'config.json');
+  try {
+    if (fs.existsSync(cfgPath)) {
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      if (cfg && cfg.listen_lan === true) return '0.0.0.0';
+    }
+  } catch (e) {}
+  return '127.0.0.1';
+}
+
+function getLanIpv4Addresses() {
+  const out = [];
+  try {
+    const nets = os.networkInterfaces();
+    for (const name of Object.keys(nets || {})) {
+      const list = nets[name] || [];
+      for (const item of list) {
+        if (!item || item.internal) continue;
+        const fam = typeof item.family === 'string' ? item.family : String(item.family);
+        if (fam !== 'IPv4' && fam !== '4') continue;
+        if (!item.address || item.address.startsWith('169.254.')) continue;
+        out.push({ name, address: item.address });
+      }
+    }
+  } catch (e) {}
+  return out;
+}
+
+const LISTEN_HOST = resolveListenHost(process.env, path.join(__dirname, '..', 'config.json'));
+server.listen(PORT, LISTEN_HOST, () => {
+  logLine(`[dsh-proxy] listening on http://${LISTEN_HOST}:${PORT} -> ${TARGET} (+ Antigravity /ag, /hub) (PID ${process.pid})`);
+  if (LISTEN_HOST === '0.0.0.0') {
+    const lanAddrs = getLanIpv4Addresses().map((x) => `http://${x.address}:${PORT}/ag (${x.name})`);
+    if (lanAddrs.length > 0) {
+      logLine(`[dsh-proxy] LAN direct enabled (listen_lan=true): ${lanAddrs.join(' | ')}`);
+    }
+  }
   // 静态缓存惰性填充；不在启动时额外进行认证或整包下载。
 });

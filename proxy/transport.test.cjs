@@ -32,3 +32,32 @@ test('request logs retain bundle revision but redact tokens and session queries'
   assert.equal(ctx.short({method:'GET',url:'/plugins/??a.js&rev=abcd'}),'GET /plugins/ rev=abcd');
   assert.equal(ctx.short({method:'GET',url:'/api/list?sessionId=private'}),'GET /api/list');
 });
+test('resolveListenHost defaults to 127.0.0.1 and honors config listen_lan and env overrides', () => {
+  const os = require('node:os');
+  const start = source.indexOf('function resolveListenHost(');
+  const end = source.indexOf('const LISTEN_HOST =', start);
+  assert.ok(start > 0 && end > start);
+  const ctx = vm.createContext({ fs, os, path, process });
+  vm.runInContext(source.slice(start, end) + ';globalThis.resolveListenHost = resolveListenHost;', ctx);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-lan-test-'));
+  try {
+    const cfgPath = path.join(tmpDir, 'config.json');
+    assert.equal(ctx.resolveListenHost({}, cfgPath), '127.0.0.1');
+    fs.writeFileSync(cfgPath, JSON.stringify({ listen_lan: false }), 'utf8');
+    assert.equal(ctx.resolveListenHost({}, cfgPath), '127.0.0.1');
+    fs.writeFileSync(cfgPath, JSON.stringify({ listen_lan: true }), 'utf8');
+    assert.equal(ctx.resolveListenHost({}, cfgPath), '0.0.0.0');
+    assert.equal(ctx.resolveListenHost({ DSH_PROXY_LISTEN_LAN: '0' }, cfgPath), '127.0.0.1');
+    assert.equal(ctx.resolveListenHost({ DSH_PROXY_LISTEN_LAN: '1' }, path.join(tmpDir, 'missing.json')), '0.0.0.0');
+    assert.equal(ctx.resolveListenHost({ DSH_PROXY_HOST: '192.168.1.10' }, cfgPath), '192.168.1.10');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+test('Web AG client preserves reading scroll on reconnect/reload and avoids false CLI unavailable on network errors', () => {
+  const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+  assert.ok(clientJs.includes('ag_chat_scroll_pos_v1'));
+  assert.ok(clientJs.includes('preserveScroll: true'));
+  assert.ok(clientJs.includes('ngrok-skip-browser-warning'));
+  assert.ok(clientJs.includes('accountState.networkError'));
+});

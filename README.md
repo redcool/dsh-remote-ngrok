@@ -324,9 +324,10 @@ curl.exe -s -b $env:TEMP\c.txt -H "Origin: https://<ngrok-url>" -w "`n%{http_cod
   node proxy/auto-driver-cli.mjs signal --run <runId> --status GOAL_SATISFIED|REDLINE_STOP [--summary "..."] [--project <Prj>]
   node proxy/auto-driver-cli.mjs stop [--reason "..."] [--project <Prj>]
   ```
+- **家里 WiFi 局域网直连（可选 `listen_lan: true`）**：默认仅监听 `127.0.0.1:3200`；在 `config.json` 中将 `"listen_lan": true`（或设置 `DSH_PROXY_LISTEN_LAN=1`）后监听 `0.0.0.0:3200`（仍严格受代理登录密码与 Cookie 鉴权保护），同局域网手机可直接访问 `http://<电脑局域网IP>:3200/ag` 实现 `<5ms` 秒开，避开 ngrok 双程出国绕路与 Visit 拦截页；出门仍继续使用 ngrok 域名。
 - **优雅空闲重载**：向 `tmp/reload-proxy.flag` 写入 JSON 或文本即可安排 `3200` 等待全部会话自然 `idle` 后安全退出由看门狗拉起（严禁在并发自治驱动运行中强杀 `3200`）。
 
-### 14.3 全量自动化验证（96/96 PASS）
+### 14.3 全量自动化验证（98/98 PASS）
 
 ```powershell
 # 运行 proxy 下全部零依赖单元测试（覆盖代理、Brotli、Web AG、账号与 OAuth、429 秒停、原子写、哨兵、FlowLogs、48h 瘦身与记忆 v2.1）
