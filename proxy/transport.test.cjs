@@ -61,3 +61,204 @@ test('Web AG client preserves reading scroll on reconnect/reload and avoids fals
   assert.ok(clientJs.includes('ngrok-skip-browser-warning'));
   assert.ok(clientJs.includes('accountState.networkError'));
 });
+test('fs-explorer previews oversized UTF-8 Chinese text up to 512 KB without corrupting trailing characters', () => {
+  const os = require('node:os');
+  const fsExplorer = require('./fs-explorer.js');
+  assert.equal(fsExplorer.PREVIEW_BYTES, 512 * 1024);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-fsexp-512k-'));
+  try {
+    // 超过 1 MB 的中文长文本，且在 512 KB 边界刻意偏移 1 字节以触发 UTF-8 多字节截断保护
+    const prefix = 'A';
+    const unit = '第一章 荒原晨雾：林凡推开铁门，远方风沙卷起残阳。\r\n';
+    const repeatCount = Math.ceil((1150 * 1024) / Buffer.byteLength(unit, 'utf8'));
+    const fullText = prefix + unit.repeat(repeatCount);
+    const novelPath = path.join(tmpDir, 'long-novel.txt');
+    fs.writeFileSync(novelPath, fullText, 'utf8');
+    const res = fsExplorer.readWorkspaceFile(tmpDir, 'long-novel.txt');
+    assert.equal(res.kind, 'too_large');
+    assert.equal(res.editable, false);
+    assert.ok(res.previewBytes > 500 * 1024 && res.previewBytes <= 512 * 1024);
+    assert.equal(res.content.includes('\uFFFD'), false, 'no broken trailing UTF-8 char');
+    assert.ok(res.lineCount > 5000);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+test('Web AG long-text preview rail, reader parser, paragraph splice, and ES5/HTML gates hold', () => {
+  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  const htmlLines = html.split(/\r?\n/).length;
+  assert.ok(htmlLines < 350, 'antigravity.html must stay < 350 lines, got ' + htmlLines);
+  for (const id of ['fileStage', 'fileRail', 'filePreviewCard', 'btnFileSearch', 'fileFontCtrl', 'btnFileFontDec', 'btnFileFontInc']) {
+    assert.ok(html.includes('id="' + id + '"'), 'missing #' + id);
+  }
+  const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+  const start = clientJs.indexOf('var FILE_SCROLL_KEY =');
+  const end = clientJs.indexOf('function showFileTreeView()', start);
+  assert.ok(start > 0 && end > start);
+  const section = clientJs.slice(start, end);
+  assert.equal(/\b(const|let)\s+/.test(section), false, 'file reader section must be pure ES5 (no const/let)');
+  assert.equal(/=>/.test(section), false, 'file reader section must be pure ES5 (no arrow functions)');
+  assert.ok(clientJs.includes('ag_file_scroll_pos_v1'));
+  assert.ok(clientJs.includes('saveInlineParaEdit'));
+  assert.ok(clientJs.includes('quoteParagraphToAgent'));
+  assert.ok(clientJs.includes('runFileSearch'));
+  // 直接在沙箱测试核心段落解析与单段保序回写逻辑（验证单换行中文小说 & CRLF 保留）
+  const helperStart = clientJs.indexOf('function detectFileEol(');
+  const helperEnd = clientJs.indexOf('function getFileViewMode(', helperStart);
+  const ctx = vm.createContext({});
+  vm.runInContext(clientJs.slice(helperStart, helperEnd) + ';globalThis.parse=parseFileParagraphBlocks;globalThis.splice=spliceParagraphIntoContent;', ctx);
+  const sample = '第一章 启程\r\n　　林凡推开木门。\r\n　　外头下着细雨。\r\n　　他紧了紧衣领。\r\n　　远处传来钟声。\r\n　　街巷空无一人。\r\n第二章 相遇\r\n　　茶馆里灯火昏黄。';
+  const blocks = ctx.parse(sample);
+  assert.equal(blocks.length, 8);
+  assert.equal(blocks[0].isChapter, true);
+  assert.equal(blocks[6].isChapter, true);
+  assert.equal(blocks[2].startLine, 3);
+  const spliced = ctx.splice(sample, blocks[2].startLine, blocks[2].endLine, '　　外头暴雨倾盆。');
+  assert.ok(spliced.includes('\r\n'), 'preserves CRLF line endings');
+  assert.ok(spliced.includes('　　外头暴雨倾盆。\r\n　　他紧了紧衣领。'));
+  assert.ok(spliced.startsWith('第一章 启程\r\n　　林凡推开木门。\r\n'));
+});
+test('patient idle reload defers when session or auto-driver is busy without force-kill, and reloads once idle', async () => {
+  const os = require('node:os');
+  const { Readable } = require('node:stream');
+  const { createAntigravityAdapter } = require('./antigravity.js');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-patient-reload-'));
+  const flagFile = path.join(tmpDir, 'reload-proxy.flag');
+  let exitCode = null;
+  const adapter = createAntigravityAdapter({
+    agyBin: process.execPath,
+    defaultCwd: tmpDir,
+    stateFile: path.join(tmpDir, 'sessions.json'),
+    agyHome: path.join(tmpDir, 'agy_home'),
+    appDataDir: path.join(tmpDir, 'appdata'),
+    autoDriver: { stateFile: path.join(tmpDir, 'ad.json'), auditFile: path.join(tmpDir, 'ad.jsonl') },
+    disablePersistence: true,
+    reloadFlagFile: flagFile,
+    reloadPollMs: 25,
+    reloadBusyRetryMs: 80,
+    reloadSettleMs: 0,
+    exitFn: (c) => { exitCode = c; },
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    deferAutoDriverFirstTick: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+  });
+  try {
+    // 1. 模拟活跃会话 running：等待超过多个重试周期绝不强杀，并对外暴露 pendingReload 状态
+    adapter._internal.sessions.set('s_busy', { id: 's_busy', status: 'running', messages: [], updatedAt: Date.now() });
+    fs.writeFileSync(flagFile, JSON.stringify({ requestedAt: Date.now(), reason: 'patient-test' }), 'utf8');
+    await new Promise((r) => setTimeout(r, 220));
+    assert.equal(exitCode, null, 'must NOT force-exit while agent is busy');
+    const stBusy = adapter._internal.getPendingReloadState();
+    assert.equal(stBusy.pending, true);
+    assert.equal(stBusy.busyCount, 1);
+    assert.ok(stBusy.retryCount >= 2, 'retried patiently across multiple intervals');
+
+    // 验证 /ag/api/conversations?includeDesktop=0 不混入桌面会话，且 /ag/api/desktop-conversations 可按需读取
+    async function callGet(url) {
+      const req = Readable.from([]);
+      req.method = 'GET';
+      req.url = url;
+      req.headers = {};
+      let status = 0;
+      const chunks = [];
+      await adapter.handleRequest(req, {
+        writeHead(c) { status = c; },
+        end(b) { if (b) chunks.push(Buffer.isBuffer(b) ? b : Buffer.from(String(b), 'utf8')); },
+      });
+      return { status, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
+    }
+    const convNoDesk = await callGet('/ag/api/conversations?includeDesktop=0');
+    assert.equal(convNoDesk.status, 200);
+    assert.equal(convNoDesk.json.includeDesktop, false);
+    assert.deepEqual(convNoDesk.json.desktopConversations, []);
+    assert.equal(convNoDesk.json.pendingReload.pending, true);
+    const deskOnly = await callGet('/ag/api/desktop-conversations');
+    assert.equal(deskOnly.status, 200);
+    assert.equal(deskOnly.json.ok, true);
+    assert.ok(Array.isArray(deskOnly.json.desktopConversations));
+
+    // 2. 会话转 idle 后，下一轮检查自动安全重载
+    adapter._internal.sessions.get('s_busy').status = 'idle';
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(exitCode, 0, 'reloads cleanly once all agents are idle');
+    const flagDone = JSON.parse(fs.readFileSync(flagFile, 'utf8'));
+    assert.ok(flagDone.consumedAt > 0);
+    assert.equal(flagDone.forcedByTimeout, false);
+    assert.ok(flagDone.deferredChecks >= 2);
+  } finally {
+    adapter.shutdown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+test('QA rail highlight sync + auto-scroll, pending reload banner, and manual desktop import modal exist in UI', () => {
+  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  assert.ok(html.split(/\r?\n/).length < 350);
+  assert.ok(html.includes('id="btnImportDesktop"'));
+  const css = fs.readFileSync(path.join(__dirname, 'web', 'antigravity.css'), 'utf8');
+  assert.ok(css.includes('.qa-tick-hit.active .qa-tick-bar'));
+  assert.ok(css.includes('#60a5fa'));
+  assert.ok(css.includes('.reload-pending-banner'));
+  const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+  assert.ok(clientJs.includes('scrollTickIntoRailView'));
+  assert.ok(clientJs.includes('applyActiveQaTickDom'));
+  assert.ok(clientJs.includes('openDesktopImportModal'));
+  assert.ok(clientJs.includes('/ag/api/desktop-conversations'));
+  assert.ok(clientJs.includes('includeDesktop=0'));
+  assert.ok(clientJs.includes('renderPendingReloadBanner'));
+});
+test('fs-explorer Git changes & unified diff work for modified and untracked files, plus stepProgress & contextStats', () => {
+  const os = require('node:os');
+  const { execFileSync } = require('node:child_process');
+  const fsExplorer = require('./fs-explorer.js');
+  const { buildSessionOutline } = require('./antigravity.js');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-git-diff-test-'));
+  try {
+    execFileSync('git', ['init'], { cwd: tmpDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmpDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: tmpDir, stdio: 'ignore' });
+    fs.writeFileSync(path.join(tmpDir, 'chapter1.txt'), '第一章\n旧段落一\n旧段落二\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: tmpDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: tmpDir, stdio: 'ignore' });
+    // 修改一个已追踪文件 + 新建一个未追踪文件
+    fs.writeFileSync(path.join(tmpDir, 'chapter1.txt'), '第一章\n新段落一（润色版）\n旧段落二\n新增尾段\n', 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'chapter2.txt'), '第二章\n新章节正文\n', 'utf8');
+
+    const status = fsExplorer.getWorkspaceGitChanges(tmpDir);
+    assert.equal(status.ok, true);
+    assert.equal(status.isGitRepo, true);
+    assert.equal(status.totalChanged, 2);
+    const modEntry = status.repos[0].files.find((f) => f.relPath === 'chapter1.txt');
+    const newEntry = status.repos[0].files.find((f) => f.relPath === 'chapter2.txt');
+    assert.ok(modEntry && modEntry.status === 'M' && modEntry.insertions >= 2 && modEntry.deletions >= 1);
+    assert.ok(newEntry && newEntry.status === '?');
+
+    const modDiff = fsExplorer.getWorkspaceGitFileDiff(tmpDir, 'chapter1.txt', '');
+    assert.ok(modDiff.diff.includes('-旧段落一'));
+    assert.ok(modDiff.diff.includes('+新段落一（润色版）'));
+    const newDiff = fsExplorer.getWorkspaceGitFileDiff(tmpDir, 'chapter2.txt', '');
+    assert.equal(newDiff.synthesized, true);
+    assert.ok(newDiff.diff.includes('+第二章'));
+
+    // 校验 buildSessionOutline contextStats
+    const outline = buildSessionOutline([
+      { id: 'u1', role: 'user', text: '请帮我优化章节结构' },
+      { id: 'a1', role: 'assistant', text: '已完成优化：' + '正文内容'.repeat(200) },
+    ]);
+    assert.ok(outline.contextStats && outline.contextStats.turnCount === 1 && outline.contextStats.approxTokens > 200);
+
+    // 校验前端 5 项桌面平齐特性契约与纯 ES5
+    const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+    for (const sym of ['switchFilesTab', 'openGitFileDiff', 'openImgLightbox', 'openSlashPalette', 'renderStepProgressHtml', 'updateContextHintBar', 'SLASH_PRESETS']) {
+      assert.ok(clientJs.includes(sym), 'missing ' + sym);
+    }
+    const startIdx = clientJs.indexOf('// ===== 1. Git 改动 / Diff 预览面板');
+    const endIdx = clientJs.indexOf('function initFilesPanel(', startIdx);
+    const gitSection = clientJs.slice(startIdx, endIdx);
+    assert.equal(/\b(const|let)\s+/.test(gitSection), false, 'git UI section must be ES5');
+    assert.equal(/=>/.test(gitSection), false, 'git UI section must not use arrow functions');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

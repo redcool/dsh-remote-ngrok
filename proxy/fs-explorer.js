@@ -2,9 +2,10 @@
 
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 
 const MAX_EDIT_BYTES = 1024 * 1024; // 1 MB
-const PREVIEW_BYTES = 64 * 1024;    // 64 KB preview for oversized text files
+const PREVIEW_BYTES = 512 * 1024;   // 512 KB preview for oversized text files
 
 const DEFAULT_IGNORED_DIRS = new Set([
   '.git',
@@ -172,6 +173,26 @@ function isBinaryBuffer(buf) {
   return false;
 }
 
+function trimIncompleteUtf8Tail(buf) {
+  if (!buf || !buf.length) return buf;
+  let i = buf.length - 1;
+  let cont = 0;
+  while (i >= 0 && cont < 3 && (buf[i] & 0xc0) === 0x80) {
+    cont += 1;
+    i -= 1;
+  }
+  if (i < 0) return buf;
+  const lead = buf[i];
+  let expected = 1;
+  if ((lead & 0x80) === 0x00) expected = 1;
+  else if ((lead & 0xe0) === 0xc0) expected = 2;
+  else if ((lead & 0xf0) === 0xe0) expected = 3;
+  else if ((lead & 0xf8) === 0xf0) expected = 4;
+  else return buf;
+  const actual = buf.length - i;
+  return actual < expected ? buf.subarray(0, i) : buf;
+}
+
 function readWorkspaceFile(rootDir, relPath) {
   const target = resolveSafePath(rootDir, relPath);
   if (!fs.existsSync(target.full)) {
@@ -208,15 +229,18 @@ function readWorkspaceFile(rootDir, relPath) {
     const buf = Buffer.alloc(Math.min(st.size, PREVIEW_BYTES));
     const n = fs.readSync(fd, buf, 0, buf.length, 0);
     fs.closeSync(fd);
-    const slice = buf.subarray(0, n);
+    const slice = trimIncompleteUtf8Tail(buf.subarray(0, n));
     if (isBinaryBuffer(slice)) {
       return Object.assign(base, { kind: 'binary', editable: false });
     }
+    const previewText = slice.toString('utf8');
     return Object.assign(base, {
       kind: 'too_large',
       editable: false,
-      content: slice.toString('utf8'),
-      previewBytes: n,
+      isMarkdown: ext === '.md' || ext === '.markdown',
+      content: previewText,
+      previewBytes: slice.length,
+      lineCount: previewText ? previewText.split(/\r?\n/).length : 0,
     });
   }
 
@@ -342,7 +366,171 @@ function trashWorkspaceEntry(rootDir, relPath) {
   };
 }
 
+const MAX_GIT_DIFF_BYTES = 160 * 1024;
+
+function runGitSafe(cwd, args) {
+  try {
+    return execFileSync('git', ['-c', 'core.quotepath=false'].concat(args), {
+      cwd,
+      encoding: 'utf8',
+      timeout: 7000,
+      maxBuffer: 2 * 1024 * 1024,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (e) {
+    return null;
+  }
+}
+
+function unquoteGitPath(p) {
+  const s = String(p || '').trim();
+  if (s.length >= 2 && s[0] === '"' && s[s.length - 1] === '"') {
+    return s.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+  }
+  return s;
+}
+
+function scanSingleGitRepo(repoDir, repoRel, repoName) {
+  const statusOut = runGitSafe(repoDir, ['status', '--porcelain=v1', '-unormal']);
+  if (statusOut === null) return null;
+  const branchRaw = runGitSafe(repoDir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const branch = branchRaw ? branchRaw.trim() : '';
+
+  const numMap = {};
+  const numRaw = runGitSafe(repoDir, ['diff', '--numstat', 'HEAD']) || runGitSafe(repoDir, ['diff', '--numstat']) || '';
+  for (const line of numRaw.split(/\r?\n/)) {
+    if (!line) continue;
+    const parts = line.split('\t');
+    if (parts.length < 3) continue;
+    const ins = parts[0] === '-' ? 0 : (parseInt(parts[0], 10) || 0);
+    const del = parts[1] === '-' ? 0 : (parseInt(parts[1], 10) || 0);
+    const p = unquoteGitPath(parts.slice(2).join('\t')).replace(/\\/g, '/');
+    numMap[p] = { insertions: ins, deletions: del };
+  }
+
+  const files = [];
+  for (const line of statusOut.split(/\r?\n/)) {
+    if (!line || line.length < 4) continue;
+    const x = line[0];
+    const y = line[1];
+    let filePart = line.slice(3);
+    const arrow = filePart.indexOf(' -> ');
+    if (arrow >= 0) filePart = filePart.slice(arrow + 4);
+    const rel = unquoteGitPath(filePart).replace(/\\/g, '/');
+    if (!rel) continue;
+    const code = (x + y).trim() || 'M';
+    const untracked = x === '?' && y === '?';
+    let status = 'M';
+    if (untracked) status = '?';
+    else if (x === 'D' || y === 'D') status = 'D';
+    else if (x === 'A' || y === 'A') status = 'A';
+    else if (x === 'R' || y === 'R') status = 'R';
+    const stat = numMap[rel] || { insertions: 0, deletions: 0 };
+    const fullRelPath = repoRel ? (repoRel + '/' + rel) : rel;
+    files.push({
+      status,
+      code,
+      relPath: rel,
+      repoRel,
+      fullRelPath,
+      staged: x !== ' ' && x !== '?',
+      unstaged: y !== ' ' && y !== '?',
+      untracked,
+      insertions: stat.insertions,
+      deletions: stat.deletions,
+    });
+  }
+  return { repoRel, repoName, branch, files };
+}
+
+function getWorkspaceGitChanges(rootDir) {
+  const rootResolved = path.resolve(rootDir);
+  if (!fs.existsSync(rootResolved)) {
+    const err = new Error('工作区目录不存在');
+    err.statusCode = 404;
+    throw err;
+  }
+  const repos = [];
+  const rootHasGit = fs.existsSync(path.join(rootResolved, '.git'));
+  if (rootHasGit) {
+    const info = scanSingleGitRepo(rootResolved, '', path.basename(rootResolved) || 'repo');
+    if (info) repos.push(info);
+  } else {
+    let entries = [];
+    try { entries = fs.readdirSync(rootResolved, { withFileTypes: true }); } catch (e) {}
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      const name = ent.name;
+      if (name.startsWith('.') || DEFAULT_IGNORED_DIRS.has(name.toLowerCase())) continue;
+      const childDir = path.join(rootResolved, name);
+      if (!fs.existsSync(path.join(childDir, '.git'))) continue;
+      const info = scanSingleGitRepo(childDir, name, name);
+      if (info && info.files.length > 0) repos.push(info);
+    }
+  }
+  let totalChanged = 0;
+  for (const r of repos) totalChanged += r.files.length;
+  return {
+    ok: true,
+    isGitRepo: rootHasGit || repos.length > 0,
+    repos,
+    totalChanged,
+  };
+}
+
+function getWorkspaceGitFileDiff(rootDir, relPath, repoRel) {
+  const repoTarget = resolveSafePath(rootDir, repoRel || '');
+  const fileTarget = resolveSafePath(repoTarget.full, relPath || '');
+  if (!fileTarget.rel) {
+    const err = new Error('缺少文件路径');
+    err.statusCode = 400;
+    throw err;
+  }
+  let diffText = runGitSafe(repoTarget.full, ['diff', 'HEAD', '--', fileTarget.rel]);
+  if (diffText === null) {
+    diffText = runGitSafe(repoTarget.full, ['diff', '--cached', '--', fileTarget.rel]) ||
+      runGitSafe(repoTarget.full, ['diff', '--', fileTarget.rel]) || '';
+  }
+  let synthesized = false;
+  if (!diffText.trim() && fs.existsSync(fileTarget.full)) {
+    const st = fs.statSync(fileTarget.full);
+    if (!st.isDirectory()) {
+      const fd = fs.openSync(fileTarget.full, 'r');
+      const cap = Math.min(st.size, 128 * 1024);
+      const buf = Buffer.alloc(cap);
+      const n = fs.readSync(fd, buf, 0, cap, 0);
+      fs.closeSync(fd);
+      const slice = trimIncompleteUtf8Tail(buf.subarray(0, n));
+      if (isBinaryBuffer(slice)) {
+        diffText = 'Binary file (新增或已修改的二进制文件)';
+      } else {
+        const lines = slice.toString('utf8').replace(/\r\n/g, '\n').split('\n');
+        diffText = '--- /dev/null\n+++ b/' + fileTarget.rel + '\n@@ -0,0 +1,' + lines.length + ' @@\n' +
+          lines.map((l) => '+' + l).join('\n');
+        synthesized = true;
+      }
+    }
+  }
+  let truncated = false;
+  if (Buffer.byteLength(diffText, 'utf8') > MAX_GIT_DIFF_BYTES) {
+    diffText = trimIncompleteUtf8Tail(Buffer.from(diffText, 'utf8').subarray(0, MAX_GIT_DIFF_BYTES)).toString('utf8');
+    truncated = true;
+  }
+  return {
+    ok: true,
+    relPath: fileTarget.rel,
+    repoRel: repoTarget.rel,
+    fullRelPath: repoTarget.rel ? (repoTarget.rel + '/' + fileTarget.rel) : fileTarget.rel,
+    diff: diffText,
+    synthesized,
+    truncated,
+  };
+}
+
 module.exports = {
+  MAX_EDIT_BYTES,
+  PREVIEW_BYTES,
   IMAGE_MIMES,
   resolveSafePath,
   browseHostDirectories,
@@ -352,4 +540,6 @@ module.exports = {
   createWorkspaceEntry,
   renameWorkspaceEntry,
   trashWorkspaceEntry,
+  getWorkspaceGitChanges,
+  getWorkspaceGitFileDiff,
 };

@@ -598,6 +598,33 @@ function cleanOutlineSnippet(raw, maxLen) {
   return s;
 }
 
+function computeSessionContextStats(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  let turnCount = 0;
+  let totalChars = 0;
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    if (!m) continue;
+    if (m.role === 'user') turnCount += 1;
+    if (m.text) totalChars += String(m.text).length;
+    if (m.error) totalChars += String(m.error).length;
+    if (Array.isArray(m.tools)) {
+      for (let j = 0; j < m.tools.length; j++) {
+        const t = m.tools[j];
+        if (!t) continue;
+        if (t.args) totalChars += Math.min(2000, typeof t.args === 'string' ? t.args.length : JSON.stringify(t.args).length);
+        if (t.result) totalChars += Math.min(2000, typeof t.result === 'string' ? t.result.length : JSON.stringify(t.result).length);
+      }
+    }
+  }
+  return {
+    messageCount: list.length,
+    turnCount,
+    totalChars,
+    approxTokens: Math.round(totalChars / 2.6),
+  };
+}
+
 function buildSessionOutline(messages) {
   const list = Array.isArray(messages) ? messages : [];
   const turns = [];
@@ -655,6 +682,7 @@ function buildSessionOutline(messages) {
   return {
     totalTurns: turns.length,
     totalMessages: list.length,
+    contextStats: computeSessionContextStats(list),
     turns,
   };
 }
@@ -2370,6 +2398,38 @@ function createAntigravityAdapter(options) {
     };
   }
 
+  function extractStepProgressFromTools(tools) {
+    if (!Array.isArray(tools) || !tools.length) return null;
+    for (let i = tools.length - 1; i >= 0; i--) {
+      const t = tools[i];
+      if (!t || typeof t !== 'object') continue;
+      const name = String(t.name || '').toLowerCase();
+      if (name !== 'update_steps' && !name.endsWith(':update_steps')) continue;
+      let argsObj = t.args;
+      if (typeof argsObj === 'string') {
+        try { argsObj = JSON.parse(argsObj); } catch (e) { argsObj = null; }
+      }
+      const stepsRaw = argsObj && Array.isArray(argsObj.steps) ? argsObj.steps : null;
+      if (!stepsRaw || !stepsRaw.length) continue;
+      const steps = [];
+      let done = 0;
+      let currentTitle = '';
+      for (let k = 0; k < Math.min(12, stepsRaw.length); k++) {
+        const st = stepsRaw[k];
+        if (!st || typeof st !== 'object') continue;
+        const status = String(st.status || 'pending');
+        const title = String(st.title || '').trim().slice(0, 60);
+        if (!title) continue;
+        if (status === 'done' || status === 'skipped') done += 1;
+        if (status === 'in_progress' && !currentTitle) currentTitle = title;
+        steps.push({ title, status });
+      }
+      if (!steps.length) continue;
+      return { done, total: steps.length, currentTitle, steps };
+    }
+    return null;
+  }
+
   function summarizeToolsForWire(tools) {
     if (!Array.isArray(tools) || tools.length === 0) return null;
     let runningName = '';
@@ -2386,11 +2446,14 @@ function createAntigravityAdapter(options) {
         if (errText && errText.indexOf('permission check failed') >= 0) permBlocked = true;
       }
     }
-    return {
+    const stepProgress = extractStepProgressFromTools(tools);
+    const out = {
       count: tools.length,
       runningName,
       permBlocked,
     };
+    if (stepProgress) out.stepProgress = stepProgress;
+    return out;
   }
 
   function compactMessageForWire(m) {
@@ -2406,6 +2469,7 @@ function createAntigravityAdapter(options) {
     return Object.assign(serializeSessionSummary(s), {
       historyLoaded: Boolean(s.historyLoaded),
       cliEnvHintSent: Boolean(s.cliEnvHintSent),
+      contextStats: computeSessionContextStats(s.messages),
       messages: compactTools ? s.messages.map(compactMessageForWire) : s.messages,
       totalMessages: s.messages.length,
       windowStart: 0,
@@ -2421,6 +2485,7 @@ function createAntigravityAdapter(options) {
     return Object.assign(serializeSessionSummary(s), {
       historyLoaded: Boolean(s.historyLoaded),
       cliEnvHintSent: Boolean(s.cliEnvHintSent),
+      contextStats: computeSessionContextStats(s.messages),
       messages: compactTools ? sliced.messages.map(compactMessageForWire) : sliced.messages,
       totalMessages: sliced.totalMessages,
       windowStart: sliced.windowStart,
@@ -4029,23 +4094,64 @@ function createAntigravityAdapter(options) {
   });
   idleInboxWatcher.start();
 
-  // 优雅空闲重载：监听 tmp/reload-proxy.flag，等待全部活跃会话自然进入 idle 后再落盘退出，由 watchdog 拉起新进程
+  // 优雅空闲重载：监听 tmp/reload-proxy.flag，等待全部活跃会话与全部 auto-driver 槽位自然闲置后再落盘退出，由 watchdog 拉起新进程
+  // 若有任意 Agent 或 auto-driver 在忙，默认每 60 秒（1 分钟）复查一次，绝不超时强杀（仅当显式写入 force: true 时才强制重载）
   const adapterStartedAt = Date.now();
   const reloadFlagFile = opts.reloadFlagFile || path.join(ROOT_DIR, 'tmp', 'reload-proxy.flag');
   const reloadWatcherEnabled = !opts.disableReloadWatcher && (!opts.disablePersistence || Boolean(opts.reloadFlagFile));
   const reloadPollMs = opts.reloadPollMs != null ? Number(opts.reloadPollMs) : 1500;
-  const reloadMaxWaitMs = opts.reloadMaxWaitMs != null ? Number(opts.reloadMaxWaitMs) : 25000;
+  const reloadBusyRetryMs = opts.reloadBusyRetryMs != null
+    ? Number(opts.reloadBusyRetryMs)
+    : (opts.reloadPollMs != null ? Number(opts.reloadPollMs) : 60000);
   const reloadSettleMs = opts.reloadSettleMs != null ? Number(opts.reloadSettleMs) : 1200;
   const reloadExitFn = typeof opts.exitFn === 'function' ? opts.exitFn : (code) => process.exit(code);
   let reloadFirstSeenAt = 0;
+  let reloadNextCheckAt = 0;
+  let reloadRetryCount = 0;
   let reloadTriggered = false;
   let reloadSettleTimer = null;
+  let pendingReloadState = { pending: false };
+
+  function getReloadBusyInfo() {
+    const runningSessionIds = [];
+    for (const s of sessions.values()) {
+      if (s && s.status === 'running') {
+        runningSessionIds.push(s.id);
+      }
+    }
+    const activeDriverSlots = [];
+    try {
+      const coreSt = autoDriver && typeof autoDriver.getStatus === 'function' ? autoDriver.getStatus() : null;
+      if (coreSt && coreSt.state && coreSt.state.status === 'RUNNING') {
+        activeDriverSlots.push('core');
+      }
+      for (const [prjKey, drv] of projectDriverSlots.entries()) {
+        const st = drv && typeof drv.getStatus === 'function' ? drv.getStatus() : null;
+        if (st && st.state && st.state.status === 'RUNNING') {
+          activeDriverSlots.push(prjKey);
+        }
+      }
+    } catch (e) {}
+    return {
+      busy: runningSessionIds.length > 0 || activeDriverSlots.length > 0,
+      busyCount: runningSessionIds.length,
+      runningSessionIds,
+      activeDriverSlots,
+    };
+  }
+
+  function getPendingReloadState() {
+    return Object.assign({}, pendingReloadState);
+  }
 
   function checkGracefulReloadFlag() {
     if (!reloadWatcherEnabled || reloadTriggered) return;
     try {
       if (!fs.existsSync(reloadFlagFile)) {
         reloadFirstSeenAt = 0;
+        reloadNextCheckAt = 0;
+        reloadRetryCount = 0;
+        pendingReloadState = { pending: false };
         return;
       }
       const raw = fs.readFileSync(reloadFlagFile, 'utf8').trim();
@@ -4063,7 +4169,10 @@ function createAntigravityAdapter(options) {
         }
       }
       if (parsed) {
-        if (parsed.consumedAt) return;
+        if (parsed.consumedAt) {
+          pendingReloadState = { pending: false };
+          return;
+        }
         reqAt = Number(parsed.requestedAt) || 0;
         if (!reqAt) {
           reqAt = Number(fs.statSync(reloadFlagFile).mtimeMs) || 0;
@@ -4077,26 +4186,49 @@ function createAntigravityAdapter(options) {
       if (reqAt < adapterStartedAt - 5000) return;
 
       const now = Date.now();
+      const forceNow = Boolean(parsed && parsed.force === true);
       if (!reloadFirstSeenAt) {
         reloadFirstSeenAt = now;
-        log('[ag] reload flag detected, waiting for active sessions to become idle...');
+        reloadNextCheckAt = 0;
+        reloadRetryCount = 0;
       }
-      let anyRunning = false;
-      for (const s of sessions.values()) {
-        if (s && s.status === 'running') {
-          anyRunning = true;
-          break;
-        }
-      }
-      if (anyRunning && (now - reloadFirstSeenAt) < reloadMaxWaitMs) {
+      if (!forceNow && reloadNextCheckAt > now) {
         return;
       }
+
+      const busyInfo = getReloadBusyInfo();
+      if (busyInfo.busy && !forceNow) {
+        reloadRetryCount += 1;
+        reloadNextCheckAt = now + reloadBusyRetryMs;
+        pendingReloadState = {
+          pending: true,
+          reason: String((parsed && parsed.reason) || ''),
+          requestedAt: reqAt,
+          firstSeenAt: reloadFirstSeenAt,
+          retryCount: reloadRetryCount,
+          retryIntervalMs: reloadBusyRetryMs,
+          nextCheckAt: reloadNextCheckAt,
+          busyCount: busyInfo.busyCount,
+          activeDriverSlots: busyInfo.activeDriverSlots.slice(),
+        };
+        log(
+          '[ag] reload deferred (check #' + reloadRetryCount + '): ' +
+          'busySessions=' + busyInfo.busyCount +
+          ', activeDrivers=[' + busyInfo.activeDriverSlots.join(',') + ']' +
+          '; next check in ' + Math.round(reloadBusyRetryMs / 1000) + 's'
+        );
+        return;
+      }
+
       reloadTriggered = true;
+      pendingReloadState = { pending: false };
       const finalizeReload = () => {
         try {
           const consumedPayload = Object.assign({}, parsed, {
             consumedAt: Date.now(),
-            forcedByTimeout: anyRunning,
+            forcedByTimeout: false,
+            forcedByFlag: Boolean(forceNow && busyInfo.busy),
+            deferredChecks: reloadRetryCount,
           });
           atomicStore.atomicWriteFileSync(reloadFlagFile, JSON.stringify(consumedPayload, null, 2), { encoding: 'utf8' });
         } catch (e) {}
@@ -4105,9 +4237,9 @@ function createAntigravityAdapter(options) {
         flowLogger.appendEventSync({
           scope: '系统',
           action: '重载',
-          summary: '消费 reload-proxy.flag，执行优雅空闲重载（forced=' + anyRunning + '，reason=' + String((parsed && parsed.reason) || '-') + '）',
+          summary: '消费 reload-proxy.flag，执行优雅空闲重载（deferredChecks=' + reloadRetryCount + '，forced=' + Boolean(forceNow && busyInfo.busy) + '，reason=' + String((parsed && parsed.reason) || '-') + '）',
         });
-        log('[ag] graceful idle-exit reload executing (forced=' + anyRunning + ')');
+        log('[ag] graceful idle-exit reload executing (deferredChecks=' + reloadRetryCount + ', forced=' + Boolean(forceNow && busyInfo.busy) + ')');
         reloadExitFn(0);
       };
       if (reloadSettleMs > 0) {
@@ -4260,6 +4392,7 @@ function createAntigravityAdapter(options) {
 
       if (p === '/ag/api/status' && req.method === 'GET') {
         res.__tag = 'ag-api';
+        const includeDesktop = u.searchParams.get('includeDesktop') !== '0' && u.searchParams.get('includeDesktop') !== 'false';
         const bin = resolveAgyBin();
         const version = await getAgyVersion();
         const cfg = loadConfig();
@@ -4274,11 +4407,12 @@ function createAntigravityAdapter(options) {
           inboxDir: getInboxDir(),
           busCounts: busSummary.counts,
           autoDriver: autoDriver.getStatus().state,
+          pendingReload: getPendingReloadState(),
           extraDirs: getExtraDirs(),
           projects: getProjects(),
           workspaces: wsBundle.workspaces,
           defaultWorkspaceId: wsBundle.defaultWorkspaceId,
-          studios: discoverFederatedStudios(),
+          studios: includeDesktop ? discoverFederatedStudios() : discoverFederatedStudios([]),
           readState: getReadStatePayload(),
           activeProcesses: Array.from(sessions.values()).filter((s) => s.processActive).length,
           sessionCount: sessions.size,
@@ -4965,9 +5099,34 @@ function createAntigravityAdapter(options) {
         return true;
       }
 
+      // 按需列出桌面 AG 历史会话（供 Web AG 手动导入按钮使用，平时默认不自动混入列表）
+      if (p === '/ag/api/desktop-conversations' && req.method === 'GET') {
+        res.__tag = 'ag-api';
+        const includeInternal = u.searchParams.get('includeInternal') === '1' || u.searchParams.get('includeInternal') === 'true';
+        const desktopConversations = listDesktopConversations({ includeInternal });
+        const importedIds = new Set();
+        for (const s of sessions.values()) {
+          if (s && s.conversationId) importedIds.add(s.conversationId);
+        }
+        try {
+          const cliList = await listCliConversations({ includeInternal: true });
+          for (const cc of cliList) {
+            if (cc && cc.id) importedIds.add(cc.id);
+          }
+        } catch (e) {}
+        sendJson(res, 200, {
+          ok: true,
+          desktopConversations: desktopConversations.map((dc) => Object.assign({}, dc, {
+            alreadyImported: importedIds.has(dc.id),
+          })),
+        });
+        return true;
+      }
+
       if (p === '/ag/api/conversations' && req.method === 'GET') {
         res.__tag = 'ag-api';
         const includeInternal = u.searchParams.get('includeInternal') === '1' || u.searchParams.get('includeInternal') === 'true';
+        const includeDesktop = u.searchParams.get('includeDesktop') !== '0' && u.searchParams.get('includeDesktop') !== 'false';
         const metaMap = readCliMetadataCache();
         const hiddenSet = getHiddenConversationSet();
         const markOrFilter = (list, getCid) => {
@@ -4981,7 +5140,9 @@ function createAntigravityAdapter(options) {
           return out;
         };
         const cliConversations = markOrFilter(await listCliConversations({ includeInternal }), (c) => c.id);
-        const desktopConversations = markOrFilter(listDesktopConversations({ includeInternal }), (c) => c.id);
+        const desktopConversations = includeDesktop
+          ? markOrFilter(listDesktopConversations({ includeInternal }), (c) => c.id)
+          : [];
         const adapterSessions = markOrFilter(
           Array.from(sessions.values())
             .filter((s) => includeInternal || !isSessionInternalGhost(s, metaMap))
@@ -4999,7 +5160,9 @@ function createAntigravityAdapter(options) {
           defaultWorkspaceId: wsBundle.defaultWorkspaceId,
           studios,
           readState: getReadStatePayload(),
+          pendingReload: getPendingReloadState(),
           includeInternal,
+          includeDesktop,
           hiddenCount: hiddenSet.size,
           // 兼容旧字段名
           savedConversations: cliConversations,
@@ -5049,8 +5212,8 @@ function createAntigravityAdapter(options) {
         return true;
       }
 
-      // 会话/工作区文件树与读写接口：/ag/api/(sessions|workspaces)/:id/files/(roots|tree|content|raw|create|rename|trash)
-      const filesMatch = /^\/ag\/api\/(sessions|workspaces)\/([a-zA-Z0-9_-]+)\/files\/(roots|tree|content|raw|create|rename|trash)$/.exec(p);
+      // 会话/工作区文件树与读写接口：/ag/api/(sessions|workspaces)/:id/files/(roots|tree|content|raw|create|rename|trash|git-status|git-diff)
+      const filesMatch = /^\/ag\/api\/(sessions|workspaces)\/([a-zA-Z0-9_-]+)\/files\/(roots|tree|content|raw|create|rename|trash|git-status|git-diff)$/.exec(p);
       if (filesMatch) {
         const scopeKind = filesMatch[1];
         const targetId = filesMatch[2];
@@ -5160,6 +5323,24 @@ function createAntigravityAdapter(options) {
           const body = await readJsonBody(req);
           const rootObj = resolveSessionFileRoot(s, body && body.root);
           const out = fsExplorer.trashWorkspaceEntry(rootObj.path, body && body.path);
+          sendJson(res, 200, out);
+          return true;
+        }
+
+        if (fAction === 'git-status' && req.method === 'GET') {
+          res.__tag = 'ag-fs';
+          const rootObj = resolveSessionFileRoot(s, u.searchParams.get('root'));
+          const out = fsExplorer.getWorkspaceGitChanges(rootObj.path);
+          sendJson(res, 200, out);
+          return true;
+        }
+
+        if (fAction === 'git-diff' && req.method === 'GET') {
+          res.__tag = 'ag-fs';
+          const rootObj = resolveSessionFileRoot(s, u.searchParams.get('root'));
+          const relPath = u.searchParams.get('path') || '';
+          const repoRel = u.searchParams.get('repo') || '';
+          const out = fsExplorer.getWorkspaceGitFileDiff(rootObj.path, relPath, repoRel);
           sendJson(res, 200, out);
           return true;
         }
@@ -5613,6 +5794,9 @@ function createAntigravityAdapter(options) {
       handleCoreDriverStop,
       handleSubprojectDriverStop,
       getReadStatePayload,
+      getPendingReloadState,
+      getReloadBusyInfo,
+      checkGracefulReloadFlag,
       acknowledgeConversationRead,
       memoryArchiver,
       cliDataDir,

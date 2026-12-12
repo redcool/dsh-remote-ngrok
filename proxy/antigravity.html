@@ -41,8 +41,9 @@
         <div class="ws-bar">
           <span class="ws-bar-title"><span>📁 项目</span><span class="sec-count" id="cntProj"></span></span>
           <div style="display:flex;gap:4px">
-            <button class="btn sm primary" id="btnAddProject" type="button" style="padding:3px 7px;font-size:11px" title="添加普通 AG 项目目录（不要求 SimpleFileBrain）">+ 添加项目</button>
-            <button class="btn sm" id="btnRefreshProjects" type="button" style="padding:3px 7px;font-size:11px" title="刷新项目与会话列表">↻ 刷新</button>
+            <button class="btn sm primary" id="btnAddProject" type="button" style="padding:3px 7px;font-size:11px" title="添加普通 AG 项目目录（不要求 SimpleFileBrain）">+ 项目</button>
+            <button class="btn sm" id="btnImportDesktop" type="button" style="padding:3px 7px;font-size:11px" title="按需从桌面 AG 手动导入会话（默认独立运行不自动混入）">📥 桌面</button>
+            <button class="btn sm" id="btnRefreshProjects" type="button" style="padding:3px 7px;font-size:11px" title="刷新项目与会话列表">↻</button>
           </div>
         </div>
         <div id="wsTree"></div>
@@ -197,21 +198,26 @@
       </div>
       <div class="tree-wrap" id="fileTreeView"></div>
       <div class="file-pane" id="fileEditorView">
-        <div class="file-bar">
-          <button class="btn sm" id="btnFileBack" type="button">← 目录</button>
+        <div class="file-topbar">
+          <button class="btn sm" id="btnFileBack" type="button" title="返回工作区目录">← 目录</button>
           <span class="file-path" id="fileCurPath"></span>
-          <span class="tree-size" id="fileCurMeta"></span>
+          <span class="file-meta" id="fileCurMeta"></span>
+          <button class="btn sm" id="btnCloseFilesReading" type="button" title="关闭文件栏">✕</button>
         </div>
-        <div class="file-bar" style="padding-top:5px;padding-bottom:6px">
-          <button class="btn sm" id="btnFileRef" type="button">@ 引用</button>
+        <div class="file-actbar">
           <button class="btn sm" id="btnFileEditToggle" type="button" style="display:none">编辑</button>
-          <button class="btn sm" id="btnFileMdToggle" type="button" style="display:none">渲染预览</button>
           <button class="btn sm primary" id="btnFileSave" type="button" style="display:none">保存</button>
-          <button class="btn sm" id="btnFileReload" type="button">重载</button>
-          <button class="btn sm" id="btnFileRename" type="button">重命名</button>
-          <button class="btn sm danger" id="btnFileTrash" type="button">移入.trash</button>
+          <button class="btn sm" id="btnFileMdToggle" type="button" style="display:none">阅读</button>
+          <button class="btn sm" id="btnFileSearch" type="button" style="display:none" title="文件内查找">🔍</button>
+          <span class="file-font-ctrl" id="fileFontCtrl" style="display:none"><button class="btn sm" id="btnFileFontDec" type="button">A-</button><span id="fileFontVal">16px</span><button class="btn sm" id="btnFileFontInc" type="button">A+</button></span>
+          <button class="btn sm file-more-toggle" id="btnFileMore" type="button" title="展开/收起更多文件操作">更多 ▾</button>
         </div>
-        <div class="file-body" id="fileBody"></div>
+        <div class="file-extra-bar" id="fileMorePop"><button class="btn sm" id="btnFileRef" type="button">@ 引用</button><button class="btn sm" id="btnFileReload" type="button">重载</button><button class="btn sm" id="btnFileRename" type="button">重命名</button><button class="btn sm danger" id="btnFileTrash" type="button">移入.trash</button></div>
+        <div class="file-stage" id="fileStage">
+          <div class="file-body" id="fileBody"></div>
+          <div class="file-rail" id="fileRail" aria-label="段落定位滚动条"></div>
+          <div class="file-preview" id="filePreviewCard" aria-hidden="true"></div>
+        </div>
       </div>
     </div>
   </div>
