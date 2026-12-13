@@ -168,11 +168,12 @@
     <div class="composer-wrap">
       <div class="composer-attach-bar" id="composerAttachBar"></div>
       <div class="composer">
-        <button class="btn upload-btn" id="btnUploadImg" type="button" title="上传图片或直接 Ctrl+V 粘贴截图">📎</button>
         <input id="fileImgInput" type="file" accept="image/*" multiple style="display:none">
-        <textarea id="input" rows="1" placeholder="输入指令继续对话（支持 Ctrl+V 粘贴截图）..."></textarea>
-        <button class="btn interrupt-btn" id="btnInterruptSend" type="button" title="停止当前回合并立即发送新内容 (Ctrl+Enter)">插话</button>
-        <button class="btn primary send-btn" id="btnSend" type="button">发送</button>
+        <textarea id="input" rows="2" placeholder="输入指令继续对话（输入 / 调出快捷命令，支持 Ctrl+V 贴图）..."></textarea>
+        <div class="composer-side-acts">
+          <button class="btn upload-btn" id="btnUploadImg" type="button" title="上传图片或直接 Ctrl+V 粘贴截图">📎</button>
+          <div class="composer-send-row"><button class="btn interrupt-btn" id="btnInterruptSend" type="button" title="停止当前回合并立即发送新内容 (Ctrl+Enter)">插话</button><button class="btn primary send-btn" id="btnSend" type="button">发送</button></div>
+        </div>
       </div>
       <div class="composer-hint">PC 快捷键：Enter 发送 · Shift+Enter 换行 · ↑/↓ 历史输入 · Ctrl+V 贴图 · 执行中 Ctrl+Enter 插话 · Ctrl+Shift+F 搜索</div>
     </div>

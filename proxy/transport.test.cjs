@@ -54,6 +54,7 @@ test('resolveListenHost defaults to 127.0.0.1 and honors config listen_lan and e
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
 test('Web AG client preserves reading scroll on reconnect/reload and avoids false CLI unavailable on network errors', () => {
   const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
   assert.ok(clientJs.includes('ag_chat_scroll_pos_v1'));
@@ -84,6 +85,7 @@ test('fs-explorer previews oversized UTF-8 Chinese text up to 512 KB without cor
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
 test('Web AG long-text preview rail, reader parser, paragraph splice, and ES5/HTML gates hold', () => {
   const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
   const htmlLines = html.split(/\r?\n/).length;
@@ -263,16 +265,159 @@ test('fs-explorer Git changes & unified diff work for modified and untracked fil
     assert.ok(agSrc.includes('t.parameters !== undefined && t.parameters !== null ? t.parameters : t.args'));
     assert.ok(agSrc.includes('reload aborted during settle window'));
 
-    // 校验前端 5 项桌面平齐特性契约与纯 ES5
+    // 校验前端桌面平齐特性契约（无自动上下文长会话提示条，保留 /compact 手动入口与单轮耗时/Token 缩写）
     const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
-    for (const sym of ['switchFilesTab', 'openGitFileDiff', 'openImgLightbox', 'openSlashPalette', 'renderStepProgressHtml', 'updateContextHintBar', 'SLASH_PRESETS']) {
+    for (const sym of ['switchFilesTab', 'openGitFileDiff', 'openImgLightbox', 'openSlashPalette', 'renderStepProgressHtml', 'formatDurationSec', 'formatCompactTokens', 'SLASH_PRESETS']) {
       assert.ok(clientJs.includes(sym), 'missing ' + sym);
     }
+    assert.equal(clientJs.includes('updateContextHintBar'), false, 'auto long-context hint banner should be removed');
+    assert.equal(clientJs.includes('ctxHintBar'), false, 'ctxHintBar should be removed');
+    assert.equal(clientJs.includes('btnSlashMenu'), false, 'standalone / button should be removed');
+    assert.ok(clientJs.includes("cmd: '/compact'"), 'manual /compact slash menu entry must remain');
+    const htmlStr = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+    assert.ok(htmlStr.includes('class="composer-side-acts"'), 'composer-side-acts wrapper must exist');
+    assert.ok(htmlStr.indexOf('id="input"') < htmlStr.indexOf('id="btnUploadImg"'), 'textarea must come before upload button');
+    assert.ok(htmlStr.indexOf('id="btnUploadImg"') < htmlStr.indexOf('id="btnSend"'), 'upload button must be above send button');
     const startIdx = clientJs.indexOf('// ===== 1. Git 改动 / Diff 预览面板');
     const endIdx = clientJs.indexOf('function initFilesPanel(', startIdx);
     const gitSection = clientJs.slice(startIdx, endIdx);
     assert.equal(/\b(const|let)\s+/.test(gitSection), false, 'git UI section must be ES5');
     assert.equal(/=>/.test(gitSection), false, 'git UI section must not use arrow functions');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('turn duration, token delta, /compact auto-reply, CHECKPOINT replay & persisted sanitization', () => {
+  const ag = require('./antigravity');
+  // 1. 拦截 agy 会话级 746106.7s 累计耗时，回落本轮真实墙钟 32.7s
+  const startTs = 1797129884826;
+  const endTs = 1797129917479;
+  assert.equal(ag.resolveTurnDurationSeconds(746106.675, startTs, endTs), 32.7);
+  // 合理单轮耗时则保留
+  assert.equal(ag.resolveTurnDurationSeconds(31.2, startTs, endTs), 31.2);
+  assert.equal(ag.formatDurationLabel(32.7), '32.7s');
+  assert.equal(ag.formatDurationLabel(135), '2m 15s');
+  assert.equal(ag.formatDurationLabel(3900), '1h 05m');
+  assert.equal(ag.formatTokenLabel(5790), '5.8k');
+  assert.equal(ag.formatTokenLabel(19248101), '19.2M');
+
+  // 2. 本轮 token 计算优先级：transcript 本轮实录 > prevSessionUsage 差值 > cumulative 标注
+  const fromTranscript = ag.computeTurnUsage(
+    { input_tokens: 16665277, output_tokens: 2582824, cache_read_tokens: 395642311, total_tokens: 19248101 },
+    null,
+    null,
+    { input_tokens: 2145, output_tokens: 3645, cache_read_tokens: 404362, total_tokens: 5790 },
+  );
+  assert.equal(fromTranscript.total_tokens, 5790);
+  assert.equal(fromTranscript.cache_read_tokens, 404362);
+  assert.equal(fromTranscript.cumulative, undefined);
+
+  const fromDelta = ag.computeTurnUsage(
+    { input_tokens: 100500, output_tokens: 20400, cache_read_tokens: 500000, total_tokens: 120900 },
+    { input_tokens: 100000, output_tokens: 20000, cache_read_tokens: 450000, total_tokens: 120000 },
+    null,
+    null,
+  );
+  assert.deepEqual(fromDelta, { input_tokens: 500, output_tokens: 400, cache_read_tokens: 50000, total_tokens: 900 });
+
+  const cumulativeFallback = ag.computeTurnUsage(
+    { input_tokens: 16665277, output_tokens: 2582824, cache_read_tokens: 395642311, total_tokens: 19248101 },
+    null,
+    null,
+    null,
+  );
+  assert.equal(cumulativeFallback.cumulative, true);
+
+  // 3. /compact 自动确认响应
+  const compactReply = ag.buildSlashCommandReply('/compact', 32.7, fromTranscript, 'SUCCESS');
+  assert.ok(compactReply.includes('上下文压缩已完成'));
+  assert.ok(compactReply.includes('32.7s'));
+  assert.ok(compactReply.includes('5.8k'));
+
+  // 4. 历史回放 parseTranscriptJsonl 遇到 /compact -> CHECKPOINT 自动生成确认回复与精确单轮 usage
+  const fakeJsonl = [
+    JSON.stringify({ step_index: 10, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: '2026-12-13T02:44:47Z', content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>' }),
+    JSON.stringify({ step_index: 11, source: 'SYSTEM', type: 'CHECKPOINT', created_at: '2026-12-13T02:45:19Z', input_tokens: 2145, output_tokens: 3645, cache_read_tokens: 404362, content: '# Resuming from a compaction' }),
+  ].join('\n');
+  const parsed = ag.parseTranscriptJsonl(fakeJsonl, null, 50);
+  assert.equal(parsed.messages.length, 2);
+  assert.equal(parsed.messages[1].role, 'assistant');
+  assert.ok(parsed.messages[1].text.includes('上下文压缩已完成'));
+  assert.equal(parsed.messages[1].usage.total_tokens, 5790);
+  assert.equal(parsed.messages[1].durationSeconds, 32);
+
+  // 5. 持久化历史消息纠偏（746106.7s -> 32.7s、空 /compact 补确认、旧累计大数打 cumulative 标）
+  const sanitized = ag.sanitizePersistedMessages([
+    { id: 'u1', role: 'user', text: '/compact', ts: startTs - 1 },
+    {
+      id: 'a1',
+      role: 'assistant',
+      text: '',
+      status: 'SUCCESS',
+      durationSeconds: 746106.6752632,
+      usage: { input_tokens: 16665277, output_tokens: 2582824, cache_read_tokens: 395642311, total_tokens: 19248101 },
+      ts: startTs,
+      completedTs: endTs,
+    },
+  ]);
+  assert.equal(sanitized[1].durationSeconds, 32.7);
+  assert.equal(sanitized[1].usage.cumulative, true);
+  assert.ok(sanitized[1].text.includes('上下文压缩已完成'));
+  assert.ok(sanitized[1].text.includes('32.7s'));
+
+  // 6. 端到端 handleStreamEvent：/compact 收到 746106.7s + 空 response + 1924万累计 usage 时，自动读取本轮 transcript 实录并生成友好确认回复
+  const os = require('os');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-compact-e2e-'));
+  try {
+    const cid = '11111111-2222-3333-4444-555555555555';
+    const logDir = path.join(tmpDir, 'brain', cid, '.system_generated', 'logs');
+    fs.mkdirSync(logDir, { recursive: true });
+    const nowIso = new Date().toISOString();
+    fs.writeFileSync(path.join(logDir, 'transcript.jsonl'), [
+      JSON.stringify({ step_index: 100, source: 'USER_EXPLICIT', type: 'USER_INPUT', created_at: nowIso, content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 101, source: 'SYSTEM', type: 'CHECKPOINT', created_at: nowIso, input_tokens: 2145, output_tokens: 3645, cache_read_tokens: 404362, content: '# Resuming from a compaction' }),
+    ].join('\n') + '\n', 'utf8');
+    const adapter = ag.createAntigravityAdapter({
+      cliDataDir: tmpDir,
+      desktopDataDir: path.join(tmpDir, 'desk'),
+      configFile: path.join(tmpDir, 'cfg.json'),
+      disablePersistence: true,
+      log: () => {},
+    });
+    const fakeSess = {
+      id: 'ag_compact_test',
+      cwd: tmpDir,
+      conversationId: cid,
+      status: 'running',
+      messages: [
+        { id: 'u_c', role: 'user', text: '/compact', ts: Date.now() - 1200 },
+      ],
+      sseClients: new Set(),
+      _turnStartTs: Date.now() - 1200,
+      _turnBaseUsage: null,
+      _turnLastUserText: '/compact',
+      _turnStepUsage: null,
+      currentAssistantMsg: null,
+    };
+    adapter._internal.handleStreamEvent(fakeSess, {
+      event: 'result',
+      result: {
+        conversation_id: cid,
+        status: 'SUCCESS',
+        response: '',
+        duration_seconds: 746106.6752632,
+        usage: { input_tokens: 16665277, output_tokens: 2582824, cache_read_tokens: 395642311, total_tokens: 19248101 },
+      },
+    });
+    const reply = fakeSess.messages[fakeSess.messages.length - 1];
+    assert.equal(reply.role, 'assistant');
+    assert.ok(reply.durationSeconds >= 0.1 && reply.durationSeconds < 10, 'must reject 746106.7s cumulative span, got ' + reply.durationSeconds);
+    assert.equal(reply.usage.total_tokens, 5790);
+    assert.equal(reply.usage.cache_read_tokens, 404362);
+    assert.ok(reply.text.includes('✅ 上下文压缩已完成'));
+    assert.ok(reply.text.includes('5.8k tokens'));
+    adapter.shutdown();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -215,11 +215,13 @@ details.tool summary::-webkit-details-marker{display:none}
 .attach-rm{border:0;background:transparent;color:#93a6c8;cursor:pointer;font-size:13px;padding:0 2px}
 .attach-rm:hover{color:#ff8a95}
 .composer{width:var(--chat-width, 85%);max-width:none;margin:0 auto;display:flex;gap:8px;align-items:flex-end}
-.upload-btn{flex:0 0 auto;height:40px;min-width:40px;border-radius:11px;font-size:16px;padding:0 8px}
-.composer textarea{flex:1;min-height:40px;max-height:160px;resize:none;background:#0e121b;color:#f0f4fc;border:1px solid #2d3850;border-radius:11px;padding:9px 11px;font-size:16px;line-height:1.4;font-family:inherit;outline:none}
+.composer-side-acts{flex:0 0 auto;display:flex;flex-direction:column;gap:5px;align-items:flex-end}
+.composer-send-row{display:flex;gap:6px;align-items:center}
+.upload-btn{flex:0 0 auto;height:28px;min-width:62px;border-radius:9px;font-size:14px;padding:0 8px}
+.composer textarea{flex:1;min-width:0;min-height:69px;max-height:160px;resize:none;background:#0e121b;color:#f0f4fc;border:1px solid #2d3850;border-radius:11px;padding:8px 11px;font-size:16px;line-height:1.4;font-family:inherit;outline:none}
 .composer textarea:focus{border-color:#4b77f5}
-.send-btn{flex:0 0 auto;height:40px;min-width:66px;border-radius:11px;font-size:14px}
-.interrupt-btn{display:none;flex:0 0 auto;height:40px;min-width:66px;border-radius:11px;font-size:14px;background:#b45309;border-color:#d97706;color:#fff}
+.send-btn{flex:0 0 auto;height:36px;min-width:62px;border-radius:10px;font-size:14px}
+.interrupt-btn{display:none;flex:0 0 auto;height:36px;min-width:58px;border-radius:10px;font-size:13.5px;background:#b45309;border-color:#d97706;color:#fff}
 .interrupt-btn.show{display:inline-flex}
 .interrupt-btn:disabled{opacity:.45;cursor:not-allowed}
 .composer-hint{display:none;width:var(--chat-width, 85%);max-width:none;margin:5px auto 0;font-size:11px;color:#6f7d99}
@@ -530,10 +532,6 @@ mark.file-hit.cur{background:#fde047;color:#0f172a;box-shadow:0 0 0 1.5px #f59e0
 .step-row.in_progress{color:#93c5fd;font-weight:600}
 .step-row.failed{color:#fca5a5}
 
-/* 5. 上下文占用轻提醒条 */
-.ctx-hint-bar{display:none;align-items:center;justify-content:space-between;gap:8px;padding:6px 12px;background:#241e12;border-top:1px solid #59441a;color:#fde68a;font-size:12px;flex:0 0 auto;flex-wrap:wrap}
-.ctx-hint-bar.open{display:flex}
-.ctx-hint-acts{display:inline-flex;align-items:center;gap:6px;flex:0 0 auto}
 @media (max-width: 640px) {
   .chat-stream,.composer,.composer-hint{width:100%!important}
   .width-field{display:none}

@@ -512,7 +512,6 @@
     else elHdrDot.className = 'dot';
 
     updateComposerButtons();
-    updateContextHintBar(s);
 
     elSelModel.value = s.model || '';
     elSelMode.value = s.mode || 'bypass';
@@ -585,52 +584,23 @@
     return n + ' tok';
   }
 
-  var ctxHintDismissed = {};
-  var elCtxHintBar = null;
-  function updateContextHintBar(s) {
-    var composerWrap = document.querySelector('.composer-wrap');
-    if (!composerWrap || !composerWrap.parentNode) return;
-    if (!s || !s.contextStats) {
-      if (elCtxHintBar) elCtxHintBar.className = 'ctx-hint-bar';
-      return;
-    }
-    var st = s.contextStats;
-    var turns = Number(st.turnCount) || 0;
-    var toks = Number(st.approxTokens) || 0;
-    var shouldWarn = (turns >= 35 || toks >= 60000) && !ctxHintDismissed[s.id];
-    if (!shouldWarn) {
-      if (elCtxHintBar) elCtxHintBar.className = 'ctx-hint-bar';
-      return;
-    }
-    if (!elCtxHintBar) {
-      var bar = document.createElement('div');
-      bar.className = 'ctx-hint-bar';
-      bar.id = 'ctxHintBar';
-      bar.innerHTML =
-        '<span id="ctxHintText"></span>' +
-        '<span class="ctx-hint-acts">' +
-          '<button class="btn sm warn" id="btnCtxCompact" type="button">填入 /compact</button>' +
-          '<button class="btn sm" id="btnCtxDismiss" type="button" title="本次忽略">×</button>' +
-        '</span>';
-      composerWrap.parentNode.insertBefore(bar, composerWrap);
-      elCtxHintBar = bar;
-      document.getElementById('btnCtxCompact').addEventListener('click', function() {
-        elInput.value = '/compact';
-        autoResize();
-        updateComposerButtons();
-        elInput.focus();
-        showToast('已填入 /compact，按发送即可压缩上下文');
-      });
-      document.getElementById('btnCtxDismiss').addEventListener('click', function() {
-        if (state.activeId) ctxHintDismissed[state.activeId] = true;
-        if (elCtxHintBar) elCtxHintBar.className = 'ctx-hint-bar';
-      });
-    }
-    var txtEl = document.getElementById('ctxHintText');
-    if (txtEl) {
-      txtEl.textContent = '⚡ 当前会话较长（' + turns + ' 轮 · ~' + formatApproxTokens(toks) + '），建议用 /compact 压缩上下文保持响应流畅';
-    }
-    elCtxHintBar.className = 'ctx-hint-bar open';
+  function formatDurationSec(sec) {
+    var n = Number(sec);
+    if (!isFinite(n) || n <= 0) return '';
+    if (n < 60) return n.toFixed(1) + 's';
+    var total = Math.round(n);
+    var hrs = Math.floor(total / 3600);
+    var mins = Math.floor((total % 3600) / 60);
+    var rem = total % 60;
+    if (hrs > 0) return hrs + 'h ' + (mins < 10 ? '0' : '') + mins + 'm';
+    return mins + 'm ' + (rem < 10 ? '0' : '') + rem + 's';
+  }
+
+  function formatCompactTokens(n) {
+    var v = Number(n) || 0;
+    if (v >= 1000000) return (v / 1000000).toFixed(1) + 'M';
+    if (v >= 1000) return (v / 1000).toFixed(1) + 'k';
+    return String(Math.round(v));
   }
 
   function extractClientStepProgress(tools, toolSummary) {
@@ -919,9 +889,10 @@
     var errHtml = m.error ? ('<div class="err-box">' + escHtml(m.error) + '</div>') : '';
     var metaItems = [];
     if (effectiveStatus && effectiveStatus !== 'SUCCESS' && effectiveStatus !== 'RUNNING' && effectiveStatus !== 'DONE') metaItems.push(effectiveStatus);
-    if (typeof m.durationSeconds === 'number' && m.durationSeconds > 0) metaItems.push(m.durationSeconds.toFixed(1) + 's');
+    if (typeof m.durationSeconds === 'number' && m.durationSeconds > 0) metaItems.push(formatDurationSec(m.durationSeconds));
     if (m.usage && m.usage.total_tokens) {
-      metaItems.push('tokens ' + m.usage.total_tokens + (m.usage.cache_read_tokens ? (' (cache ' + m.usage.cache_read_tokens + ')') : ''));
+      var tokPrefix = m.usage.cumulative ? '累计 tokens ' : 'tokens ';
+      metaItems.push(tokPrefix + formatCompactTokens(m.usage.total_tokens) + (m.usage.cache_read_tokens ? (' (cache ' + formatCompactTokens(m.usage.cache_read_tokens) + ')') : ''));
     }
     var aBtns = [];
     if (m.text) aBtns.push('<button class="msg-act-btn" type="button" data-copy-msg="' + escHtml(mid) + '">复制</button>');
@@ -4158,8 +4129,8 @@
   }
 
   function autoResize() {
-    elInput.style.height = '40px';
-    elInput.style.height = Math.min(elInput.scrollHeight, 160) + 'px';
+    elInput.style.height = '69px';
+    elInput.style.height = Math.max(69, Math.min(elInput.scrollHeight, 160)) + 'px';
   }
 
   function stopConnProbe() {
@@ -7423,26 +7394,8 @@
   ];
   var slashState = { open: false, items: [], activeIdx: 0 };
   var elSlashPop = null;
-  var elBtnSlashMenu = null;
 
   function ensureSlashPalette() {
-    if (!elBtnSlashMenu && elBtnUploadImg && elBtnUploadImg.parentNode) {
-      var btn = document.createElement('button');
-      btn.className = 'btn sm';
-      btn.id = 'btnSlashMenu';
-      btn.type = 'button';
-      btn.title = 'Slash 与常用审批快捷指令';
-      btn.textContent = '/';
-      btn.style.fontFamily = 'ui-monospace,Menlo,monospace';
-      btn.style.fontWeight = '700';
-      elBtnUploadImg.parentNode.insertBefore(btn, elBtnUploadImg.nextSibling);
-      elBtnSlashMenu = btn;
-      btn.addEventListener('click', function(e) {
-        e.stopPropagation();
-        if (slashState.open) closeSlashPalette();
-        else openSlashPalette('');
-      });
-    }
     if (!elSlashPop) {
       var cw = document.querySelector('.composer-wrap');
       if (!cw) return;
@@ -7535,7 +7488,7 @@
     if (!slashState.open) return;
     var t = e.target;
     while (t) {
-      if (t === elSlashPop || t === elBtnSlashMenu || t === elInput) return;
+      if (t === elSlashPop || t === elInput) return;
       t = t.parentNode;
     }
     closeSlashPalette();

@@ -359,6 +359,43 @@ function parseTranscriptJsonl(jsonlText, fullJsonlLines, limit) {
       }
       currentAssistant.ts = ts;
       if (obj.status) currentAssistant.status = obj.status === 'DONE' ? 'SUCCESS' : obj.status;
+      continue;
+    }
+
+    if (obj.type === 'CHECKPOINT') {
+      flushAssistant();
+      const prevMsg = messages.length ? messages[messages.length - 1] : null;
+      if (prevMsg && prevMsg.role === 'user' && /^\/compact(?:\s|$)/i.test(String(prevMsg.text || '').trim())) {
+        const cpIn = Number(obj.input_tokens) || 0;
+        const cpOut = Number(obj.output_tokens) || 0;
+        const cpCache = Number(obj.cache_read_tokens) || 0;
+        const cpUsage = (cpIn || cpOut || cpCache)
+          ? {
+              input_tokens: cpIn,
+              output_tokens: cpOut,
+              cache_read_tokens: cpCache,
+              total_tokens: cpIn + cpOut,
+            }
+          : null;
+        const cpDur = (prevMsg.ts && ts >= prevMsg.ts)
+          ? Number(Math.max(0, (ts - prevMsg.ts) / 1000).toFixed(1))
+          : 0;
+        messages.push({
+          id: 'hist_cp_' + obj.step_index,
+          role: 'assistant',
+          text: buildSlashCommandReply(prevMsg.text, cpDur, cpUsage, 'SUCCESS'),
+          tools: [],
+          subagents: [],
+          status: 'SUCCESS',
+          error: '',
+          durationSeconds: cpDur,
+          usage: cpUsage,
+          model: obj.model || '',
+          ts,
+          stepIndex: Number(obj.step_index) || 0,
+          fromHistory: true,
+        });
+      }
     }
   }
   flushAssistant();
@@ -689,15 +726,161 @@ function buildSessionOutline(messages) {
   };
 }
 
+function formatDurationLabel(sec) {
+  const n = Number(sec);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  if (n < 60) return n.toFixed(1) + 's';
+  const totalSec = Math.round(n);
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const remSec = totalSec % 60;
+  if (hrs > 0) return hrs + 'h ' + String(mins).padStart(2, '0') + 'm';
+  return mins + 'm ' + String(remSec).padStart(2, '0') + 's';
+}
+
+function formatTokenLabel(n) {
+  const v = Number(n) || 0;
+  if (v >= 1000000) return (v / 1000000).toFixed(1) + 'M';
+  if (v >= 1000) return (v / 1000).toFixed(1) + 'k';
+  return String(Math.round(v));
+}
+
+function resolveTurnDurationSeconds(reportedSec, startTs, endTs) {
+  const hasWall = Number(startTs) > 0 && Number(endTs) >= Number(startTs);
+  const wallSec = hasWall ? Math.max(0.1, Number(((Number(endTs) - Number(startTs)) / 1000).toFixed(1))) : 0;
+  const rep = typeof reportedSec === 'number' && Number.isFinite(reportedSec) && reportedSec > 0 ? reportedSec : 0;
+  if (hasWall) {
+    // agy CLI 的 result.duration_seconds 常为整个会话从创建至今的总跨度（可达数天/几十万秒），
+    // 仅当其与本轮真实墙钟耗时吻合（<= wallSec + 2s）时采用，否则一律使用本轮真实墙钟耗时。
+    if (rep > 0 && rep <= wallSec + 2) return Number(rep.toFixed(1));
+    return wallSec;
+  }
+  return rep > 0 ? Number(rep.toFixed(1)) : 0;
+}
+
+function computeTurnUsage(resultUsage, prevSessionUsage, stepUsage, transcriptTurnUsage) {
+  if (transcriptTurnUsage && (Number(transcriptTurnUsage.total_tokens) > 0 || Number(transcriptTurnUsage.cache_read_tokens) > 0)) {
+    return {
+      input_tokens: Number(transcriptTurnUsage.input_tokens) || 0,
+      output_tokens: Number(transcriptTurnUsage.output_tokens) || 0,
+      cache_read_tokens: Number(transcriptTurnUsage.cache_read_tokens) || 0,
+      total_tokens: Number(transcriptTurnUsage.total_tokens) || ((Number(transcriptTurnUsage.input_tokens) || 0) + (Number(transcriptTurnUsage.output_tokens) || 0)),
+    };
+  }
+  if (resultUsage && typeof resultUsage === 'object') {
+    const rIn = Number(resultUsage.input_tokens) || 0;
+    const rOut = Number(resultUsage.output_tokens) || 0;
+    const rCache = Number(resultUsage.cache_read_tokens) || 0;
+    const rTot = Number(resultUsage.total_tokens) || (rIn + rOut);
+    if (prevSessionUsage && typeof prevSessionUsage === 'object') {
+      const pIn = Number(prevSessionUsage.input_tokens) || 0;
+      const pOut = Number(prevSessionUsage.output_tokens) || 0;
+      const pCache = Number(prevSessionUsage.cache_read_tokens) || 0;
+      const pTot = Number(prevSessionUsage.total_tokens) || (pIn + pOut);
+      if (rTot >= pTot && rCache >= pCache) {
+        const dIn = Math.max(0, rIn - pIn);
+        const dOut = Math.max(0, rOut - pOut);
+        const dCache = Math.max(0, rCache - pCache);
+        const dTot = Math.max(dIn + dOut, rTot - pTot);
+        if (dTot > 0 || dCache > 0) {
+          return {
+            input_tokens: dIn,
+            output_tokens: dOut,
+            cache_read_tokens: dCache,
+            total_tokens: dTot,
+          };
+        }
+      }
+    }
+    if (stepUsage && typeof stepUsage === 'object') {
+      const sIn = Number(stepUsage.input_tokens) || 0;
+      const sOut = Number(stepUsage.output_tokens) || 0;
+      const sCache = Number(stepUsage.cache_read_tokens) || 0;
+      const sTot = Number(stepUsage.total_tokens) || (sIn + sOut);
+      if (sTot > 0 && sTot < rTot) {
+        return {
+          input_tokens: sIn,
+          output_tokens: sOut,
+          cache_read_tokens: sCache,
+          total_tokens: sTot,
+        };
+      }
+    }
+    const likelyCumulative = !prevSessionUsage && (rTot >= 300000 || rCache >= 1000000);
+    const out = {
+      input_tokens: rIn,
+      output_tokens: rOut,
+      cache_read_tokens: rCache,
+      total_tokens: rTot,
+    };
+    if (likelyCumulative) out.cumulative = true;
+    return out;
+  }
+  return stepUsage || null;
+}
+
+function buildSlashCommandReply(userText, durationSec, usage, status) {
+  if (String(status || '').toUpperCase() === 'ERROR') return '';
+  const trimmed = String(userText || '').trim();
+  if (!trimmed.startsWith('/')) return '';
+  const durLabel = formatDurationLabel(durationSec);
+  const tokPart = (usage && !usage.cumulative && Number(usage.total_tokens) > 0)
+    ? (' · 消耗 ' + formatTokenLabel(usage.total_tokens) + ' tokens')
+    : '';
+  if (/^\/compact(?:\s|$)/i.test(trimmed)) {
+    const metaPart = durLabel ? ('（耗时 ' + durLabel + tokPart + '）') : (tokPart ? ('（' + tokPart.slice(3) + '）') : '');
+    return '✅ 上下文压缩已完成' + metaPart + '。\n\n已生成新的上下文摘要检查点，后续对话将基于压缩后的精简记忆继续。';
+  }
+  const m = /^\/([a-z][a-z0-9_-]*)(?:\s|$)/i.exec(trimmed);
+  if (m) {
+    const metaPart = durLabel ? ('（耗时 ' + durLabel + '）') : '';
+    return '✅ 命令 `/' + m[1] + '` 已执行完成' + metaPart + '。';
+  }
+  return '';
+}
+
 function sanitizePersistedMessages(messages) {
   if (!Array.isArray(messages)) return [];
-  return messages.map((m) => {
+  return messages.map((m, idx) => {
     if (!m || typeof m !== 'object') return m;
     let changed = false;
     let nextStatus = m.status;
     if (String(m.status || '').toUpperCase() === 'RUNNING') {
       nextStatus = 'INTERRUPTED';
       changed = true;
+    }
+    let nextDuration = m.durationSeconds;
+    if (m.role === 'assistant' && m.ts && m.completedTs && m.completedTs >= m.ts && typeof m.durationSeconds === 'number') {
+      const fixedDur = resolveTurnDurationSeconds(m.durationSeconds, m.ts, m.completedTs);
+      if (Math.abs(fixedDur - m.durationSeconds) > 2) {
+        nextDuration = fixedDur;
+        changed = true;
+      }
+    }
+    let nextUsage = m.usage;
+    if (m.role === 'assistant' && !m.fromHistory && m.usage && typeof m.usage === 'object' && !m.usage.cumulative) {
+      const uTot = Number(m.usage.total_tokens) || 0;
+      const uCache = Number(m.usage.cache_read_tokens) || 0;
+      if (uTot >= 300000 || uCache >= 1000000) {
+        nextUsage = Object.assign({}, m.usage, { cumulative: true });
+        changed = true;
+      }
+    }
+    let nextText = m.text;
+    if (
+      m.role === 'assistant' &&
+      !String(m.text || '').trim() &&
+      String(nextStatus || '').toUpperCase() === 'SUCCESS' &&
+      (!Array.isArray(m.tools) || m.tools.length === 0) &&
+      idx > 0 &&
+      messages[idx - 1] &&
+      messages[idx - 1].role === 'user'
+    ) {
+      const synth = buildSlashCommandReply(messages[idx - 1].text, nextDuration, nextUsage, nextStatus);
+      if (synth) {
+        nextText = synth;
+        changed = true;
+      }
     }
     let nextTools = m.tools;
     if (Array.isArray(m.tools) && m.tools.length) {
@@ -717,7 +900,13 @@ function sanitizePersistedMessages(messages) {
       }
     }
     if (!changed) return m;
-    return Object.assign({}, m, { status: nextStatus, tools: nextTools });
+    return Object.assign({}, m, {
+      status: nextStatus,
+      durationSeconds: nextDuration,
+      usage: nextUsage,
+      text: nextText,
+      tools: nextTools,
+    });
   });
 }
 
@@ -2538,6 +2727,78 @@ function createAntigravityAdapter(options) {
     return msg;
   }
 
+  function readTranscriptTurnUsageSince(convId, sinceTs) {
+    if (!convId || !UUID_RE.test(convId)) return null;
+    const tp = getTranscriptPaths(cliDataDir, convId);
+    try {
+      if (!fs.existsSync(tp.compact)) return null;
+      const st = fs.statSync(tp.compact);
+      if (!st.size) return null;
+      const chunkLen = Math.min(st.size, 65536);
+      const startPos = Math.max(0, st.size - chunkLen);
+      const fd = fs.openSync(tp.compact, 'r');
+      const buf = Buffer.alloc(chunkLen);
+      const n = fs.readSync(fd, buf, 0, chunkLen, startPos);
+      fs.closeSync(fd);
+      let text = buf.slice(0, n).toString('utf8');
+      if (startPos > 0) {
+        const nl = text.indexOf('\n');
+        text = nl >= 0 ? text.slice(nl + 1) : '';
+      }
+      const lines = text.split(/\r?\n/);
+      const parsed = [];
+      for (let i = 0; i < lines.length; i++) {
+        const raw = lines[i].trim();
+        if (!raw) continue;
+        try {
+          parsed.push(JSON.parse(raw));
+        } catch (e) {}
+      }
+      if (!parsed.length) return null;
+      const threshold = Number(sinceTs) > 0 ? (Number(sinceTs) - 5000) : 0;
+      let startIdx = -1;
+      for (let i = parsed.length - 1; i >= 0; i--) {
+        const obj = parsed[i];
+        if (!obj || obj.type !== 'USER_INPUT') continue;
+        const ts = obj.created_at ? Date.parse(obj.created_at) : 0;
+        if (!threshold || (Number.isFinite(ts) && ts >= threshold)) {
+          startIdx = i + 1;
+          break;
+        }
+      }
+      let sumIn = 0;
+      let sumOut = 0;
+      let sumCache = 0;
+      let hit = false;
+      for (let i = startIdx >= 0 ? startIdx : 0; i < parsed.length; i++) {
+        const obj = parsed[i];
+        if (!obj || (obj.type !== 'PLANNER_RESPONSE' && obj.type !== 'CHECKPOINT')) continue;
+        if (startIdx < 0 && threshold) {
+          const ts = obj.created_at ? Date.parse(obj.created_at) : 0;
+          if (!Number.isFinite(ts) || ts < threshold) continue;
+        }
+        const inT = Number(obj.input_tokens) || 0;
+        const outT = Number(obj.output_tokens) || 0;
+        const cacheT = Number(obj.cache_read_tokens) || 0;
+        if (inT || outT || cacheT) {
+          sumIn += inT;
+          sumOut += outT;
+          sumCache += cacheT;
+          hit = true;
+        }
+      }
+      if (!hit) return null;
+      return {
+        input_tokens: sumIn,
+        output_tokens: sumOut,
+        cache_read_tokens: sumCache,
+        total_tokens: sumIn + sumOut,
+      };
+    } catch (e) {
+      return null;
+    }
+  }
+
   function handleStreamEvent(s, ev) {
     if (!ev || typeof ev !== 'object') return;
     s.lastActivityAt = Date.now();
@@ -2572,15 +2833,20 @@ function createAntigravityAdapter(options) {
         if (delta) {
           msg.text += delta;
         }
-        if (su.usage) msg.usage = su.usage;
-        if (typeof su.duration_seconds === 'number') msg.durationSeconds = su.duration_seconds;
+        if (su.usage) {
+          s._turnStepUsage = su.usage;
+          msg.usage = computeTurnUsage(su.usage, s._turnBaseUsage, null, null);
+        }
+        if (typeof su.duration_seconds === 'number') {
+          msg.durationSeconds = resolveTurnDurationSeconds(su.duration_seconds, s._turnStartTs || msg.ts, Date.now());
+        }
         broadcast(s, 'delta', {
           messageId: msg.id,
           stepIndex: su.step_index,
           state: su.state || 'ACTIVE',
           textDelta: delta,
-          durationSeconds: su.duration_seconds,
-          usage: su.usage || null,
+          durationSeconds: msg.durationSeconds,
+          usage: msg.usage || null,
         });
         return;
       }
@@ -2644,11 +2910,33 @@ function createAntigravityAdapter(options) {
       const completedNow = Date.now();
       msg.completedTs = completedNow;
       s.lastCompletedTurnTs = completedNow;
-      if (typeof r.duration_seconds === 'number') msg.durationSeconds = r.duration_seconds;
+      const turnStartTs = s._turnStartTs || msg.ts || completedNow;
+      msg.durationSeconds = resolveTurnDurationSeconds(r.duration_seconds, turnStartTs, completedNow);
+      const transcriptTurnUsage = s.conversationId ? readTranscriptTurnUsageSince(s.conversationId, turnStartTs) : null;
+      const resolvedUsage = computeTurnUsage(r.usage, s._turnBaseUsage, s._turnStepUsage, transcriptTurnUsage);
+      if (resolvedUsage) {
+        msg.usage = resolvedUsage;
+      }
       if (r.usage) {
-        msg.usage = r.usage;
         s.usage = r.usage;
       }
+      if (!String(msg.text || '').trim() && msg.status !== 'ERROR' && (!Array.isArray(msg.tools) || msg.tools.length === 0)) {
+        let lastUserText = s._turnLastUserText || '';
+        if (!lastUserText && Array.isArray(s.messages)) {
+          for (let i = s.messages.length - 1; i >= 0; i--) {
+            if (s.messages[i] && s.messages[i].role === 'user') {
+              lastUserText = s.messages[i].text || '';
+              break;
+            }
+          }
+        }
+        const synthReply = buildSlashCommandReply(lastUserText, msg.durationSeconds, msg.usage, msg.status);
+        if (synthReply) msg.text = synthReply;
+      }
+      s._turnStartTs = 0;
+      s._turnBaseUsage = null;
+      s._turnLastUserText = '';
+      s._turnStepUsage = null;
       if (typeof r.num_turns === 'number') s.numTurns = r.num_turns;
       s.currentAssistantMsg = null;
       s.status = msg.status === 'ERROR' ? 'error' : 'idle';
@@ -3336,6 +3624,10 @@ function createAntigravityAdapter(options) {
     s.currentAssistantMsg = null;
     // 立即预创建 RUNNING 助手占位气泡，消除 agy 冷启动期间 5~10s 无状态空白等待
     const placeholderMsg = ensureAssistantMessage(s);
+    s._turnStartTs = placeholderMsg.ts;
+    s._turnBaseUsage = s.usage ? Object.assign({}, s.usage) : null;
+    s._turnLastUserText = prompt;
+    s._turnStepUsage = null;
 
     broadcast(s, 'user', {
       message: userMsg,
@@ -5856,6 +6148,11 @@ module.exports = {
   searchSessionMessages,
   buildSessionOutline,
   sanitizePersistedMessages,
+  formatDurationLabel,
+  formatTokenLabel,
+  resolveTurnDurationSeconds,
+  computeTurnUsage,
+  buildSlashCommandReply,
   buildAgyArgs,
   buildCleanAgyEnv,
 };
