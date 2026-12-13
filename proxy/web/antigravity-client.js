@@ -4442,16 +4442,165 @@
     mode: 'tree',
     loading: false,
     data: null,
-    activeDiff: null
+    activeDiff: null,
+    byPath: {},
+    untrackedDirs: [],
+    dirCounts: {},
+    rootKey: ''
   };
   var elFilesModeTabs = null;
   var elBtnFilesTabTree = null;
   var elBtnFilesTabGit = null;
   var elFilesGitCntPill = null;
   var elFileGitChangesView = null;
+  var elFilePreviewGitBadge = null;
+  var elBtnFileDiffToggle = null;
+
+  function normGitRelPath(p) {
+    return String(p || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  }
+
+  function rebuildFileGitIndex() {
+    var byPath = {};
+    var untrackedDirs = [];
+    var dirCounts = {};
+    var data = fileGitState.data;
+    if (data && Array.isArray(data.repos)) {
+      for (var i = 0; i < data.repos.length; i++) {
+        var repo = data.repos[i];
+        var files = repo && Array.isArray(repo.files) ? repo.files : [];
+        for (var j = 0; j < files.length; j++) {
+          var f = files[j];
+          if (!f || !f.fullRelPath) continue;
+          var fp = normGitRelPath(f.fullRelPath);
+          var enriched = Object.assign({ repoName: repo.repoName || '', branch: repo.branch || '' }, f);
+          byPath[fp] = enriched;
+          if (f.isDir && f.untracked) {
+            untrackedDirs.push({
+              prefix: fp + '/',
+              repoRel: f.repoRel || '',
+              repoName: repo.repoName || '',
+              branch: repo.branch || ''
+            });
+          }
+          var parts = fp.split('/');
+          var acc = '';
+          for (var k = 0; k < parts.length - 1; k++) {
+            acc = acc ? (acc + '/' + parts[k]) : parts[k];
+            dirCounts[acc] = (dirCounts[acc] || 0) + 1;
+          }
+          if (f.isDir) {
+            dirCounts[fp] = (dirCounts[fp] || 0) + 1;
+          }
+        }
+      }
+    }
+    fileGitState.byPath = byPath;
+    fileGitState.untrackedDirs = untrackedDirs;
+    fileGitState.dirCounts = dirCounts;
+  }
+
+  function findFileGitInfo(relPath) {
+    var fp = normGitRelPath(relPath);
+    if (!fp) return null;
+    if (fileGitState.byPath[fp]) return fileGitState.byPath[fp];
+    for (var i = 0; i < fileGitState.untrackedDirs.length; i++) {
+      var u = fileGitState.untrackedDirs[i];
+      if (fp.indexOf(u.prefix) === 0) {
+        var inner = u.repoRel ? fp.slice(u.repoRel.length + 1) : fp;
+        return {
+          status: '?',
+          code: '??',
+          relPath: inner,
+          repoRel: u.repoRel,
+          repoName: u.repoName,
+          branch: u.branch,
+          fullRelPath: fp,
+          isDir: false,
+          untracked: true,
+          insertions: 0,
+          deletions: 0
+        };
+      }
+    }
+    return null;
+  }
+
+  function formatFileGitBadgeText(g) {
+    if (!g) return '';
+    if (g.status === '?') return '? 未跟踪';
+    var parts = [g.status];
+    if (g.insertions > 0) parts.push('+' + g.insertions);
+    if (g.deletions > 0) parts.push('-' + g.deletions);
+    return parts.join(' ');
+  }
+
+  function updateFilePreviewGitControls() {
+    ensureFilesGitUi();
+    var f = state.files.currentFile;
+    var g = f ? findFileGitInfo(f.relPath) : null;
+    var isTextLike = f && (f.kind === 'text' || f.kind === 'too_large');
+    if (elFilePreviewGitBadge) {
+      if (g) {
+        var stCls = g.status === '?' ? 'st-Q' : ('st-' + g.status);
+        elFilePreviewGitBadge.className = 'file-git-pill ' + stCls;
+        elFilePreviewGitBadge.textContent = formatFileGitBadgeText(g);
+        elFilePreviewGitBadge.title = 'Git 状态：' + (g.code || g.status) + (g.repoName ? (' · ' + g.repoName) : '') + '（点击切换 Diff）';
+        elFilePreviewGitBadge.style.display = 'inline-flex';
+      } else {
+        elFilePreviewGitBadge.style.display = 'none';
+      }
+    }
+    if (elBtnFileDiffToggle) {
+      var showBtn = Boolean(g && isTextLike && !state.files.editMode);
+      elBtnFileDiffToggle.style.display = showBtn ? 'inline-flex' : 'none';
+      if (showBtn) {
+        elBtnFileDiffToggle.textContent = state.files.diffMode ? '原文件' : '± Diff';
+        elBtnFileDiffToggle.className = state.files.diffMode ? 'btn sm active-btn' : 'btn sm';
+      }
+    }
+  }
+
+  function toggleCurrentFileDiff(forceOn) {
+    var f = state.files.currentFile;
+    if (!f) return;
+    var g = findFileGitInfo(f.relPath);
+    if (!g) {
+      showToast('当前文件暂无未提交 Git 改动');
+      return;
+    }
+    var nextOn = typeof forceOn === 'boolean' ? forceOn : !state.files.diffMode;
+    if (!nextOn) {
+      state.files.diffMode = false;
+      state.files.diffLoading = false;
+      renderCurrentFile({ skipRestoreScroll: false });
+      return;
+    }
+    saveFileScrollPos(f, true);
+    state.files.editMode = false;
+    state.files.diffMode = true;
+    state.files.diffLoading = true;
+    state.files.diffData = null;
+    renderCurrentFile({ skipRestoreScroll: true });
+    var base = getFilesApiBase();
+    if (!base) return;
+    var q = '?root=' + encodeURIComponent(state.files.rootIndex || 0) +
+      '&path=' + encodeURIComponent(g.relPath || f.relPath) +
+      '&repo=' + encodeURIComponent(g.repoRel || '');
+    api('GET', base + '/git-diff' + q).then(function(d) {
+      if (!state.files.currentFile || state.files.currentFile.relPath !== f.relPath || !state.files.diffMode) return;
+      state.files.diffLoading = false;
+      state.files.diffData = Object.assign({ gitInfo: g }, d);
+      renderCurrentFile({ skipRestoreScroll: true });
+    }).catch(function(err) {
+      if (!state.files.currentFile || state.files.currentFile.relPath !== f.relPath || !state.files.diffMode) return;
+      state.files.diffLoading = false;
+      state.files.diffData = { error: err.message, gitInfo: g };
+      renderCurrentFile({ skipRestoreScroll: true });
+    });
+  }
 
   function ensureFilesGitUi() {
-    if (elFilesModeTabs && elFileGitChangesView) return;
     var toolbar = elFilesMask ? elFilesMask.querySelector('.files-toolbar') : null;
     if (toolbar && !elFilesModeTabs) {
       var tabs = document.createElement('div');
@@ -4467,6 +4616,28 @@
       elFilesGitCntPill = document.getElementById('filesGitCntPill');
       elBtnFilesTabTree.addEventListener('click', function() { switchFilesTab('tree'); });
       elBtnFilesTabGit.addEventListener('click', function() { switchFilesTab('git'); });
+    }
+    if (!elFilePreviewGitBadge && elFileCurPath && elFileCurPath.parentNode) {
+      var badge = document.createElement('button');
+      badge.className = 'file-git-pill';
+      badge.id = 'filePreviewGitBadge';
+      badge.type = 'button';
+      badge.style.display = 'none';
+      elFileCurPath.parentNode.insertBefore(badge, elFileCurPath.nextSibling);
+      elFilePreviewGitBadge = badge;
+      badge.addEventListener('click', function() { toggleCurrentFileDiff(); });
+    }
+    if (!elBtnFileDiffToggle && elBtnFileMdToggle && elBtnFileMdToggle.parentNode) {
+      var diffBtn = document.createElement('button');
+      diffBtn.className = 'btn sm';
+      diffBtn.id = 'btnFileDiffToggle';
+      diffBtn.type = 'button';
+      diffBtn.textContent = '± Diff';
+      diffBtn.title = '查看当前文件 Git Diff 差异';
+      diffBtn.style.display = 'none';
+      elBtnFileMdToggle.parentNode.insertBefore(diffBtn, elBtnFileMdToggle.nextSibling);
+      elBtnFileDiffToggle = diffBtn;
+      diffBtn.addEventListener('click', function() { toggleCurrentFileDiff(); });
     }
     if (elFileTreeView && elFileTreeView.parentNode && !elFileGitChangesView) {
       var gitBox = document.createElement('div');
@@ -4607,23 +4778,29 @@
     elFileGitChangesView.innerHTML = html;
   }
 
-  function loadWorkspaceGitChanges(silent) {
+  function loadWorkspaceGitChanges(silent, forceRefresh) {
     ensureFilesGitUi();
     var base = getFilesApiBase();
     if (!base) return;
+    var reqKey = base + '#' + (state.files.rootIndex || 0);
     if (!silent) {
       fileGitState.loading = true;
       renderGitChangesView();
     }
-    api('GET', base + '/git-status?root=' + encodeURIComponent(state.files.rootIndex || 0)).then(function(d) {
+    var q = '?root=' + encodeURIComponent(state.files.rootIndex || 0) + (forceRefresh ? '&refresh=1' : '');
+    api('GET', base + '/git-status' + q).then(function(d) {
       fileGitState.loading = false;
       fileGitState.data = d;
+      fileGitState.rootKey = reqKey;
+      rebuildFileGitIndex();
       var cnt = (d && typeof d.totalChanged === 'number') ? d.totalChanged : 0;
       if (elFilesGitCntPill) {
         elFilesGitCntPill.textContent = String(cnt);
         elFilesGitCntPill.style.display = cnt > 0 ? 'inline-flex' : 'none';
       }
       if (fileGitState.mode === 'git') renderGitChangesView();
+      else renderFileTree();
+      if (state.files.currentFile) updateFilePreviewGitControls();
     }).catch(function(err) {
       fileGitState.loading = false;
       if (!silent && elFileGitChangesView) {
@@ -4713,11 +4890,25 @@
     for (var i = 0; i < entries.length; i++) {
       var e = entries[i];
       var isSel = state.files.currentFile && state.files.currentFile.relPath === e.relPath;
+      var gitBadgeHtml = '';
+      if (e.isDir) {
+        var dirCnt = fileGitState.dirCounts[normGitRelPath(e.relPath)] || 0;
+        if (dirCnt > 0) {
+          gitBadgeHtml = '<span class="tree-git-dir-dot" title="含 ' + dirCnt + ' 项未提交改动">' + (dirCnt > 99 ? '99+' : dirCnt) + '</span>';
+        }
+      } else {
+        var fg = findFileGitInfo(e.relPath);
+        if (fg) {
+          var gCls = fg.status === '?' ? 'st-Q' : ('st-' + fg.status);
+          gitBadgeHtml = '<span class="git-code ' + gCls + ' tree-git-badge" title="Git ' + escHtml(fg.code || fg.status) + '">' + escHtml(fg.status) + '</span>';
+        }
+      }
       html +=
         '<div class="tree-row ' + (isSel ? 'selected' : '') + '" style="padding-left:' + pad + 'px" ' +
           (e.isDir ? ('data-tree-dir="' + escHtml(e.relPath) + '"') : ('data-tree-file="' + escHtml(e.relPath) + '"')) + '>' +
           '<span>' + fileIcon(e) + '</span>' +
           '<span class="tree-name">' + escHtml(e.name) + '</span>' +
+          gitBadgeHtml +
           (!e.isDir ? ('<span class="tree-size">' + escHtml(formatBytesShort(e.size)) + '</span>') : '') +
           '<button class="tree-act" type="button" data-tree-rename="' + escHtml(e.relPath) + '" title="重命名">✎</button>' +
           '<button class="tree-act del" type="button" data-tree-trash="' + escHtml(e.relPath) + '" title="移入.trash">✕</button>' +
@@ -5718,6 +5909,8 @@
     saveFileScrollPos(state.files.currentFile, true);
     state.files.editingParaIdx = -1;
     state.files.selectedParaIdx = -1;
+    state.files.diffMode = false;
+    state.files.diffLoading = false;
     setFileMorePopOpen(false);
     setFilesMaskReadingClass(false);
     openFileSearch(false);
@@ -5769,19 +5962,50 @@
     elBtnFileEditToggle.textContent = state.files.editMode ? '只读' : '编辑';
     elBtnFileSave.style.display = state.files.editMode ? 'inline-flex' : 'none';
     if (elBtnFileSearch) {
-      elBtnFileSearch.style.display = (isTextLike && !state.files.editMode) ? 'inline-flex' : 'none';
+      elBtnFileSearch.style.display = (isTextLike && !state.files.editMode && !state.files.diffMode) ? 'inline-flex' : 'none';
     }
     if (elFileFontCtrl) {
-      elFileFontCtrl.style.display = (viewMode === 'reader' || viewMode === 'md') ? 'inline-flex' : 'none';
+      elFileFontCtrl.style.display = ((viewMode === 'reader' || viewMode === 'md') && !state.files.diffMode) ? 'inline-flex' : 'none';
     }
-    if (f.isMarkdown && !state.files.editMode) {
+    if (f.isMarkdown && !state.files.editMode && !state.files.diffMode) {
       elBtnFileMdToggle.style.display = 'inline-flex';
       elBtnFileMdToggle.textContent = state.files.mdPreview ? '看源码' : '渲染预览';
-    } else if (isProse && !state.files.editMode) {
+    } else if (isProse && !state.files.editMode && !state.files.diffMode) {
       elBtnFileMdToggle.style.display = 'inline-flex';
       elBtnFileMdToggle.textContent = state.files.readerMode ? '源码' : '阅读';
     } else {
       elBtnFileMdToggle.style.display = 'none';
+    }
+    updateFilePreviewGitControls();
+
+    if (state.files.diffMode && !state.files.editMode && isTextLike) {
+      openFileSearch(false);
+      clearFileRail();
+      var gInfo = findFileGitInfo(f.relPath) || (state.files.diffData && state.files.diffData.gitInfo) || null;
+      var totalChangedCnt = (fileGitState.data && Number(fileGitState.data.totalChanged)) || 0;
+      var repoTag = gInfo && gInfo.repoName ? ('📦 ' + gInfo.repoName + (gInfo.branch ? (' (' + gInfo.branch + ')') : '')) : 'Git 差异';
+      var diffHead =
+        '<div class="git-diff-bar" style="margin-bottom:8px">' +
+          '<span class="git-path">' + escHtml(repoTag) + (gInfo ? (' · ' + escHtml(formatFileGitBadgeText(gInfo))) : '') + '</span>' +
+          '<button class="btn sm" type="button" data-preview-diff-act="orig">返回原文</button>' +
+          (totalChangedCnt > 0 ? ('<button class="btn sm" type="button" data-preview-diff-act="all">全部改动 (' + totalChangedCnt + ')</button>') : '') +
+        '</div>';
+      if (state.files.diffLoading) {
+        elFileBody.innerHTML = diffHead + '<div class="item-sub" style="padding:16px;text-align:center">正在加载 Git Diff...</div>';
+      } else if (state.files.diffData && state.files.diffData.error) {
+        elFileBody.innerHTML = diffHead + '<div class="item-sub" style="padding:16px;color:#fda4af">读取 Diff 失败：' + escHtml(state.files.diffData.error) + '</div>';
+      } else {
+        var dd = state.files.diffData || {};
+        var truncNote = dd.truncated ? '<div class="perm-fix" style="margin-bottom:6px">Diff 内容较长，已截断显示前 160 KB</div>' : '';
+        elFileBody.innerHTML =
+          '<div class="git-diff-box">' +
+            diffHead +
+            truncNote +
+            (dd.diff ? renderUnifiedDiffLines(dd.diff) : '<div class="item-sub" style="padding:14px;text-align:center">当前文件暂无文本差异内容</div>') +
+          '</div>';
+      }
+      updateFileCurMeta();
+      return;
     }
 
     if (f.kind === 'image' && !state.files.editMode) {
@@ -5862,6 +6086,9 @@
     api('GET', base + '/content' + q).then(function(f) {
       state.files.currentFile = f;
       state.files.editMode = false;
+      state.files.diffMode = false;
+      state.files.diffLoading = false;
+      state.files.diffData = null;
       state.files.highlightLine = targetLine ? (parseInt(targetLine, 10) || 0) : 0;
       state.files.mdPreview = Boolean(f.isMarkdown && !state.files.highlightLine);
       state.files.readerMode = Boolean(isProseTextFile(f) && !state.files.highlightLine);
@@ -5872,6 +6099,10 @@
       state.files.selectedDir = slash >= 0 ? relPath.slice(0, slash) : '';
       renderFileTree();
       renderCurrentFile();
+      var curKey = base + '#' + (state.files.rootIndex || 0);
+      if (!fileGitState.data || fileGitState.rootKey !== curKey) {
+        loadWorkspaceGitChanges(true, false);
+      }
     }).catch(function(err) {
       showToast('打开文件失败：' + err.message, 3500);
     });
@@ -5965,6 +6196,7 @@
       elFileCurMeta.textContent = formatBytesShort(f.size) + ' · 已保存';
       showToast('已保存 ' + f.name);
       loadTreeDir(state.files.selectedDir || '');
+      loadWorkspaceGitChanges(true, true);
     }).catch(function(err) {
       showToast('保存失败：' + err.message, 3500);
     });
@@ -6827,6 +7059,7 @@
     if (state.files.editMode && state.files.dirty && !confirm('切回只读将放弃未保存改动，继续？')) return;
     if (!state.files.editMode) saveFileScrollPos(state.files.currentFile, true);
     state.files.editingParaIdx = -1;
+    state.files.diffMode = false;
     state.files.editMode = !state.files.editMode;
     if (!state.files.editMode) state.files.dirty = false;
     renderCurrentFile();
@@ -6870,6 +7103,18 @@
       var t = e.target;
       while (t && t !== elFileBody) {
         if (t.getAttribute) {
+          var diffAct = t.getAttribute('data-preview-diff-act');
+          if (diffAct === 'orig') {
+            e.stopPropagation();
+            toggleCurrentFileDiff(false);
+            return;
+          }
+          if (diffAct === 'all') {
+            e.stopPropagation();
+            showFileTreeView();
+            switchFilesTab('git');
+            return;
+          }
           var editIdx = t.getAttribute('data-para-edit');
           if (editIdx !== null) {
             e.stopPropagation();
@@ -6980,7 +7225,10 @@
   elBtnFileSave.addEventListener('click', function(){ saveCurrentFile(false); });
   document.getElementById('btnFileReload').addEventListener('click', function(){
     setFileMorePopOpen(false);
-    if (state.files.currentFile) openWorkspaceFile(state.files.currentFile.relPath);
+    if (state.files.currentFile) {
+      openWorkspaceFile(state.files.currentFile.relPath);
+      loadWorkspaceGitChanges(true, true);
+    }
   });
   document.getElementById('btnFileRename').addEventListener('click', function(){
     setFileMorePopOpen(false);

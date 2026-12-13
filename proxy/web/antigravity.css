@@ -483,6 +483,13 @@ mark.file-hit.cur{background:#fde047;color:#0f172a;box-shadow:0 0 0 1.5px #f59e0
 .git-code.st-A,.git-code.st-Q{background:#123828;color:#4ade80}
 .git-code.st-D{background:#471820;color:#f87171}
 .git-code.st-R{background:#1c2e54;color:#93c5fd}
+.tree-git-badge{margin-left:4px;font-size:10px;padding:0 4px;min-width:16px;line-height:1.45}
+.tree-git-dir-dot{flex:0 0 auto;margin-left:4px;padding:0 5px;border-radius:99px;background:#3b2b10;color:#fbbf24;border:1px solid #6b4e18;font-size:10px;font-weight:700;line-height:1.45}
+.file-git-pill{flex:0 0 auto;display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:99px;border:1px solid transparent;font-family:ui-monospace,Menlo,monospace;font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap}
+.file-git-pill.st-M{background:#3b2b10;color:#fbbf24;border-color:#6b4e18}
+.file-git-pill.st-A,.file-git-pill.st-Q{background:#123828;color:#4ade80;border-color:#1f6446}
+.file-git-pill.st-D{background:#471820;color:#f87171;border-color:#7f2533}
+.file-git-pill.st-R{background:#1c2e54;color:#93c5fd;border-color:#355698}
 .git-path{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,Menlo,monospace;font-size:12px}
 .git-numstat{flex:0 0 auto;font-family:ui-monospace,Menlo,monospace;font-size:11px;display:inline-flex;gap:4px}
 .git-numstat .ins{color:#4ade80}

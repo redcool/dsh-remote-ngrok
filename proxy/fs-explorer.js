@@ -408,9 +408,11 @@ function unquoteGitPath(p) {
   return s;
 }
 
-function parseSingleGitRepoOutputs(statusOut, branchRaw, numRaw, repoRel, repoName) {
+function parseSingleGitRepoOutputs(statusOut, branchRaw, numRaw, repoRel, repoName, stripPrefix) {
   if (statusOut === null) return null;
   const branch = branchRaw ? branchRaw.trim() : '';
+  const prefixNorm = stripPrefix ? String(stripPrefix).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') : '';
+  const prefixSlash = prefixNorm ? (prefixNorm + '/') : '';
 
   const numMap = {};
   for (const line of String(numRaw || '').split(/\r?\n/)) {
@@ -419,7 +421,11 @@ function parseSingleGitRepoOutputs(statusOut, branchRaw, numRaw, repoRel, repoNa
     if (parts.length < 3) continue;
     const ins = parts[0] === '-' ? 0 : (parseInt(parts[0], 10) || 0);
     const del = parts[1] === '-' ? 0 : (parseInt(parts[1], 10) || 0);
-    const p = unquoteGitPath(parts.slice(2).join('\t')).replace(/\\/g, '/');
+    let p = unquoteGitPath(parts.slice(2).join('\t')).replace(/\\/g, '/');
+    if (prefixSlash) {
+      if (!p.startsWith(prefixSlash)) continue;
+      p = p.slice(prefixSlash.length);
+    }
     numMap[p] = { insertions: ins, deletions: del };
   }
 
@@ -433,7 +439,11 @@ function parseSingleGitRepoOutputs(statusOut, branchRaw, numRaw, repoRel, repoNa
     if (arrow >= 0) filePart = filePart.slice(arrow + 4);
     const rawRel = unquoteGitPath(filePart).replace(/\\/g, '/');
     const isDir = rawRel.endsWith('/');
-    const rel = rawRel.replace(/\/+$/, '');
+    let rel = rawRel.replace(/\/+$/, '');
+    if (prefixSlash) {
+      if (!rel.startsWith(prefixSlash)) continue;
+      rel = rel.slice(prefixSlash.length);
+    }
     if (!rel) continue;
     const code = (x + y).trim() || 'M';
     const untracked = x === '?' && y === '?';
@@ -461,23 +471,29 @@ function parseSingleGitRepoOutputs(statusOut, branchRaw, numRaw, repoRel, repoNa
   return { repoRel, repoName, branch, files };
 }
 
-function scanSingleGitRepo(repoDir, repoRel, repoName) {
-  const statusOut = runGitSafe(repoDir, ['status', '--porcelain=v1', '-unormal']);
+function scanSingleGitRepo(repoDir, repoRel, repoName, stripPrefix) {
+  const statusArgs = stripPrefix ? ['status', '--porcelain=v1', '-unormal', '--', '.'] : ['status', '--porcelain=v1', '-unormal'];
+  const statusOut = runGitSafe(repoDir, statusArgs);
   if (statusOut === null) return null;
   const branchRaw = runGitSafe(repoDir, ['rev-parse', '--abbrev-ref', 'HEAD']);
-  const numRaw = runGitSafe(repoDir, ['diff', '--numstat', 'HEAD']) || runGitSafe(repoDir, ['diff', '--numstat']) || '';
-  return parseSingleGitRepoOutputs(statusOut, branchRaw, numRaw, repoRel, repoName);
+  const numArgsHead = stripPrefix ? ['diff', '--numstat', 'HEAD', '--', '.'] : ['diff', '--numstat', 'HEAD'];
+  const numArgsIdx = stripPrefix ? ['diff', '--numstat', '--', '.'] : ['diff', '--numstat'];
+  const numRaw = runGitSafe(repoDir, numArgsHead) || runGitSafe(repoDir, numArgsIdx) || '';
+  return parseSingleGitRepoOutputs(statusOut, branchRaw, numRaw, repoRel, repoName, stripPrefix);
 }
 
-async function scanSingleGitRepoAsync(repoDir, repoRel, repoName) {
-  const statusOut = await runGitSafeAsync(repoDir, ['status', '--porcelain=v1', '-unormal']);
+async function scanSingleGitRepoAsync(repoDir, repoRel, repoName, stripPrefix) {
+  const statusArgs = stripPrefix ? ['status', '--porcelain=v1', '-unormal', '--', '.'] : ['status', '--porcelain=v1', '-unormal'];
+  const statusOut = await runGitSafeAsync(repoDir, statusArgs);
   if (statusOut === null) return null;
+  const numArgsHead = stripPrefix ? ['diff', '--numstat', 'HEAD', '--', '.'] : ['diff', '--numstat', 'HEAD'];
+  const numArgsIdx = stripPrefix ? ['diff', '--numstat', '--', '.'] : ['diff', '--numstat'];
   const [branchRaw, numHead] = await Promise.all([
     runGitSafeAsync(repoDir, ['rev-parse', '--abbrev-ref', 'HEAD']),
-    runGitSafeAsync(repoDir, ['diff', '--numstat', 'HEAD']),
+    runGitSafeAsync(repoDir, numArgsHead),
   ]);
-  const numRaw = numHead !== null ? numHead : (await runGitSafeAsync(repoDir, ['diff', '--numstat']) || '');
-  return parseSingleGitRepoOutputs(statusOut, branchRaw, numRaw, repoRel, repoName);
+  const numRaw = numHead !== null ? numHead : (await runGitSafeAsync(repoDir, numArgsIdx) || '');
+  return parseSingleGitRepoOutputs(statusOut, branchRaw, numRaw, repoRel, repoName, stripPrefix);
 }
 
 function getWorkspaceGitChanges(rootDir) {
@@ -489,27 +505,44 @@ function getWorkspaceGitChanges(rootDir) {
   }
   const repos = [];
   const rootHasGit = fs.existsSync(path.join(rootResolved, '.git'));
+  let detectedGitRepo = rootHasGit;
   if (rootHasGit) {
-    const info = scanSingleGitRepo(rootResolved, '', path.basename(rootResolved) || 'repo');
+    const info = scanSingleGitRepo(rootResolved, '', path.basename(rootResolved) || 'repo', '');
     if (info) repos.push(info);
   } else {
     let entries = [];
     try { entries = fs.readdirSync(rootResolved, { withFileTypes: true }); } catch (e) {}
+    let subRepoCount = 0;
     for (const ent of entries) {
       if (!ent.isDirectory()) continue;
       const name = ent.name;
       if (name.startsWith('.') || DEFAULT_IGNORED_DIRS.has(name.toLowerCase())) continue;
       const childDir = path.join(rootResolved, name);
       if (!fs.existsSync(path.join(childDir, '.git'))) continue;
-      const info = scanSingleGitRepo(childDir, name, name);
+      subRepoCount++;
+      const info = scanSingleGitRepo(childDir, name, name, '');
       if (info && info.files.length > 0) repos.push(info);
+    }
+    if (subRepoCount > 0) {
+      detectedGitRepo = true;
+    } else {
+      const topRaw = runGitSafe(rootResolved, ['rev-parse', '--show-toplevel']);
+      if (topRaw && topRaw.trim()) {
+        const topResolved = path.resolve(topRaw.trim());
+        const subPrefix = path.relative(topResolved, rootResolved).replace(/\\/g, '/');
+        if (!subPrefix.startsWith('..')) {
+          detectedGitRepo = true;
+          const info = scanSingleGitRepo(rootResolved, '', path.basename(rootResolved) || 'repo', subPrefix);
+          if (info && info.files.length > 0) repos.push(info);
+        }
+      }
     }
   }
   let totalChanged = 0;
   for (const r of repos) totalChanged += r.files.length;
   return {
     ok: true,
-    isGitRepo: rootHasGit || repos.length > 0,
+    isGitRepo: detectedGitRepo,
     repos,
     totalChanged,
   };
@@ -529,8 +562,9 @@ async function getWorkspaceGitChangesAsync(rootDir, forceRefresh) {
   }
   const repos = [];
   const rootHasGit = fs.existsSync(path.join(rootResolved, '.git'));
+  let detectedGitRepo = rootHasGit;
   if (rootHasGit) {
-    const info = await scanSingleGitRepoAsync(rootResolved, '', path.basename(rootResolved) || 'repo');
+    const info = await scanSingleGitRepoAsync(rootResolved, '', path.basename(rootResolved) || 'repo', '');
     if (info) repos.push(info);
   } else {
     let entries = [];
@@ -545,16 +579,30 @@ async function getWorkspaceGitChangesAsync(rootDir, forceRefresh) {
         targets.push({ childDir, name });
       }
     }
-    const results = await Promise.all(targets.map((t) => scanSingleGitRepoAsync(t.childDir, t.name, t.name)));
-    for (const info of results) {
-      if (info && info.files.length > 0) repos.push(info);
+    if (targets.length > 0) {
+      detectedGitRepo = true;
+      const results = await Promise.all(targets.map((t) => scanSingleGitRepoAsync(t.childDir, t.name, t.name, '')));
+      for (const info of results) {
+        if (info && info.files.length > 0) repos.push(info);
+      }
+    } else {
+      const topRaw = await runGitSafeAsync(rootResolved, ['rev-parse', '--show-toplevel']);
+      if (topRaw && topRaw.trim()) {
+        const topResolved = path.resolve(topRaw.trim());
+        const subPrefix = path.relative(topResolved, rootResolved).replace(/\\/g, '/');
+        if (!subPrefix.startsWith('..')) {
+          detectedGitRepo = true;
+          const info = await scanSingleGitRepoAsync(rootResolved, '', path.basename(rootResolved) || 'repo', subPrefix);
+          if (info && info.files.length > 0) repos.push(info);
+        }
+      }
     }
   }
   let totalChanged = 0;
   for (const r of repos) totalChanged += r.files.length;
   const out = {
     ok: true,
-    isGitRepo: rootHasGit || repos.length > 0,
+    isGitRepo: detectedGitRepo,
     repos,
     totalChanged,
   };
@@ -613,14 +661,33 @@ function finalizeGitDiffPayload(repoTarget, fileTarget, diffText, synthesized, i
   };
 }
 
-function getWorkspaceGitFileDiff(rootDir, relPath, repoRel) {
-  const repoTarget = resolveSafePath(rootDir, repoRel || '');
-  const fileTarget = resolveSafePath(repoTarget.full, relPath || '');
+function resolveGitDiffTargets(rootDir, relPath, repoRel) {
+  let effRepoRel = String(repoRel || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  let effRelPath = String(relPath || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  const rootResolved = path.resolve(rootDir);
+  if (!effRepoRel && effRelPath && !fs.existsSync(path.join(rootResolved, '.git'))) {
+    const slash = effRelPath.indexOf('/');
+    if (slash > 0) {
+      const seg0 = effRelPath.slice(0, slash);
+      const rest = effRelPath.slice(slash + 1);
+      if (rest && fs.existsSync(path.join(rootResolved, seg0, '.git'))) {
+        effRepoRel = seg0;
+        effRelPath = rest;
+      }
+    }
+  }
+  const repoTarget = resolveSafePath(rootDir, effRepoRel);
+  const fileTarget = resolveSafePath(repoTarget.full, effRelPath);
   if (!fileTarget.rel) {
     const err = new Error('缺少文件路径');
     err.statusCode = 400;
     throw err;
   }
+  return { repoTarget, fileTarget };
+}
+
+function getWorkspaceGitFileDiff(rootDir, relPath, repoRel) {
+  const { repoTarget, fileTarget } = resolveGitDiffTargets(rootDir, relPath, repoRel);
   let diffText = runGitSafe(repoTarget.full, ['diff', 'HEAD', '--', fileTarget.rel]);
   if (diffText === null) {
     diffText = runGitSafe(repoTarget.full, ['diff', '--cached', '--', fileTarget.rel]) ||
@@ -638,13 +705,7 @@ function getWorkspaceGitFileDiff(rootDir, relPath, repoRel) {
 }
 
 async function getWorkspaceGitFileDiffAsync(rootDir, relPath, repoRel) {
-  const repoTarget = resolveSafePath(rootDir, repoRel || '');
-  const fileTarget = resolveSafePath(repoTarget.full, relPath || '');
-  if (!fileTarget.rel) {
-    const err = new Error('缺少文件路径');
-    err.statusCode = 400;
-    throw err;
-  }
+  const { repoTarget, fileTarget } = resolveGitDiffTargets(rootDir, relPath, repoRel);
   let diffText = await runGitSafeAsync(repoTarget.full, ['diff', 'HEAD', '--', fileTarget.rel]);
   if (diffText === null) {
     const cached = await runGitSafeAsync(repoTarget.full, ['diff', '--cached', '--', fileTarget.rel]);

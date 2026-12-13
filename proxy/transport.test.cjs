@@ -210,7 +210,7 @@ test('QA rail highlight sync + auto-scroll, pending reload banner, and manual de
   assert.ok(clientJs.includes('includeDesktop=0'));
   assert.ok(clientJs.includes('renderPendingReloadBanner'));
 });
-test('fs-explorer Git changes & unified diff work for modified and untracked files, plus stepProgress & contextStats', () => {
+test('fs-explorer Git changes & unified diff work for modified and untracked files, plus stepProgress & contextStats', async () => {
   const os = require('node:os');
   const { execFileSync } = require('node:child_process');
   const fsExplorer = require('./fs-explorer.js');
@@ -250,6 +250,43 @@ test('fs-explorer Git changes & unified diff work for modified and untracked fil
     assert.equal(dirDiff.isDir, true);
     assert.ok(dirDiff.diff.includes('idea.txt'));
 
+    // 子目录工作区向上探仓（src/ 本身无 .git）
+    fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'src', 'mod.js'), 'export const a = 1;\n', 'utf8');
+    execFileSync('git', ['add', 'src/mod.js'], { cwd: tmpDir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'add mod'], { cwd: tmpDir, stdio: 'pipe' });
+    fs.writeFileSync(path.join(tmpDir, 'src', 'mod.js'), 'export const a = 2;\n', 'utf8');
+    const subStatus = await fsExplorer.getWorkspaceGitChangesAsync(path.join(tmpDir, 'src'), true);
+    assert.equal(subStatus.isGitRepo, true);
+    assert.equal(subStatus.totalChanged, 1);
+    assert.equal(subStatus.repos[0].files[0].relPath, 'mod.js');
+    assert.equal(subStatus.repos[0].files[0].fullRelPath, 'mod.js');
+    const subDiff = await fsExplorer.getWorkspaceGitFileDiffAsync(path.join(tmpDir, 'src'), 'mod.js', '');
+    assert.ok(subDiff.diff.includes('+export const a = 2;'));
+
+    // 多仓父目录：全干净时 isGitRepo 仍为 true；有改动时自动拆解 repoRel
+    const multiDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-multi-git-'));
+    try {
+      const childRepo = path.join(multiDir, 'childA');
+      fs.mkdirSync(childRepo, { recursive: true });
+      execFileSync('git', ['init'], { cwd: childRepo, stdio: 'pipe' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: childRepo, stdio: 'pipe' });
+      execFileSync('git', ['config', 'user.name', 'Tester'], { cwd: childRepo, stdio: 'pipe' });
+      fs.writeFileSync(path.join(childRepo, 'index.js'), 'console.log(1);\n', 'utf8');
+      execFileSync('git', ['add', '.'], { cwd: childRepo, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: childRepo, stdio: 'pipe' });
+      const cleanMulti = await fsExplorer.getWorkspaceGitChangesAsync(multiDir, true);
+      assert.equal(cleanMulti.isGitRepo, true, 'clean multi-repo root must still report isGitRepo=true');
+      assert.equal(cleanMulti.totalChanged, 0);
+      fs.writeFileSync(path.join(childRepo, 'index.js'), 'console.log(2);\n', 'utf8');
+      const autoSplitDiff = await fsExplorer.getWorkspaceGitFileDiffAsync(multiDir, 'childA/index.js', '');
+      assert.equal(autoSplitDiff.repoRel, 'childA');
+      assert.equal(autoSplitDiff.relPath, 'index.js');
+      assert.ok(autoSplitDiff.diff.includes('+console.log(2);'));
+    } finally {
+      fs.rmSync(multiDir, { recursive: true, force: true });
+    }
+
     // 校验 buildSessionOutline contextStats（同时覆盖 agy 真实 parameters/output 字段）
     const outline = buildSessionOutline([
       { id: 'u1', role: 'user', text: '请帮我优化章节结构' },
@@ -267,7 +304,7 @@ test('fs-explorer Git changes & unified diff work for modified and untracked fil
 
     // 校验前端桌面平齐特性契约（无自动上下文长会话提示条，保留 /compact 手动入口与单轮耗时/Token 缩写）
     const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
-    for (const sym of ['switchFilesTab', 'openGitFileDiff', 'openImgLightbox', 'openSlashPalette', 'renderStepProgressHtml', 'formatDurationSec', 'formatCompactTokens', 'SLASH_PRESETS']) {
+    for (const sym of ['switchFilesTab', 'openGitFileDiff', 'findFileGitInfo', 'updateFilePreviewGitControls', 'toggleCurrentFileDiff', 'openImgLightbox', 'openSlashPalette', 'renderStepProgressHtml', 'formatDurationSec', 'formatCompactTokens', 'SLASH_PRESETS']) {
       assert.ok(clientJs.includes(sym), 'missing ' + sym);
     }
     assert.equal(clientJs.includes('updateContextHintBar'), false, 'auto long-context hint banner should be removed');
