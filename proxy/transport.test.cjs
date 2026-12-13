@@ -459,3 +459,101 @@ test('turn duration, token delta, /compact auto-reply, CHECKPOINT replay & persi
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('per-session profile JSON store, API isolation, stale-timestamp protection & client anti-crosstalk guards', async () => {
+  const os = require('os');
+  const http = require('http');
+  const ag = require('./antigravity');
+  // 1. 键名净化防路径穿越 + 时间戳保护合并
+  assert.equal(ag.sanitizeSessionProfileKey('../evil/../../sess:1'), 'evil_sess_1');
+  const mergedNew = ag.mergeSessionProfilePatch(
+    { scroll: { mid: 'm20', idx: 20, relTop: -5, atBottom: false, savedAt: 2000 }, draft: 'hi', ui: { theme: 'dark' } },
+    { scroll: { mid: 'm10', idx: 10, relTop: 0, atBottom: false, savedAt: 1000 }, ui: { fontSize: 16 } },
+    'conv_1',
+  );
+  assert.equal(mergedNew.scroll.mid, 'm20', 'older scroll timestamp must not overwrite newer anchor');
+  assert.equal(mergedNew.ui.theme, 'dark');
+  assert.equal(mergedNew.ui.fontSize, 16);
+
+  // 2. 服务端按会话独立 JSON 文件落盘 + GET/PATCH /profile + GET /sessions/:id 附带 profile + 跨会话严格隔离
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-sess-prof-'));
+  const profilesDir = path.join(tmpDir, 'session-profiles');
+  const sessionsFile = path.join(tmpDir, 'ag_sessions.json');
+  const cfgFile = path.join(tmpDir, 'cfg.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({ antigravity: { projects: [{ id: 'p1', name: 'P1', cwd: tmpDir }] } }));
+  const adapter = ag.createAntigravityAdapter({
+    cliDataDir: tmpDir,
+    desktopDataDir: path.join(tmpDir, 'desk'),
+    configFile: cfgFile,
+    sessionsFile,
+    sessionProfilesDir: profilesDir,
+    log: () => {},
+  });
+  const sA = adapter._internal.createSession({ projectId: 'p1', cwd: tmpDir, title: 'Session A' });
+  const sB = adapter._internal.createSession({ projectId: 'p1', cwd: tmpDir, title: 'Session B' });
+  sA.conversationId = 'aaaaaaaa-1111-2222-3333-444444444444';
+  sB.conversationId = 'bbbbbbbb-1111-2222-3333-444444444444';
+
+  const server = http.createServer((req, res) => adapter.handleRequest(req, res, { log: () => {} }));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  const reqJson = (method, urlPath, body) => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: urlPath, method, headers: body ? { 'Content-Type': 'application/json' } : {} }, (res) => {
+      let data = '';
+      res.on('data', (c) => { data += c; });
+      res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(data) }));
+    });
+    req.on('error', reject);
+    if (body) req.write(JSON.stringify(body));
+    req.end();
+  });
+
+  try {
+    const pA = await reqJson('PATCH', '/ag/api/sessions/' + sA.id + '/profile', {
+      scroll: { mid: 'a_m12', idx: 12, relTop: -14.5, atBottom: false, savedAt: 5000 },
+      draft: 'draft for A',
+      ui: { lastFilePath: 'README.md' },
+    });
+    assert.equal(pA.status, 200);
+    assert.equal(pA.json.profile.scroll.mid, 'a_m12');
+
+    const pB = await reqJson('PATCH', '/ag/api/sessions/' + sB.id + '/profile', {
+      scroll: { mid: 'b_m88', idx: 88, relTop: 8, atBottom: false, savedAt: 5001 },
+      draft: 'draft for B',
+    });
+    assert.equal(pB.status, 200);
+    assert.equal(pB.json.profile.scroll.mid, 'b_m88');
+
+    // 等待异步原子落盘完成，验证磁盘上确实为每个会话生成了独立 JSON 文件
+    await new Promise((r) => setTimeout(r, 120));
+    const fileA = path.join(profilesDir, sA.conversationId + '.json');
+    const fileB = path.join(profilesDir, sB.conversationId + '.json');
+    assert.equal(fs.existsSync(fileA), true);
+    assert.equal(fs.existsSync(fileB), true);
+    assert.equal(JSON.parse(fs.readFileSync(fileA, 'utf8')).scroll.mid, 'a_m12');
+    assert.equal(JSON.parse(fs.readFileSync(fileB, 'utf8')).scroll.mid, 'b_m88');
+
+    // GET /ag/api/sessions/:id 快照自带 profile，且 A/B 互不串台
+    const snapA = await reqJson('GET', '/ag/api/sessions/' + sA.id + '?limit=20&compactTools=1');
+    const snapB = await reqJson('GET', '/ag/api/sessions/' + sB.id + '?limit=20&compactTools=1');
+    assert.equal(snapA.json.profile.scroll.mid, 'a_m12');
+    assert.equal(snapA.json.profile.draft, 'draft for A');
+    assert.equal(snapB.json.profile.scroll.mid, 'b_m88');
+    assert.equal(snapB.json.profile.draft, 'draft for B');
+
+    // 校验前端逐会话独立 Profile 与 4 道防串台门禁均存在且严格 ES5
+    const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+    for (const sym of ['SESSION_PROFILE_KEY_PREFIX', 'resolveSessionProfileKey', 'mergeServerSessionProfile', 'updateSessionProfile', 'renderedSessionId', 'switchingLock', 'cancelPendingScrollPosSave']) {
+      assert.ok(clientJs.includes(sym), 'missing ' + sym);
+    }
+    const pStart = clientJs.indexOf('// ===== 逐会话独立配置文件管理');
+    const pEnd = clientJs.indexOf('function clearSearchMarks(', pStart);
+    const profSec = clientJs.slice(pStart, pEnd);
+    assert.equal(/\b(const|let)\s+/.test(profSec), false, 'profile manager must be ES5');
+    assert.equal(/=>/.test(profSec), false, 'profile manager must not use arrow functions');
+  } finally {
+    server.close();
+    adapter.shutdown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

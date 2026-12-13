@@ -21,6 +21,9 @@
     drawerQuery: '',
     activeId: null,
     activeSession: null,
+    renderedSessionId: '',
+    switchingLock: false,
+    suppressScrollSaveUntil: 0,
     sessionCache: {},
     sessionCacheOrder: [],
     switchSeq: 0,
@@ -937,7 +940,8 @@
   }
 
   function restoreAnchor(anchor) {
-    if (!anchor) return;
+    if (!anchor) return false;
+    state.suppressScrollSaveUntil = Date.now() + 260;
     if (anchor.mid) {
       var target = findMsgElementById(anchor.mid);
       if (target) {
@@ -948,30 +952,257 @@
           if (Math.abs(deltaRel) > 0.5) {
             elChat.scrollTop += deltaRel;
           }
-          return;
+          return true;
         }
         if (typeof anchor.prevTop === 'number') {
           var delta = target.getBoundingClientRect().top - anchor.prevTop;
           if (Math.abs(delta) > 0.5) {
             elChat.scrollTop += delta;
           }
-          return;
+          return true;
         }
       }
     }
-    if (typeof anchor.scrollTop === 'number' && anchor.scrollTop >= 0) {
+    if (typeof anchor.idx === 'number' && anchor.idx >= 0) {
+      var nodes = elChatStream.querySelectorAll('.msg[data-idx]');
+      var closest = null;
+      var bestDiff = Infinity;
+      for (var i = 0; i < nodes.length; i++) {
+        var nIdx = parseInt(nodes[i].getAttribute('data-idx'), 10);
+        if (isNaN(nIdx)) continue;
+        var diff = Math.abs(nIdx - anchor.idx);
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          closest = nodes[i];
+        }
+      }
+      if (closest && bestDiff <= 3) {
+        var cRect = elChat.getBoundingClientRect();
+        var tRel = closest.getBoundingClientRect().top - cRect.top;
+        var wantRel = typeof anchor.relTop === 'number' ? anchor.relTop : 12;
+        elChat.scrollTop += (tRel - wantRel);
+        return true;
+      }
+    }
+    if (anchor.allowScrollTopFallback && typeof anchor.scrollTop === 'number' && anchor.scrollTop >= 0) {
       elChat.scrollTop = anchor.scrollTop;
+      return true;
+    }
+    return false;
+  }
+
+  // ===== 逐会话独立配置文件管理（前端独立 key + 后端 proxy/session-profiles/<key>.json 双层同步） =====
+  var LEGACY_SCROLL_POS_STORAGE_KEY = 'ag_chat_scroll_pos_v1';
+  var SESSION_PROFILE_KEY_PREFIX = 'ag_sess_profile_v1:';
+  var SCROLL_POS_TTL_MS = 30 * 24 * 3600 * 1000;
+  var scrollPosSaveTimer = null;
+  var profileSyncTimers = {};
+  var profileSyncPending = {};
+
+  function sanitizeProfileKeyClient(rawKey) {
+    return String(rawKey || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '').slice(0, 96);
+  }
+
+  function resolveSessionProfileKey(sid, sessObj) {
+    var convId = '';
+    if (sessObj && sessObj.conversationId) {
+      convId = sessObj.conversationId;
+    } else if (state.activeSession && state.activeSession.id === sid && state.activeSession.conversationId) {
+      convId = state.activeSession.conversationId;
+    } else if (state.sessionCache && state.sessionCache[sid] && state.sessionCache[sid].snap && state.sessionCache[sid].snap.conversationId) {
+      convId = state.sessionCache[sid].snap.conversationId;
+    } else if (Array.isArray(state.sessions)) {
+      for (var i = 0; i < state.sessions.length; i++) {
+        if (state.sessions[i] && state.sessions[i].id === sid && state.sessions[i].conversationId) {
+          convId = state.sessions[i].conversationId;
+          break;
+        }
+      }
+    }
+    return sanitizeProfileKeyClient(convId) || sanitizeProfileKeyClient(sid);
+  }
+
+  function readRawProfileKey(safeKey) {
+    if (!safeKey) return null;
+    try {
+      var raw = localStorage.getItem(SESSION_PROFILE_KEY_PREFIX + safeKey);
+      if (!raw) return null;
+      var parsed = JSON.parse(raw);
+      return (parsed && typeof parsed === 'object') ? parsed : null;
+    } catch (e) {
+      return null;
     }
   }
 
-  var SCROLL_POS_STORAGE_KEY = 'ag_chat_scroll_pos_v1';
-  var SCROLL_POS_TTL_MS = 12 * 3600 * 1000;
-  var scrollPosSaveTimer = null;
+  function writeRawProfileKey(safeKey, prof) {
+    if (!safeKey || !prof) return;
+    try {
+      localStorage.setItem(SESSION_PROFILE_KEY_PREFIX + safeKey, JSON.stringify(prof));
+    } catch (e) {}
+  }
+
+  function loadLegacyScrollPosForSid(sid) {
+    if (!sid) return null;
+    try {
+      var raw = localStorage.getItem(LEGACY_SCROLL_POS_STORAGE_KEY);
+      if (!raw) return null;
+      var parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return null;
+      var rec = parsed[sid];
+      return (rec && typeof rec === 'object') ? rec : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function loadSessionProfile(sid, sessObj) {
+    if (!sid) return null;
+    var primaryKey = resolveSessionProfileKey(sid, sessObj);
+    var sidKey = sanitizeProfileKeyClient(sid);
+    var prof = readRawProfileKey(primaryKey);
+    if (!prof && sidKey && sidKey !== primaryKey) {
+      prof = readRawProfileKey(sidKey);
+    }
+    if (!prof) {
+      var legacyScroll = loadLegacyScrollPosForSid(sid);
+      var legacyDraft = '';
+      try { legacyDraft = localStorage.getItem('ag_draft_' + sid) || ''; } catch (e) {}
+      if (legacyScroll || legacyDraft) {
+        prof = {
+          version: 1,
+          sessionKey: primaryKey || sidKey,
+          updatedAt: Date.now(),
+          scroll: legacyScroll ? {
+            mid: legacyScroll.mid || '',
+            idx: typeof legacyScroll.idx === 'number' ? legacyScroll.idx : -1,
+            relTop: typeof legacyScroll.relTop === 'number' ? legacyScroll.relTop : 0,
+            atBottom: Boolean(legacyScroll.atBottom),
+            savedAt: Number(legacyScroll.savedAt) || Date.now()
+          } : null,
+          draft: legacyDraft,
+          ui: {}
+        };
+        if (primaryKey) writeRawProfileKey(primaryKey, prof);
+      }
+    }
+    if (!prof) {
+      prof = {
+        version: 1,
+        sessionKey: primaryKey || sidKey,
+        updatedAt: 0,
+        scroll: null,
+        draft: '',
+        ui: {}
+      };
+    }
+    if (!prof.ui || typeof prof.ui !== 'object') prof.ui = {};
+    return prof;
+  }
+
+  function mergeServerSessionProfile(sid, serverProf, sessObj) {
+    if (!sid || !serverProf || typeof serverProf !== 'object') return loadSessionProfile(sid, sessObj);
+    var primaryKey = resolveSessionProfileKey(sid, sessObj);
+    var localProf = loadSessionProfile(sid, sessObj);
+    var merged = {
+      version: 1,
+      sessionKey: primaryKey || serverProf.sessionKey || localProf.sessionKey || sid,
+      updatedAt: Math.max(Number(localProf.updatedAt) || 0, Number(serverProf.updatedAt) || 0),
+      scroll: localProf.scroll || null,
+      draft: localProf.draft || '',
+      ui: Object.assign({}, serverProf.ui || {}, localProf.ui || {})
+    };
+    var locScrollTs = (localProf.scroll && Number(localProf.scroll.savedAt)) || 0;
+    var srvScrollTs = (serverProf.scroll && Number(serverProf.scroll.savedAt)) || 0;
+    if (serverProf.scroll && srvScrollTs > locScrollTs) {
+      merged.scroll = serverProf.scroll;
+    }
+    if (!merged.draft && typeof serverProf.draft === 'string' && serverProf.draft) {
+      if ((Number(serverProf.updatedAt) || 0) >= (Number(localProf.updatedAt) || 0)) {
+        merged.draft = serverProf.draft;
+      }
+    }
+    if (primaryKey) writeRawProfileKey(primaryKey, merged);
+    return merged;
+  }
+
+  function flushSessionProfileSync(sid, useKeepalive) {
+    if (!sid) return;
+    if (profileSyncTimers[sid]) {
+      clearTimeout(profileSyncTimers[sid]);
+      delete profileSyncTimers[sid];
+    }
+    var patch = profileSyncPending[sid];
+    if (!patch) return;
+    delete profileSyncPending[sid];
+    var url = '/ag/api/sessions/' + encodeURIComponent(sid) + '/profile';
+    var bodyStr = JSON.stringify(patch);
+    try {
+      fetch(url, {
+        method: 'PATCH',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: bodyStr,
+        keepalive: Boolean(useKeepalive)
+      }).catch(function() {});
+    } catch (e) {}
+  }
+
+  function updateSessionProfile(sid, patch, opts) {
+    if (!sid || !patch || typeof patch !== 'object') return null;
+    var o = opts || {};
+    var sessObj = o.sessObj || (state.activeSession && state.activeSession.id === sid ? state.activeSession : null);
+    var primaryKey = resolveSessionProfileKey(sid, sessObj);
+    var cur = loadSessionProfile(sid, sessObj);
+    var next = {
+      version: 1,
+      sessionKey: primaryKey || cur.sessionKey || sid,
+      updatedAt: Date.now(),
+      scroll: cur.scroll || null,
+      draft: typeof cur.draft === 'string' ? cur.draft : '',
+      ui: Object.assign({}, cur.ui || {})
+    };
+    if (Object.prototype.hasOwnProperty.call(patch, 'scroll')) {
+      next.scroll = patch.scroll;
+    }
+    if (typeof patch.draft === 'string') {
+      next.draft = patch.draft;
+    }
+    if (patch.ui && typeof patch.ui === 'object') {
+      next.ui = Object.assign({}, next.ui, patch.ui);
+    }
+    if (primaryKey) writeRawProfileKey(primaryKey, next);
+
+    if (!o.localOnly) {
+      var prevPending = profileSyncPending[sid] || {};
+      var mergedPatch = Object.assign({}, prevPending, patch);
+      if (prevPending.ui || patch.ui) {
+        mergedPatch.ui = Object.assign({}, prevPending.ui || {}, patch.ui || {});
+      }
+      profileSyncPending[sid] = mergedPatch;
+      if (o.syncNow) {
+        flushSessionProfileSync(sid, Boolean(o.keepalive));
+      } else {
+        if (profileSyncTimers[sid]) clearTimeout(profileSyncTimers[sid]);
+        profileSyncTimers[sid] = setTimeout(function() {
+          flushSessionProfileSync(sid, false);
+        }, 420);
+      }
+    }
+    return next;
+  }
+
+  function cancelPendingScrollPosSave() {
+    if (scrollPosSaveTimer) {
+      clearTimeout(scrollPosSaveTimer);
+      scrollPosSaveTimer = null;
+    }
+  }
 
   function captureReadingAnchor() {
     if (!elChat || !elChatStream) return null;
     var atBottom = isNearBottom();
     var nodes = elChatStream.querySelectorAll('.msg[data-mid]');
+    if (!nodes.length) return null;
     var chatRect = elChat.getBoundingClientRect();
     var bestNode = null;
     for (var i = 0; i < nodes.length; i++) {
@@ -981,7 +1212,7 @@
         break;
       }
     }
-    if (!bestNode && nodes.length > 0) bestNode = nodes[0];
+    if (!bestNode) bestNode = nodes[0];
     var mid = bestNode ? (bestNode.getAttribute('data-mid') || '') : '';
     var rawIdx = bestNode ? parseInt(bestNode.getAttribute('data-idx'), 10) : -1;
     var relTop = bestNode ? (bestNode.getBoundingClientRect().top - chatRect.top) : 0;
@@ -989,62 +1220,47 @@
       mid: mid,
       idx: isNaN(rawIdx) ? -1 : rawIdx,
       relTop: Math.round(relTop * 10) / 10,
-      scrollTop: Math.round(elChat.scrollTop),
       atBottom: atBottom,
       savedAt: Date.now()
     };
   }
 
-  function loadScrollPosMap() {
-    try {
-      var raw = localStorage.getItem(SCROLL_POS_STORAGE_KEY);
-      if (!raw) return {};
-      var parsed = JSON.parse(raw);
-      return (parsed && typeof parsed === 'object') ? parsed : {};
-    } catch (e) {
-      return {};
-    }
-  }
-
-  function saveSessionScrollPos(sid, forceAtBottom) {
-    if (!sid || !state.activeSession || state.activeId !== sid) return;
+  function saveSessionScrollPos(sid, forceAtBottom, syncNow, useKeepalive) {
+    if (!sid || state.activeId !== sid || state.renderedSessionId !== sid) return;
+    if (state.switchingLock || state.win.loading) return;
+    if (!state.activeSession || state.activeSession.id !== sid) return;
     if (!state.activeSession.messages || !state.activeSession.messages.length) return;
     var anchor = captureReadingAnchor();
     if (!anchor) return;
     if (forceAtBottom) anchor.atBottom = true;
-    try {
-      var map = loadScrollPosMap();
-      map[sid] = anchor;
-      var keys = Object.keys(map);
-      if (keys.length > 20) {
-        keys.sort(function(a, b) {
-          return ((map[b] && map[b].savedAt) || 0) - ((map[a] && map[a].savedAt) || 0);
-        });
-        var trimmed = {};
-        for (var i = 0; i < 20; i++) trimmed[keys[i]] = map[keys[i]];
-        map = trimmed;
-      }
-      localStorage.setItem(SCROLL_POS_STORAGE_KEY, JSON.stringify(map));
-    } catch (e) {}
+    updateSessionProfile(sid, { scroll: anchor }, {
+      sessObj: state.activeSession,
+      syncNow: Boolean(syncNow),
+      keepalive: Boolean(useKeepalive)
+    });
   }
 
-  function loadSessionScrollPos(sid) {
+  function loadSessionScrollPos(sid, sessObj) {
     if (!sid) return null;
-    var map = loadScrollPosMap();
-    var rec = map[sid];
+    var prof = loadSessionProfile(sid, sessObj);
+    var rec = prof && prof.scroll;
     if (!rec || typeof rec !== 'object') return null;
     if (rec.savedAt && (Date.now() - Number(rec.savedAt)) > SCROLL_POS_TTL_MS) return null;
     return rec;
   }
 
   function scheduleSaveSessionScrollPos() {
-    if (!state.activeId) return;
-    if (scrollPosSaveTimer) clearTimeout(scrollPosSaveTimer);
+    if (!state.activeId || state.switchingLock || state.win.loading) return;
+    if (state.renderedSessionId !== state.activeId) return;
+    if (Date.now() < state.suppressScrollSaveUntil) return;
+    cancelPendingScrollPosSave();
     var sid = state.activeId;
     scrollPosSaveTimer = setTimeout(function() {
       scrollPosSaveTimer = null;
-      if (state.activeId === sid) saveSessionScrollPos(sid, false);
-    }, 160);
+      if (state.activeId === sid && state.renderedSessionId === sid && !state.switchingLock && !state.win.loading) {
+        saveSessionScrollPos(sid, false, false, false);
+      }
+    }, 180);
   }
 
   function clearSearchMarks(rootEl) {
@@ -1136,11 +1352,13 @@
   function renderChat(forceScroll, anchorOpts) {
     var s = state.activeSession;
     if (!s) {
+      state.renderedSessionId = '';
       elChatStream.innerHTML = '<div class="empty"><h2>Antigravity 远程工作台</h2><p>在左侧栏选择项目继续会话或新建对话；PC 与手机共享同一套实时会话。</p></div>';
       updateJumpBtn();
       return;
     }
     if (!s.messages || s.messages.length === 0) {
+      state.renderedSessionId = s.id || state.activeId || '';
       elChatStream.innerHTML =
         '<div class="empty"><h2>' + escHtml(s.projectName) + '</h2>' +
         '<p>' + escHtml(s.cwd) + '</p>' +
@@ -1173,14 +1391,19 @@
     }
     elChatStream.innerHTML = html;
     applySearchHighlights();
+    state.suppressScrollSaveUntil = Date.now() + 260;
     if (anchorOpts) {
-      restoreAnchor(anchorOpts);
+      var restored = restoreAnchor(anchorOpts);
+      if (!restored && isAtWindowTail()) {
+        scrollToBottom(true);
+      }
       updateJumpBtn();
     } else if (isAtWindowTail()) {
       scrollToBottom(forceScroll || near);
     } else {
       updateJumpBtn();
     }
+    state.renderedSessionId = s.id || state.activeId || '';
     updateActiveQaTick();
   }
 
@@ -1312,6 +1535,7 @@
   }
 
   function onChatScroll() {
+    if (state.switchingLock) return;
     updateJumpBtn();
     updateActiveQaTick();
     scheduleSaveSessionScrollPos();
@@ -1833,25 +2057,23 @@
   }
 
   function saveSessionDraft(sid) {
-    if (!elInput) return;
-    var key = getDraftKey(sid);
+    if (!elInput || !sid) return;
     var val = elInput.value || '';
-    try {
-      if (val.trim()) localStorage.setItem(key, val);
-      else localStorage.removeItem(key);
-    } catch (e) {}
+    updateSessionProfile(sid, { draft: val.trim() ? val : '' }, { syncNow: false });
+    try { localStorage.removeItem(getDraftKey(sid)); } catch (e) {}
   }
 
   function restoreSessionDraft(sid) {
     if (!elInput) return;
-    var val = '';
-    try { val = localStorage.getItem(getDraftKey(sid)) || ''; } catch (e) {}
+    var prof = sid ? loadSessionProfile(sid) : null;
+    var val = (prof && typeof prof.draft === 'string') ? prof.draft : '';
     elInput.value = val;
     autoResize();
     updateComposerButtons();
   }
 
   function clearSessionDraft(sid) {
+    if (sid) updateSessionProfile(sid, { draft: '' }, { syncNow: false });
     try { localStorage.removeItem(getDraftKey(sid)); } catch (e) {}
   }
 
@@ -3332,6 +3554,7 @@
   }
 
   function renderSwitchingSkeleton(sid) {
+    state.renderedSessionId = '';
     var knownTitle = '';
     for (var i = 0; i < state.sessions.length; i++) {
       if (state.sessions[i] && state.sessions[i].id === sid) {
@@ -3361,6 +3584,36 @@
   function applyLoadedSessionPayload(sid, snap, outline, isSwrRefresh, renderOpts) {
     if (!snap || sid !== state.activeId) return;
     var opts = renderOpts || {};
+    if (opts.profile) {
+      mergeServerSessionProfile(sid, opts.profile, snap);
+      if (!isSwrRefresh && elInput && !elInput.value) {
+        restoreSessionDraft(sid);
+      }
+    }
+
+    // 门禁 4：若当前正在切换锁定、正在加载历史切片、或用户正停留在历史滑动窗口，
+    // 后台 SWR 静默刷新绝不覆盖当前窗口与滚动位置，只同步状态/标题/大纲/底部未读角标。
+    if (isSwrRefresh && (state.switchingLock || state.win.loading || (state.activeSession && !isAtWindowTail()))) {
+      if (state.activeSession && state.activeSession.id === sid) {
+        var swrTotal = typeof snap.totalMessages === 'number'
+          ? snap.totalMessages
+          : (Array.isArray(snap.messages) ? snap.messages.length : state.win.totalMessages);
+        if (swrTotal > state.win.totalMessages) {
+          state.win.totalMessages = swrTotal;
+          state.win.hasUnreadBelow = true;
+        }
+        state.activeSession.status = snap.status;
+        state.activeSession.title = snap.title;
+        if (snap.lastActivityTs) state.activeSession.lastActivityTs = snap.lastActivityTs;
+        markServerConnected();
+        updateHeader();
+        syncActiveSessionIntoList();
+        updateJumpBtn();
+      }
+      if (outline) applyOutlineData(outline);
+      return;
+    }
+
     var prevDigest = isSwrRefresh ? buildSessionSnapDigest(state.activeSession) : '';
     var nextDigest = buildSessionSnapDigest(snap);
     putCachedSessionEntry(sid, snap, outline !== undefined ? outline : undefined);
@@ -3371,7 +3624,7 @@
       return;
     }
 
-    // 决定渲染后的滚动行为：后台切回/SWR刷新/重载恢复均优先尊重用户当前或记忆的阅读锚点
+    // 决定渲染后的滚动行为：后台切回/SWR刷新/跨端恢复均优先尊重该会话独立配置文件的阅读锚点
     var restoreAnchorObj = null;
     var needAroundIdx = -1;
     var shouldScrollBottom = true;
@@ -3380,11 +3633,11 @@
         restoreAnchorObj = opts.anchor;
         shouldScrollBottom = false;
       }
-    } else if (isSwrRefresh && state.activeSession && !isNearBottom()) {
+    } else if (isSwrRefresh && state.activeSession && state.renderedSessionId === sid && !isNearBottom()) {
       restoreAnchorObj = captureReadingAnchor();
       shouldScrollBottom = false;
     } else if (!isSwrRefresh) {
-      var savedPos = loadSessionScrollPos(sid);
+      var savedPos = loadSessionScrollPos(sid, snap);
       if (savedPos && !savedPos.atBottom) {
         if (hasMsgIdInList(snap.messages, savedPos.mid)) {
           restoreAnchorObj = savedPos;
@@ -3413,25 +3666,49 @@
     markServerConnected();
     updateHeader();
     syncActiveSessionIntoList();
+
+    // 门禁 3：若记忆锚点在更早的历史窗口，先保持切换锁并一步拉取 around 切片后再渲染，彻底消除二次大跳与末尾误写
+    if (needAroundIdx >= 0 && !state.win.loading) {
+      var restoreSeq = state.switchSeq;
+      state.switchingLock = true;
+      state.renderedSessionId = '';
+      state.win.loading = true;
+      if (outline) applyOutlineData(outline);
+      else loadSessionOutline(sid);
+      api('GET', '/ag/api/sessions/' + encodeURIComponent(sid) + '/messages?around=' + needAroundIdx + '&limit=' + state.win.windowSize + '&compactTools=1')
+        .then(function(d) {
+          state.win.loading = false;
+          if (restoreSeq !== state.switchSeq || sid !== state.activeId || !state.activeSession) return;
+          if (d && Array.isArray(d.messages) && d.messages.length) {
+            state.activeSession.messages = d.messages;
+            syncWindowMetaFromPayload(d);
+            putCachedSessionEntry(sid, state.activeSession, undefined);
+          }
+          state.win.lastSlideAt = Date.now() + 350;
+          state.suppressScrollSaveUntil = Date.now() + 300;
+          renderChat(false, restoreAnchorObj);
+          state.switchingLock = false;
+          if (state.search.open && state.search.query) runChatSearch();
+        })
+        .catch(function() {
+          state.win.loading = false;
+          if (restoreSeq !== state.switchSeq || sid !== state.activeId || !state.activeSession) return;
+          state.suppressScrollSaveUntil = Date.now() + 300;
+          renderChat(true);
+          state.switchingLock = false;
+        });
+      if (elHandoffMask.className.indexOf('open') >= 0) loadHandoffDoc();
+      if (elFilesMask.className.indexOf('open') >= 0) initFilesPanel(true);
+      return;
+    }
+
+    state.suppressScrollSaveUntil = Date.now() + 260;
     if (restoreAnchorObj) {
       renderChat(false, restoreAnchorObj);
     } else {
       renderChat(shouldScrollBottom);
     }
-    if (needAroundIdx >= 0 && !state.win.loading) {
-      var restoreSeq = state.switchSeq;
-      state.win.loading = true;
-      api('GET', '/ag/api/sessions/' + encodeURIComponent(sid) + '/messages?around=' + needAroundIdx + '&limit=' + state.win.windowSize + '&compactTools=1')
-        .then(function(d) {
-          state.win.loading = false;
-          if (restoreSeq !== state.switchSeq || sid !== state.activeId || !state.activeSession || !d || !Array.isArray(d.messages)) return;
-          state.activeSession.messages = d.messages;
-          syncWindowMetaFromPayload(d);
-          state.win.lastSlideAt = Date.now() + 350;
-          renderChat(false, restoreAnchorObj);
-        })
-        .catch(function() { state.win.loading = false; });
-    }
+    state.switchingLock = false;
     if (outline) {
       applyOutlineData(outline);
     } else {
@@ -3444,18 +3721,29 @@
 
   function connectSession(sid, preloaded, opts) {
     var connectOpts = opts || {};
-    var isSameSessionReconnect = Boolean(connectOpts.preserveScroll && state.activeId === sid && state.activeSession);
-    if (state.activeId && state.activeId !== sid) {
-      saveSessionScrollPos(state.activeId, false);
-      saveSessionDraft(state.activeId);
-      if (state.activeSession) putCachedSessionEntry(state.activeId, state.activeSession, undefined);
+    var prevSid = state.activeId;
+    var isSameSessionReconnect = Boolean(connectOpts.preserveScroll && prevSid === sid && state.activeSession && state.renderedSessionId === sid);
+    // 门禁 1 & 2：切换前立刻取消挂起定时器并把旧会话位置/草稿实锤落盘，再拉上 switchingLock 清空旧 DOM 归属，杜绝串写
+    cancelPendingScrollPosSave();
+    if (prevSid && prevSid !== sid) {
+      saveSessionScrollPos(prevSid, false, true, false);
+      saveSessionDraft(prevSid);
+      flushSessionProfileSync(prevSid, false);
+      if (state.activeSession && state.activeSession.id === prevSid) {
+        putCachedSessionEntry(prevSid, state.activeSession, undefined);
+      }
     }
     var reconnectAnchor = isSameSessionReconnect ? captureReadingAnchor() : null;
     if (isSameSessionReconnect) {
-      saveSessionScrollPos(sid, false);
+      saveSessionScrollPos(sid, false, false, false);
     }
     flushPendingDelta();
     closeSse();
+    if (!isSameSessionReconnect) {
+      state.switchingLock = true;
+      state.renderedSessionId = '';
+      state.activeSession = null;
+    }
     state.activeId = sid;
     var seq = ++state.switchSeq;
     acknowledgeSessionAlerts(sid);
@@ -3478,6 +3766,7 @@
       api('GET', '/ag/api/sessions/' + encodeURIComponent(sid) + '?limit=' + state.win.windowSize + '&compactTools=1&withOutline=1')
         .then(function(d) {
           if (seq !== state.switchSeq || sid !== state.activeId || !d || !d.session) return;
+          if (d.profile) mergeServerSessionProfile(sid, d.profile, d.session);
           if (!isAtWindowTail()) {
             // 用户正在翻看更早的历史滑动窗口：原地保持窗口与滚动位置，仅同步元数据与新消息角标
             var nextTotal = typeof d.session.totalMessages === 'number'
@@ -3499,32 +3788,34 @@
           }
           applyLoadedSessionPayload(sid, d.session, d.outline || null, true, {
             preserveScroll: true,
-            anchor: reconnectAnchor
+            anchor: reconnectAnchor,
+            profile: d.profile || null
           });
         })
         .catch(function() {});
     } else if (preloaded && preloaded.session) {
-      applyLoadedSessionPayload(sid, preloaded.session, preloaded.outline || null, false);
+      applyLoadedSessionPayload(sid, preloaded.session, preloaded.outline || null, false, { profile: preloaded.profile || null });
     } else if (cachedEntry && cachedEntry.snap) {
       // 0ms 瞬切已缓存会话，同时后台走 Brotli 静默刷新最新增量（SWR）
       applyLoadedSessionPayload(sid, cachedEntry.snap, cachedEntry.outline || null, false);
       api('GET', '/ag/api/sessions/' + encodeURIComponent(sid) + '?limit=' + state.win.windowSize + '&compactTools=1&withOutline=1')
         .then(function(d) {
           if (seq !== state.switchSeq || sid !== state.activeId || !d || !d.session) return;
-          applyLoadedSessionPayload(sid, d.session, d.outline || null, true);
+          applyLoadedSessionPayload(sid, d.session, d.outline || null, true, { profile: d.profile || null });
         })
         .catch(function() {});
     } else {
       clearQaOutline();
       renderSwitchingSkeleton(sid);
-      // 单次 Brotli/Gzip 请求同时拉取精简窗口 + 大纲（节省 80%~90% 流量与 1 次 RTT）
+      // 单次 Brotli/Gzip 请求同时拉取精简窗口 + 大纲 + 逐会话配置（0 额外 RTT）
       api('GET', '/ag/api/sessions/' + encodeURIComponent(sid) + '?limit=' + state.win.windowSize + '&compactTools=1&withOutline=1')
         .then(function(d) {
           if (seq !== state.switchSeq || sid !== state.activeId || !d || !d.session) return;
-          applyLoadedSessionPayload(sid, d.session, d.outline || null, false);
+          applyLoadedSessionPayload(sid, d.session, d.outline || null, false, { profile: d.profile || null });
         })
         .catch(function(err) {
           if (seq !== state.switchSeq || sid !== state.activeId) return;
+          state.switchingLock = false;
           showToast('加载会话失败：' + (err && err.message ? err.message : '网络异常'), 3500);
         });
     }
@@ -6693,9 +6984,12 @@
             api('DELETE', delUrl).then(function() {
               delete state.sessionCache[sId];
               if (state.activeId === sId) {
+                cancelPendingScrollPosSave();
                 closeSse();
                 state.activeId = null;
                 state.activeSession = null;
+                state.renderedSessionId = '';
+                state.switchingLock = false;
                 clearQaOutline();
                 updateHeader();
                 renderChat(true);
@@ -8051,9 +8345,12 @@
           api('DELETE', '/ag/api/sessions/' + encodeURIComponent(delSess)).then(function(){
             delete state.sessionCache[delSess];
             if (state.activeId === delSess) {
+              cancelPendingScrollPosSave();
               closeSse();
               state.activeId = null;
               state.activeSession = null;
+              state.renderedSessionId = '';
+              state.switchingLock = false;
               clearQaOutline();
               updateHeader();
               renderChat(true);
@@ -8138,7 +8435,7 @@
   // 切到后台（如手机切去备忘录）时立即保存当前阅读位置；切回前台若 SSE 断开则保位静默重连，绝不跳回底部
   document.addEventListener('visibilitychange', function() {
     if (document.hidden) {
-      saveSessionScrollPos(state.activeId, false);
+      saveSessionScrollPos(state.activeId, false, true, true);
       saveFileScrollPos(state.files.currentFile, true);
       return;
     }
@@ -8155,7 +8452,7 @@
     }
   });
   window.addEventListener('pagehide', function() {
-    saveSessionScrollPos(state.activeId, false);
+    saveSessionScrollPos(state.activeId, false, true, true);
     saveFileScrollPos(state.files.currentFile, true);
   });
   var qaRailResizeTimer = null;

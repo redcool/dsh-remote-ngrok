@@ -18,6 +18,7 @@ proxy/sessions.json
 
 proxy/ag_sessions.json
 proxy/ag_read_state.json
+proxy/session-profiles/
 /tmp/
 tmp/
 *.tmp

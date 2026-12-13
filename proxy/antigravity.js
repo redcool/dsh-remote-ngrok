@@ -22,6 +22,7 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 const CONFIG_FILE = path.join(ROOT_DIR, 'config.json');
 const SESSIONS_FILE = path.join(__dirname, 'ag_sessions.json');
 const READ_STATE_FILE = path.join(__dirname, 'ag_read_state.json');
+const SESSION_PROFILES_DIR = path.join(__dirname, 'session-profiles');
 const UI_FILE = path.join(__dirname, 'antigravity.html');
 const WEB_ASSETS_DIR = path.join(__dirname, 'web');
 const AG_WEB_ASSETS = Object.freeze({
@@ -910,6 +911,74 @@ function sanitizePersistedMessages(messages) {
   });
 }
 
+function sanitizeSessionProfileKey(rawKey) {
+  const s = String(rawKey || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '');
+  if (!s) return '';
+  return s.slice(0, 96);
+}
+
+function normalizeSessionScrollAnchor(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const mid = typeof raw.mid === 'string' ? raw.mid.slice(0, 128) : '';
+  const idx = typeof raw.idx === 'number' && Number.isFinite(raw.idx) ? Math.floor(raw.idx) : -1;
+  const relTop = typeof raw.relTop === 'number' && Number.isFinite(raw.relTop) ? (Math.round(raw.relTop * 10) / 10) : 0;
+  const atBottom = Boolean(raw.atBottom);
+  const savedAt = Number(raw.savedAt) > 0 ? Number(raw.savedAt) : Date.now();
+  if (!atBottom && !mid && idx < 0) return null;
+  return { mid, idx, relTop, atBottom, savedAt };
+}
+
+function normalizeSessionProfile(raw, sessionKey) {
+  const src = (raw && typeof raw === 'object') ? raw : {};
+  const ui = (src.ui && typeof src.ui === 'object' && !Array.isArray(src.ui)) ? Object.assign({}, src.ui) : {};
+  return {
+    version: 1,
+    sessionKey: String(sessionKey || src.sessionKey || ''),
+    updatedAt: Number(src.updatedAt) || 0,
+    scroll: normalizeSessionScrollAnchor(src.scroll),
+    draft: typeof src.draft === 'string' ? src.draft.slice(0, 32768) : '',
+    ui,
+  };
+}
+
+function mergeSessionProfilePatch(existing, patch, sessionKey) {
+  const base = normalizeSessionProfile(existing, sessionKey);
+  const p = (patch && typeof patch === 'object') ? patch : {};
+  const next = {
+    version: 1,
+    sessionKey: base.sessionKey || String(sessionKey || ''),
+    updatedAt: Date.now(),
+    scroll: base.scroll,
+    draft: base.draft,
+    ui: Object.assign({}, base.ui),
+  };
+  if (Object.prototype.hasOwnProperty.call(p, 'scroll')) {
+    if (p.scroll === null) {
+      next.scroll = null;
+    } else {
+      const cand = normalizeSessionScrollAnchor(p.scroll);
+      if (cand) {
+        const prevTs = (base.scroll && Number(base.scroll.savedAt)) || 0;
+        if (!prevTs || cand.savedAt >= prevTs) {
+          next.scroll = cand;
+        }
+      }
+    }
+  }
+  if (typeof p.draft === 'string') {
+    next.draft = p.draft.slice(0, 32768);
+  }
+  if (p.ui && typeof p.ui === 'object' && !Array.isArray(p.ui)) {
+    const mergedUi = Object.assign({}, next.ui, p.ui);
+    try {
+      if (Buffer.byteLength(JSON.stringify(mergedUi), 'utf8') <= 32768) {
+        next.ui = mergedUi;
+      }
+    } catch (e) {}
+  }
+  return next;
+}
+
 function buildCleanAgyEnv(baseEnv) {
   const env = Object.assign({}, baseEnv || process.env);
   for (const k of Object.keys(env)) {
@@ -960,6 +1029,76 @@ function createAntigravityAdapter(options) {
   const configFile = opts.configFile || opts.configPath || CONFIG_FILE;
   const sessionsFile = opts.sessionsFile || SESSIONS_FILE;
   const readStateFile = opts.readStateFile || (opts.sessionsFile ? path.join(path.dirname(opts.sessionsFile), 'ag_read_state.json') : READ_STATE_FILE);
+  const sessionProfilesDir = opts.sessionProfilesDir || (opts.sessionsFile ? path.join(path.dirname(opts.sessionsFile), 'session-profiles') : SESSION_PROFILES_DIR);
+  const sessionProfileCache = new Map();
+
+  function getSessionProfileKey(s) {
+    if (!s || typeof s !== 'object') return '';
+    return sanitizeSessionProfileKey(s.conversationId) || sanitizeSessionProfileKey(s.id);
+  }
+
+  function getSessionProfileFilePath(safeKey) {
+    const k = sanitizeSessionProfileKey(safeKey);
+    if (!k) return '';
+    return path.join(sessionProfilesDir, k + '.json');
+  }
+
+  function readSessionProfileFromDisk(safeKey) {
+    const fp = getSessionProfileFilePath(safeKey);
+    if (!fp) return null;
+    try {
+      if (!fs.existsSync(fp)) return null;
+      const raw = fs.readFileSync(fp, 'utf8');
+      const parsed = JSON.parse(raw);
+      return normalizeSessionProfile(parsed, safeKey);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function readSessionProfile(s) {
+    const primaryKey = getSessionProfileKey(s);
+    if (!primaryKey) return normalizeSessionProfile(null, '');
+    if (sessionProfileCache.has(primaryKey)) {
+      return sessionProfileCache.get(primaryKey);
+    }
+    let loaded = opts.disablePersistence ? null : readSessionProfileFromDisk(primaryKey);
+    // 若会话刚绑定 conversationId，尝试兼容读取旧 sessionId 下的配置
+    if (!loaded && !opts.disablePersistence && s && s.id) {
+      const fallbackKey = sanitizeSessionProfileKey(s.id);
+      if (fallbackKey && fallbackKey !== primaryKey) {
+        const oldProf = readSessionProfileFromDisk(fallbackKey);
+        if (oldProf) {
+          loaded = normalizeSessionProfile(oldProf, primaryKey);
+        }
+      }
+    }
+    const prof = loaded || normalizeSessionProfile(null, primaryKey);
+    sessionProfileCache.set(primaryKey, prof);
+    return prof;
+  }
+
+  function writeSessionProfile(s, patch) {
+    const primaryKey = getSessionProfileKey(s);
+    if (!primaryKey) return normalizeSessionProfile(null, '');
+    const existing = readSessionProfile(s);
+    const next = mergeSessionProfilePatch(existing, patch, primaryKey);
+    sessionProfileCache.set(primaryKey, next);
+    if (!opts.disablePersistence) {
+      const fp = getSessionProfileFilePath(primaryKey);
+      if (fp) {
+        try {
+          if (!fs.existsSync(sessionProfilesDir)) fs.mkdirSync(sessionProfilesDir, { recursive: true });
+          atomicStore.atomicWriteFile(fp, JSON.stringify(next, null, 2), { encoding: 'utf8' }).catch((err) => {
+            log('[ag] writeSessionProfile error (' + primaryKey + '): ' + (err && err.message ? err.message : String(err)));
+          });
+        } catch (e) {
+          log('[ag] writeSessionProfile mkdir/write error: ' + e.message);
+        }
+      }
+    }
+    return next;
+  }
   const uiFile = opts.uiFile || UI_FILE;
   const desktopDataDir = opts.desktopDataDir || path.join(os.homedir(), '.gemini', 'antigravity');
   const cliDataDir = opts.cliDataDir || path.join(os.homedir(), '.gemini', 'antigravity-cli');
@@ -5665,7 +5804,7 @@ function createAntigravityAdapter(options) {
         return true;
       }
 
-      const m = /^\/ag\/api\/sessions\/([a-zA-Z0-9_-]+)(?:\/(events|message|messages|search|outline|cancel|interrupt-send|upload-image|release|settings|sync-desktop|sync-doc|handoff))?$/.exec(p);
+      const m = /^\/ag\/api\/sessions\/([a-zA-Z0-9_-]+)(?:\/(events|message|messages|search|outline|profile|cancel|interrupt-send|upload-image|release|settings|sync-desktop|sync-doc|handoff))?$/.exec(p);
       if (m) {
         const sid = m[1];
         const action = m[2] || '';
@@ -5684,9 +5823,23 @@ function createAntigravityAdapter(options) {
           const sessionObj = rawLimit
             ? serializeSessionWindow(s, rawLimit, { compactTools })
             : serializeSession(s, { compactTools });
-          const payload = { session: sessionObj };
+          const payload = { session: sessionObj, profile: readSessionProfile(s) };
           if (withOutline) payload.outline = buildSessionOutline(s.messages);
           sendJson(res, 200, payload);
+          return true;
+        }
+
+        if (action === 'profile' && req.method === 'GET') {
+          res.__tag = 'ag-api';
+          sendJson(res, 200, { ok: true, sessionId: s.id, profile: readSessionProfile(s) });
+          return true;
+        }
+
+        if (action === 'profile' && (req.method === 'PATCH' || req.method === 'PUT' || req.method === 'POST')) {
+          res.__tag = 'ag-api';
+          const body = await readJsonBody(req);
+          const profile = writeSessionProfile(s, body && typeof body === 'object' ? body : {});
+          sendJson(res, 200, { ok: true, sessionId: s.id, profile });
           return true;
         }
 
@@ -6109,6 +6262,10 @@ function createAntigravityAdapter(options) {
       agyAccount,
       handleCoreDriverStop,
       handleSubprojectDriverStop,
+      readSessionProfile,
+      writeSessionProfile,
+      getSessionProfileKey,
+      sessionProfilesDir,
       getReadStatePayload,
       getPendingReloadState,
       getReloadBusyInfo,
@@ -6153,6 +6310,10 @@ module.exports = {
   resolveTurnDurationSeconds,
   computeTurnUsage,
   buildSlashCommandReply,
+  sanitizeSessionProfileKey,
+  normalizeSessionScrollAnchor,
+  normalizeSessionProfile,
+  mergeSessionProfilePatch,
   buildAgyArgs,
   buildCleanAgyEnv,
 };
