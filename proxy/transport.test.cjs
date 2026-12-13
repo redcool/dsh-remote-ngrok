@@ -221,18 +221,22 @@ test('fs-explorer Git changes & unified diff work for modified and untracked fil
     fs.writeFileSync(path.join(tmpDir, 'chapter1.txt'), '第一章\n旧段落一\n旧段落二\n', 'utf8');
     execFileSync('git', ['add', '.'], { cwd: tmpDir, stdio: 'ignore' });
     execFileSync('git', ['commit', '-m', 'init'], { cwd: tmpDir, stdio: 'ignore' });
-    // 修改一个已追踪文件 + 新建一个未追踪文件
+    // 修改一个已追踪文件 + 新建一个未追踪文件 + 新建一个未追踪目录
     fs.writeFileSync(path.join(tmpDir, 'chapter1.txt'), '第一章\n新段落一（润色版）\n旧段落二\n新增尾段\n', 'utf8');
     fs.writeFileSync(path.join(tmpDir, 'chapter2.txt'), '第二章\n新章节正文\n', 'utf8');
+    fs.mkdirSync(path.join(tmpDir, 'drafts'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'drafts', 'idea.txt'), '灵感草稿\n', 'utf8');
 
     const status = fsExplorer.getWorkspaceGitChanges(tmpDir);
     assert.equal(status.ok, true);
     assert.equal(status.isGitRepo, true);
-    assert.equal(status.totalChanged, 2);
+    assert.equal(status.totalChanged, 3);
     const modEntry = status.repos[0].files.find((f) => f.relPath === 'chapter1.txt');
     const newEntry = status.repos[0].files.find((f) => f.relPath === 'chapter2.txt');
+    const dirEntry = status.repos[0].files.find((f) => f.relPath === 'drafts');
     assert.ok(modEntry && modEntry.status === 'M' && modEntry.insertions >= 2 && modEntry.deletions >= 1);
     assert.ok(newEntry && newEntry.status === '?');
+    assert.ok(dirEntry && dirEntry.status === '?' && dirEntry.isDir === true);
 
     const modDiff = fsExplorer.getWorkspaceGitFileDiff(tmpDir, 'chapter1.txt', '');
     assert.ok(modDiff.diff.includes('-旧段落一'));
@@ -240,13 +244,24 @@ test('fs-explorer Git changes & unified diff work for modified and untracked fil
     const newDiff = fsExplorer.getWorkspaceGitFileDiff(tmpDir, 'chapter2.txt', '');
     assert.equal(newDiff.synthesized, true);
     assert.ok(newDiff.diff.includes('+第二章'));
+    const dirDiff = fsExplorer.getWorkspaceGitFileDiff(tmpDir, 'drafts', '');
+    assert.equal(dirDiff.isDir, true);
+    assert.ok(dirDiff.diff.includes('idea.txt'));
 
-    // 校验 buildSessionOutline contextStats
+    // 校验 buildSessionOutline contextStats（同时覆盖 agy 真实 parameters/output 字段）
     const outline = buildSessionOutline([
       { id: 'u1', role: 'user', text: '请帮我优化章节结构' },
-      { id: 'a1', role: 'assistant', text: '已完成优化：' + '正文内容'.repeat(200) },
+      {
+        id: 'a1',
+        role: 'assistant',
+        text: '已完成优化：' + '正文内容'.repeat(200),
+        tools: [{ name: 'update_steps', state: 'DONE', parameters: { steps: [{ title: '步骤1', status: 'done' }] }, output: 'OK' }],
+      },
     ]);
     assert.ok(outline.contextStats && outline.contextStats.turnCount === 1 && outline.contextStats.approxTokens > 200);
+    const agSrc = fs.readFileSync(path.join(__dirname, 'antigravity.js'), 'utf8');
+    assert.ok(agSrc.includes('t.parameters !== undefined && t.parameters !== null ? t.parameters : t.args'));
+    assert.ok(agSrc.includes('reload aborted during settle window'));
 
     // 校验前端 5 项桌面平齐特性契约与纯 ES5
     const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');

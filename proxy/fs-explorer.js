@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { execFileSync } = require('child_process');
+const { execFileSync, execFile } = require('child_process');
 
 const MAX_EDIT_BYTES = 1024 * 1024; // 1 MB
 const PREVIEW_BYTES = 512 * 1024;   // 512 KB preview for oversized text files
@@ -367,6 +367,8 @@ function trashWorkspaceEntry(rootDir, relPath) {
 }
 
 const MAX_GIT_DIFF_BYTES = 160 * 1024;
+const GIT_STATUS_CACHE_MS = 3000;
+const gitStatusCache = new Map();
 
 function runGitSafe(cwd, args) {
   try {
@@ -383,6 +385,21 @@ function runGitSafe(cwd, args) {
   }
 }
 
+function runGitSafeAsync(cwd, args) {
+  return new Promise((resolve) => {
+    execFile('git', ['-c', 'core.quotepath=false'].concat(args), {
+      cwd,
+      encoding: 'utf8',
+      timeout: 7000,
+      maxBuffer: 2 * 1024 * 1024,
+      windowsHide: true,
+    }, (err, stdout) => {
+      if (err) resolve(null);
+      else resolve(String(stdout || ''));
+    });
+  });
+}
+
 function unquoteGitPath(p) {
   const s = String(p || '').trim();
   if (s.length >= 2 && s[0] === '"' && s[s.length - 1] === '"') {
@@ -391,15 +408,12 @@ function unquoteGitPath(p) {
   return s;
 }
 
-function scanSingleGitRepo(repoDir, repoRel, repoName) {
-  const statusOut = runGitSafe(repoDir, ['status', '--porcelain=v1', '-unormal']);
+function parseSingleGitRepoOutputs(statusOut, branchRaw, numRaw, repoRel, repoName) {
   if (statusOut === null) return null;
-  const branchRaw = runGitSafe(repoDir, ['rev-parse', '--abbrev-ref', 'HEAD']);
   const branch = branchRaw ? branchRaw.trim() : '';
 
   const numMap = {};
-  const numRaw = runGitSafe(repoDir, ['diff', '--numstat', 'HEAD']) || runGitSafe(repoDir, ['diff', '--numstat']) || '';
-  for (const line of numRaw.split(/\r?\n/)) {
+  for (const line of String(numRaw || '').split(/\r?\n/)) {
     if (!line) continue;
     const parts = line.split('\t');
     if (parts.length < 3) continue;
@@ -417,7 +431,9 @@ function scanSingleGitRepo(repoDir, repoRel, repoName) {
     let filePart = line.slice(3);
     const arrow = filePart.indexOf(' -> ');
     if (arrow >= 0) filePart = filePart.slice(arrow + 4);
-    const rel = unquoteGitPath(filePart).replace(/\\/g, '/');
+    const rawRel = unquoteGitPath(filePart).replace(/\\/g, '/');
+    const isDir = rawRel.endsWith('/');
+    const rel = rawRel.replace(/\/+$/, '');
     if (!rel) continue;
     const code = (x + y).trim() || 'M';
     const untracked = x === '?' && y === '?';
@@ -434,6 +450,7 @@ function scanSingleGitRepo(repoDir, repoRel, repoName) {
       relPath: rel,
       repoRel,
       fullRelPath,
+      isDir,
       staged: x !== ' ' && x !== '?',
       unstaged: y !== ' ' && y !== '?',
       untracked,
@@ -442,6 +459,25 @@ function scanSingleGitRepo(repoDir, repoRel, repoName) {
     });
   }
   return { repoRel, repoName, branch, files };
+}
+
+function scanSingleGitRepo(repoDir, repoRel, repoName) {
+  const statusOut = runGitSafe(repoDir, ['status', '--porcelain=v1', '-unormal']);
+  if (statusOut === null) return null;
+  const branchRaw = runGitSafe(repoDir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const numRaw = runGitSafe(repoDir, ['diff', '--numstat', 'HEAD']) || runGitSafe(repoDir, ['diff', '--numstat']) || '';
+  return parseSingleGitRepoOutputs(statusOut, branchRaw, numRaw, repoRel, repoName);
+}
+
+async function scanSingleGitRepoAsync(repoDir, repoRel, repoName) {
+  const statusOut = await runGitSafeAsync(repoDir, ['status', '--porcelain=v1', '-unormal']);
+  if (statusOut === null) return null;
+  const [branchRaw, numHead] = await Promise.all([
+    runGitSafeAsync(repoDir, ['rev-parse', '--abbrev-ref', 'HEAD']),
+    runGitSafeAsync(repoDir, ['diff', '--numstat', 'HEAD']),
+  ]);
+  const numRaw = numHead !== null ? numHead : (await runGitSafeAsync(repoDir, ['diff', '--numstat']) || '');
+  return parseSingleGitRepoOutputs(statusOut, branchRaw, numRaw, repoRel, repoName);
 }
 
 function getWorkspaceGitChanges(rootDir) {
@@ -479,6 +515,104 @@ function getWorkspaceGitChanges(rootDir) {
   };
 }
 
+async function getWorkspaceGitChangesAsync(rootDir, forceRefresh) {
+  const rootResolved = path.resolve(rootDir);
+  if (!fs.existsSync(rootResolved)) {
+    const err = new Error('工作区目录不存在');
+    err.statusCode = 404;
+    throw err;
+  }
+  const now = Date.now();
+  const cached = gitStatusCache.get(rootResolved);
+  if (!forceRefresh && cached && (now - cached.ts) < GIT_STATUS_CACHE_MS) {
+    return cached.data;
+  }
+  const repos = [];
+  const rootHasGit = fs.existsSync(path.join(rootResolved, '.git'));
+  if (rootHasGit) {
+    const info = await scanSingleGitRepoAsync(rootResolved, '', path.basename(rootResolved) || 'repo');
+    if (info) repos.push(info);
+  } else {
+    let entries = [];
+    try { entries = fs.readdirSync(rootResolved, { withFileTypes: true }); } catch (e) {}
+    const targets = [];
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      const name = ent.name;
+      if (name.startsWith('.') || DEFAULT_IGNORED_DIRS.has(name.toLowerCase())) continue;
+      const childDir = path.join(rootResolved, name);
+      if (fs.existsSync(path.join(childDir, '.git'))) {
+        targets.push({ childDir, name });
+      }
+    }
+    const results = await Promise.all(targets.map((t) => scanSingleGitRepoAsync(t.childDir, t.name, t.name)));
+    for (const info of results) {
+      if (info && info.files.length > 0) repos.push(info);
+    }
+  }
+  let totalChanged = 0;
+  for (const r of repos) totalChanged += r.files.length;
+  const out = {
+    ok: true,
+    isGitRepo: rootHasGit || repos.length > 0,
+    repos,
+    totalChanged,
+  };
+  gitStatusCache.set(rootResolved, { ts: Date.now(), data: out });
+  return out;
+}
+
+function buildSynthesizedFileOrDirDiff(fileTarget) {
+  if (!fs.existsSync(fileTarget.full)) return { diff: '', synthesized: false, isDir: false };
+  const st = fs.statSync(fileTarget.full);
+  if (st.isDirectory()) {
+    let items = [];
+    try { items = fs.readdirSync(fileTarget.full).slice(0, 80); } catch (e) {}
+    const body = items.length
+      ? items.map((nm) => '+ [新增目录项] ' + nm).join('\n')
+      : '+ (空目录)';
+    return {
+      diff: '--- /dev/null\n+++ b/' + fileTarget.rel + '/\n@@ -0,0 +1,' + Math.max(1, items.length) + ' @@\n' + body,
+      synthesized: true,
+      isDir: true,
+    };
+  }
+  const fd = fs.openSync(fileTarget.full, 'r');
+  const cap = Math.min(st.size, 128 * 1024);
+  const buf = Buffer.alloc(cap);
+  const n = fs.readSync(fd, buf, 0, cap, 0);
+  fs.closeSync(fd);
+  const slice = trimIncompleteUtf8Tail(buf.subarray(0, n));
+  if (isBinaryBuffer(slice)) {
+    return { diff: 'Binary file (新增或已修改的二进制文件)', synthesized: true, isDir: false };
+  }
+  const lines = slice.toString('utf8').replace(/\r\n/g, '\n').split('\n');
+  return {
+    diff: '--- /dev/null\n+++ b/' + fileTarget.rel + '\n@@ -0,0 +1,' + lines.length + ' @@\n' + lines.map((l) => '+' + l).join('\n'),
+    synthesized: true,
+    isDir: false,
+  };
+}
+
+function finalizeGitDiffPayload(repoTarget, fileTarget, diffText, synthesized, isDir) {
+  let outDiff = String(diffText || '');
+  let truncated = false;
+  if (Buffer.byteLength(outDiff, 'utf8') > MAX_GIT_DIFF_BYTES) {
+    outDiff = trimIncompleteUtf8Tail(Buffer.from(outDiff, 'utf8').subarray(0, MAX_GIT_DIFF_BYTES)).toString('utf8');
+    truncated = true;
+  }
+  return {
+    ok: true,
+    relPath: fileTarget.rel,
+    repoRel: repoTarget.rel,
+    fullRelPath: repoTarget.rel ? (repoTarget.rel + '/' + fileTarget.rel) : fileTarget.rel,
+    isDir: Boolean(isDir),
+    diff: outDiff,
+    synthesized: Boolean(synthesized),
+    truncated,
+  };
+}
+
 function getWorkspaceGitFileDiff(rootDir, relPath, repoRel) {
   const repoTarget = resolveSafePath(rootDir, repoRel || '');
   const fileTarget = resolveSafePath(repoTarget.full, relPath || '');
@@ -493,39 +627,38 @@ function getWorkspaceGitFileDiff(rootDir, relPath, repoRel) {
       runGitSafe(repoTarget.full, ['diff', '--', fileTarget.rel]) || '';
   }
   let synthesized = false;
-  if (!diffText.trim() && fs.existsSync(fileTarget.full)) {
-    const st = fs.statSync(fileTarget.full);
-    if (!st.isDirectory()) {
-      const fd = fs.openSync(fileTarget.full, 'r');
-      const cap = Math.min(st.size, 128 * 1024);
-      const buf = Buffer.alloc(cap);
-      const n = fs.readSync(fd, buf, 0, cap, 0);
-      fs.closeSync(fd);
-      const slice = trimIncompleteUtf8Tail(buf.subarray(0, n));
-      if (isBinaryBuffer(slice)) {
-        diffText = 'Binary file (新增或已修改的二进制文件)';
-      } else {
-        const lines = slice.toString('utf8').replace(/\r\n/g, '\n').split('\n');
-        diffText = '--- /dev/null\n+++ b/' + fileTarget.rel + '\n@@ -0,0 +1,' + lines.length + ' @@\n' +
-          lines.map((l) => '+' + l).join('\n');
-        synthesized = true;
-      }
-    }
+  let isDir = false;
+  if (!diffText.trim()) {
+    const syn = buildSynthesizedFileOrDirDiff(fileTarget);
+    diffText = syn.diff;
+    synthesized = syn.synthesized;
+    isDir = syn.isDir;
   }
-  let truncated = false;
-  if (Buffer.byteLength(diffText, 'utf8') > MAX_GIT_DIFF_BYTES) {
-    diffText = trimIncompleteUtf8Tail(Buffer.from(diffText, 'utf8').subarray(0, MAX_GIT_DIFF_BYTES)).toString('utf8');
-    truncated = true;
+  return finalizeGitDiffPayload(repoTarget, fileTarget, diffText, synthesized, isDir);
+}
+
+async function getWorkspaceGitFileDiffAsync(rootDir, relPath, repoRel) {
+  const repoTarget = resolveSafePath(rootDir, repoRel || '');
+  const fileTarget = resolveSafePath(repoTarget.full, relPath || '');
+  if (!fileTarget.rel) {
+    const err = new Error('缺少文件路径');
+    err.statusCode = 400;
+    throw err;
   }
-  return {
-    ok: true,
-    relPath: fileTarget.rel,
-    repoRel: repoTarget.rel,
-    fullRelPath: repoTarget.rel ? (repoTarget.rel + '/' + fileTarget.rel) : fileTarget.rel,
-    diff: diffText,
-    synthesized,
-    truncated,
-  };
+  let diffText = await runGitSafeAsync(repoTarget.full, ['diff', 'HEAD', '--', fileTarget.rel]);
+  if (diffText === null) {
+    const cached = await runGitSafeAsync(repoTarget.full, ['diff', '--cached', '--', fileTarget.rel]);
+    diffText = (cached && cached.trim()) ? cached : (await runGitSafeAsync(repoTarget.full, ['diff', '--', fileTarget.rel]) || '');
+  }
+  let synthesized = false;
+  let isDir = false;
+  if (!diffText.trim()) {
+    const syn = buildSynthesizedFileOrDirDiff(fileTarget);
+    diffText = syn.diff;
+    synthesized = syn.synthesized;
+    isDir = syn.isDir;
+  }
+  return finalizeGitDiffPayload(repoTarget, fileTarget, diffText, synthesized, isDir);
 }
 
 module.exports = {
@@ -541,5 +674,7 @@ module.exports = {
   renameWorkspaceEntry,
   trashWorkspaceEntry,
   getWorkspaceGitChanges,
+  getWorkspaceGitChangesAsync,
   getWorkspaceGitFileDiff,
+  getWorkspaceGitFileDiffAsync,
 };

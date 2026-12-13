@@ -3652,7 +3652,8 @@
         m.toolSummary = {
           count: Math.max(prevSum.count, nextSum.count),
           runningName: nextSum.runningName,
-          permBlocked: Boolean(prevSum.permBlocked || nextSum.permBlocked)
+          permBlocked: Boolean(prevSum.permBlocked || nextSum.permBlocked),
+          stepProgress: nextSum.stepProgress || prevSum.stepProgress || null
         };
         updateSingleMessageDom(m, state.win.windowStart + idx, false);
       } catch (err) {}
@@ -4582,7 +4583,7 @@
           '<div class="git-diff-bar">' +
             '<button class="btn sm" type="button" data-git-back="1">← 改动列表</button>' +
             '<span class="git-path" title="' + escHtml(d.fullRelPath) + '">' + escHtml(d.fullRelPath) + '</span>' +
-            '<button class="btn sm" type="button" data-git-open-file="' + escHtml(d.fullRelPath) + '">打开原文件</button>' +
+            (!d.isDir ? ('<button class="btn sm" type="button" data-git-open-file="' + escHtml(d.fullRelPath) + '">打开原文件</button>') : '') +
             '<button class="btn sm" type="button" data-git-ref-file="' + escHtml(d.fullRelPath) + '">@ 引用</button>' +
           '</div>' +
           truncNote +
@@ -5252,7 +5253,7 @@
       html += '<div class="' + cls + '" data-file-tick="' + i + '" role="button" aria-label="' + escHtml(ticks[i].label) + '"><span class="file-tick-bar"></span></div>';
     }
     elFileRail.innerHTML = html;
-    elFileRail.className = 'file-rail show';
+    elFileRail.className = ticks.length > 44 ? 'file-rail show dense' : 'file-rail show';
     elFileBody.className = 'file-body has-rail';
     updateActiveFileTick();
     syncFileRailSearchDots();

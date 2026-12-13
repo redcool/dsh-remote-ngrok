@@ -612,8 +612,10 @@ function computeSessionContextStats(messages) {
       for (let j = 0; j < m.tools.length; j++) {
         const t = m.tools[j];
         if (!t) continue;
-        if (t.args) totalChars += Math.min(2000, typeof t.args === 'string' ? t.args.length : JSON.stringify(t.args).length);
-        if (t.result) totalChars += Math.min(2000, typeof t.result === 'string' ? t.result.length : JSON.stringify(t.result).length);
+        const pVal = t.parameters !== undefined ? t.parameters : t.args;
+        if (pVal) totalChars += Math.min(2000, typeof pVal === 'string' ? pVal.length : JSON.stringify(pVal).length);
+        const oVal = t.output !== undefined ? t.output : t.result;
+        if (oVal) totalChars += Math.min(2000, typeof oVal === 'string' ? oVal.length : JSON.stringify(oVal).length);
       }
     }
   }
@@ -2405,7 +2407,7 @@ function createAntigravityAdapter(options) {
       if (!t || typeof t !== 'object') continue;
       const name = String(t.name || '').toLowerCase();
       if (name !== 'update_steps' && !name.endsWith(':update_steps')) continue;
-      let argsObj = t.args;
+      let argsObj = t.parameters !== undefined && t.parameters !== null ? t.parameters : t.args;
       if (typeof argsObj === 'string') {
         try { argsObj = JSON.parse(argsObj); } catch (e) { argsObj = null; }
       }
@@ -4223,6 +4225,27 @@ function createAntigravityAdapter(options) {
       reloadTriggered = true;
       pendingReloadState = { pending: false };
       const finalizeReload = () => {
+        if (!forceNow) {
+          const recheck = getReloadBusyInfo();
+          if (recheck.busy) {
+            reloadTriggered = false;
+            reloadRetryCount += 1;
+            reloadNextCheckAt = Date.now() + reloadBusyRetryMs;
+            pendingReloadState = {
+              pending: true,
+              reason: String((parsed && parsed.reason) || ''),
+              requestedAt: reqAt,
+              firstSeenAt: reloadFirstSeenAt,
+              retryCount: reloadRetryCount,
+              retryIntervalMs: reloadBusyRetryMs,
+              nextCheckAt: reloadNextCheckAt,
+              busyCount: recheck.busyCount,
+              activeDriverSlots: recheck.activeDriverSlots.slice(),
+            };
+            log('[ag] reload aborted during settle window: agent became busy again, next check in ' + Math.round(reloadBusyRetryMs / 1000) + 's');
+            return;
+          }
+        }
         try {
           const consumedPayload = Object.assign({}, parsed, {
             consumedAt: Date.now(),
@@ -5330,7 +5353,8 @@ function createAntigravityAdapter(options) {
         if (fAction === 'git-status' && req.method === 'GET') {
           res.__tag = 'ag-fs';
           const rootObj = resolveSessionFileRoot(s, u.searchParams.get('root'));
-          const out = fsExplorer.getWorkspaceGitChanges(rootObj.path);
+          const forceRefresh = u.searchParams.get('refresh') === '1';
+          const out = await fsExplorer.getWorkspaceGitChangesAsync(rootObj.path, forceRefresh);
           sendJson(res, 200, out);
           return true;
         }
@@ -5340,7 +5364,7 @@ function createAntigravityAdapter(options) {
           const rootObj = resolveSessionFileRoot(s, u.searchParams.get('root'));
           const relPath = u.searchParams.get('path') || '';
           const repoRel = u.searchParams.get('repo') || '';
-          const out = fsExplorer.getWorkspaceGitFileDiff(rootObj.path, relPath, repoRel);
+          const out = await fsExplorer.getWorkspaceGitFileDiffAsync(rootObj.path, relPath, repoRel);
           sendJson(res, 200, out);
           return true;
         }
