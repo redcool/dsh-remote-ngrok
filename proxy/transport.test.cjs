@@ -649,3 +649,103 @@ test('workspace @ file search, /files/search HTTP endpoint, planMode tag, circul
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('auto-driver defers busy target role without incrementing consecutiveFailures or tripping fuse', async () => {
+  const os = require('os');
+  const { createAutoDriver } = require('./auto-driver');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-busy-defer-'));
+  const inboxDir = path.join(tmpDir, 'SimpleFileBrain', 'Agent_Inbox');
+  fs.mkdirSync(inboxDir, { recursive: true });
+  fs.writeFileSync(path.join(inboxDir, 'inbox-AssetDev.md'), [
+    '# AssetDev 收件箱',
+    '',
+    '### [DISPATCHED] T-20261215-099 | 测试忙碌礼让工单',
+    '- **from**: PM',
+    '- **to**: AssetDev',
+    '- **priority**: P0',
+    '- **created_at**: 2026-12-15 17:00',
+    '',
+  ].join('\n'), 'utf8');
+  fs.writeFileSync(path.join(inboxDir, 'inbox-PM_Ops.md'), '# PM_Ops 收件箱\n', 'utf8');
+
+  let pmBusy = true;
+  let pmDispatchedCount = 0;
+  let lastPmPrompt = '';
+  const sessAsset = { id: 'sess_asset', status: 'idle' };
+  const sessPmOps = { id: 'sess_pmops', status: 'running' };
+  const driver = createAutoDriver({
+    stateFile: path.join(tmpDir, 'state.json'),
+    logFile: path.join(tmpDir, 'log.jsonl'),
+    getInboxDir: () => inboxDir,
+    getProjects: () => [
+      { id: 'AssetDev', name: 'AssetDev', cwd: tmpDir },
+      { id: 'PM_Ops', name: '执行PM', cwd: tmpDir },
+    ],
+    getSessionById: (id) => (id === 'sess_asset' ? sessAsset : sessPmOps),
+    dispatchRolePrompt: ({ roleId, prompt }) => {
+      if (roleId === 'AssetDev') {
+        sessAsset.status = 'running';
+        return { sessionId: 'sess_asset', cwd: tmpDir };
+      }
+      if (roleId === 'PM_Ops') {
+        if (pmBusy) throw new Error('目标角色 执行PM 正在执行中');
+        pmDispatchedCount++;
+        lastPmPrompt = prompt;
+        sessPmOps.status = 'running';
+        return { sessionId: 'sess_pmops', cwd: tmpDir };
+      }
+      throw new Error('unknown role ' + roleId);
+    },
+    disableTimer: true,
+    disableCmdWatcher: true,
+    deferFirstTick: true,
+    maxBusyWaitMs: 60000,
+    log: () => {},
+  });
+
+  try {
+    driver.start({
+      mission: '忙碌礼让测试',
+      initiator: 'PM',
+      reviewRoleId: 'PM_Ops',
+      scope: { ticketIds: ['T-20261215-099'] },
+      limits: { maxConsecutiveFailures: 2, maxTotalDispatches: 6 },
+    });
+    // 第 1 拍：派发 AssetDev
+    await driver.tick();
+    assert.equal(driver.getStatus().state.activeDispatches.length, 1);
+
+    // AssetDev 完工落盘 [DONE]
+    fs.writeFileSync(path.join(inboxDir, 'inbox-AssetDev.md'), [
+      '# AssetDev 收件箱',
+      '',
+      '### [DONE] T-20261215-099 | 测试忙碌礼让工单',
+      '- **from**: PM',
+      '- **to**: AssetDev',
+      '- **priority**: P0',
+      '- **reply**: done',
+      '',
+    ].join('\n'), 'utf8');
+    sessAsset.status = 'idle';
+
+    // 连续 5 拍（远超 maxConsecutiveFailures=2），PM_Ops 处于忙碌状态 -> 绝不误熔断，consecutiveFailures 保持 0
+    for (let i = 0; i < 5; i++) {
+      await driver.tick();
+      const st = driver.getStatus().state;
+      assert.equal(st.status, 'RUNNING', 'busy reviewer must not trip fuse on tick ' + i);
+      assert.equal(st.counters.consecutiveFailures, 0);
+    }
+    assert.equal(pmDispatchedCount, 0);
+
+    // PM_Ops 转空闲后下一拍立即派发 pm_review 且保留原完工提示
+    pmBusy = false;
+    sessPmOps.status = 'idle';
+    await driver.tick();
+    assert.equal(pmDispatchedCount, 1);
+    assert.ok(lastPmPrompt.includes('T-20261215-099'));
+    assert.equal(driver.getStatus().state.status, 'RUNNING');
+  } finally {
+    driver.shutdown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

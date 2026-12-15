@@ -9,6 +9,13 @@ const atomicStore = require('./atomic-file-store');
 const flowLoggerMod = require('./flow-logger');
 
 const DEFAULT_POLL_MS = 12000;
+const DEFAULT_MAX_BUSY_WAIT_MS = 15 * 60 * 1000;
+const BUSY_AUDIT_THROTTLE_MS = 60 * 1000;
+
+function isRoleBusyDispatchError(err) {
+  const msg = String((err && err.message) || err || '');
+  return /(?:正在执行中|仍在执行中|当前回合仍在执行中|\bbusy\b)/i.test(msg);
+}
 const DEFAULT_CMD_POLL_MS = 2500;
 const DEFAULT_MAX_RETRIES_PER_TICKET = 4; // 首轮 + 最多 3 次渐进退避断点续跑
 const DEFAULT_MAX_TOTAL_DISPATCHES = 10;
@@ -313,6 +320,10 @@ function createAutoDriver(deps) {
     return roleId === FALLBACK_REVIEW_ROLE || roleId === DEFAULT_PREFERRED_REVIEW_ROLE || roleId === preferredReviewRole || roleId === getActiveReviewRoleId();
   }
 
+  const maxBusyWaitMs = Math.max(1000, Number(deps.maxBusyWaitMs) || DEFAULT_MAX_BUSY_WAIT_MS);
+  const busyAuditThrottleMs = Number(deps.busyAuditThrottleMs) >= 0 ? Number(deps.busyAuditThrottleMs) : BUSY_AUDIT_THROTTLE_MS;
+  const busyWaitMeta = {};
+
   function getStateFile() {
     const inboxDir = getInboxDir();
     if (!inboxDir) return path.join(rootDir, 'tmp', 'auto-driver-state.json');
@@ -491,6 +502,7 @@ function createAutoDriver(deps) {
     state.humanNotice = notice || reason || '';
     needsPmReview = false;
     lastReviewHint = '';
+    for (const k of Object.keys(busyWaitMeta)) delete busyWaitMeta[k];
     persistState();
     appendAudit('STOP', { status: newStatus, reason: state.stopReason });
     log('[auto-driver] stopped -> ' + newStatus + ': ' + state.stopReason);
@@ -894,7 +906,39 @@ function createAutoDriver(deps) {
     return inboxDir ? bus.resolveStudioRootFromCoreInbox(inboxDir) : rootDir;
   }
 
+  function handleDispatchException(err, roleId, ticketId) {
+    const nowTs = nowFn();
+    const errMsg = (err && err.message) ? err.message : String(err || '派单失败');
+    if (isRoleBusyDispatchError(err)) {
+      const key = String(roleId || '_reviewer');
+      if (!busyWaitMeta[key]) {
+        busyWaitMeta[key] = { firstAt: nowTs, lastLogAt: 0 };
+      }
+      const meta = busyWaitMeta[key];
+      const waitedMs = nowTs - meta.firstAt;
+      if (waitedMs >= maxBusyWaitMs) {
+        delete busyWaitMeta[key];
+        state.counters.consecutiveFailures++;
+        appendAudit('DISPATCH_ERROR', { role: roleId, ticketId: ticketId || '', reason: errMsg + '（等待超时 ' + Math.round(waitedMs / 1000) + 's）' });
+        persistState();
+        return { busy: false };
+      }
+      if (!meta.lastLogAt || (nowTs - meta.lastLogAt) >= busyAuditThrottleMs) {
+        meta.lastLogAt = nowTs;
+        appendAudit('DISPATCH_DEFERRED', { role: roleId, ticketId: ticketId || '', reason: errMsg, waitedMs });
+      }
+      persistState();
+      return { busy: true };
+    }
+    if (roleId) delete busyWaitMeta[String(roleId)];
+    state.counters.consecutiveFailures++;
+    appendAudit('DISPATCH_ERROR', { role: roleId, ticketId: ticketId || '', reason: errMsg });
+    persistState();
+    return { busy: false };
+  }
+
   function dispatchNow(roleId, prompt, kind, ticketId, ticketObj) {
+    if (roleId) delete busyWaitMeta[String(roleId)];
     const res = dispatchRolePrompt({ roleId, prompt, ticketId: ticketId || '' });
     state.counters.totalDispatches = (state.counters.totalDispatches || 0) + 1;
     state.counters.round = (state.counters.round || 0) + 1;
@@ -1040,9 +1084,7 @@ function createAutoDriver(deps) {
         try {
           dispatchNow(reviewer, buildMissionInitPrompt(), 'pm_init', '');
         } catch (e) {
-          state.counters.consecutiveFailures++;
-          appendAudit('DISPATCH_ERROR', { role: reviewer, reason: e.message });
-          persistState();
+          handleDispatchException(e, reviewer, '');
         }
         return state;
       }
@@ -1063,8 +1105,6 @@ function createAutoDriver(deps) {
         state.counters.totalDispatches < state.limits.maxTotalDispatches
       ) {
         const hint = lastReviewHint || ('发现 ' + pendingPm.length + ' 条与本轮目标相关的 ' + reviewer + ' 待验收工单');
-        needsPmReview = false;
-        lastReviewHint = '';
         try {
           dispatchNow(
             reviewer,
@@ -1072,10 +1112,14 @@ function createAutoDriver(deps) {
             'pm_review',
             pendingPm[0] ? pendingPm[0].id : ''
           );
+          needsPmReview = false;
+          lastReviewHint = '';
         } catch (e) {
-          state.counters.consecutiveFailures++;
-          appendAudit('DISPATCH_ERROR', { role: reviewer, reason: e.message });
-          persistState();
+          const res = handleDispatchException(e, reviewer, pendingPm[0] ? pendingPm[0].id : '');
+          if (!res.busy) {
+            needsPmReview = false;
+            lastReviewHint = '';
+          }
         }
         return state;
       }
@@ -1107,6 +1151,7 @@ function createAutoDriver(deps) {
       workerTickets.sort((a, b) => (priRank[a.priority] ?? 9) - (priRank[b.priority] ?? 9));
 
       let dispatchedThisTick = 0;
+      let deferredBusyWorkers = 0;
       for (const picked of workerTickets) {
         if (state.activeDispatches.length >= state.limits.maxConcurrency) break;
         if (state.counters.totalDispatches >= state.limits.maxTotalDispatches) break;
@@ -1122,13 +1167,15 @@ function createAutoDriver(deps) {
           if (domain) activeWriteDomains.add(domain);
           dispatchedThisTick++;
         } catch (e) {
-          state.counters.consecutiveFailures++;
-          appendAudit('DISPATCH_ERROR', { role: roleId, ticketId: picked.id, reason: e.message });
-          persistState();
+          const res = handleDispatchException(e, roleId, picked.id);
+          if (res.busy) {
+            deferredBusyWorkers++;
+            continue;
+          }
           break;
         }
       }
-      if (dispatchedThisTick > 0) {
+      if (dispatchedThisTick > 0 || deferredBusyWorkers > 0) {
         return state;
       }
 
@@ -1167,9 +1214,7 @@ function createAutoDriver(deps) {
               pendingOther[0].id
             );
           } catch (e) {
-            state.counters.consecutiveFailures++;
-            appendAudit('DISPATCH_ERROR', { role: reviewer, reason: e.message });
-            persistState();
+            handleDispatchException(e, reviewer, pendingOther[0].id);
           }
           return state;
         }
@@ -1198,9 +1243,7 @@ function createAutoDriver(deps) {
             ''
           );
         } catch (e) {
-          state.counters.consecutiveFailures++;
-          appendAudit('DISPATCH_ERROR', { role: reviewer, reason: e.message });
-          persistState();
+          handleDispatchException(e, reviewer, '');
         }
         return state;
       }
@@ -1263,6 +1306,7 @@ function createAutoDriver(deps) {
     };
     needsPmReview = false;
     lastReviewHint = '';
+    for (const k of Object.keys(busyWaitMeta)) delete busyWaitMeta[k];
     lastDispatchKind = '';
     pendingFatalStop = null;
     dispatchedWorkerRoles = new Set();
