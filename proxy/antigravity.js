@@ -3072,6 +3072,9 @@ function createAntigravityAdapter(options) {
         const synthReply = buildSlashCommandReply(lastUserText, msg.durationSeconds, msg.usage, msg.status);
         if (synthReply) msg.text = synthReply;
       }
+      if (msg.status !== 'ERROR' && String(msg.text || '').trim() && s.mode === 'plan') {
+        msg.planMode = true;
+      }
       s._turnStartTs = 0;
       s._turnBaseUsage = null;
       s._turnLastUserText = '';
@@ -5666,8 +5669,8 @@ function createAntigravityAdapter(options) {
         return true;
       }
 
-      // 会话/工作区文件树与读写接口：/ag/api/(sessions|workspaces)/:id/files/(roots|tree|content|raw|create|rename|trash|git-status|git-diff)
-      const filesMatch = /^\/ag\/api\/(sessions|workspaces)\/([a-zA-Z0-9_-]+)\/files\/(roots|tree|content|raw|create|rename|trash|git-status|git-diff)$/.exec(p);
+      // 会话/工作区文件树与读写接口：/ag/api/(sessions|workspaces)/:id/files/(roots|tree|search|content|raw|create|rename|trash|git-status|git-diff)
+      const filesMatch = /^\/ag\/api\/(sessions|workspaces)\/([a-zA-Z0-9_-]+)\/files\/(roots|tree|search|content|raw|create|rename|trash|git-status|git-diff)$/.exec(p);
       if (filesMatch) {
         const scopeKind = filesMatch[1];
         const targetId = filesMatch[2];
@@ -5796,6 +5799,16 @@ function createAntigravityAdapter(options) {
           const relPath = u.searchParams.get('path') || '';
           const repoRel = u.searchParams.get('repo') || '';
           const out = await fsExplorer.getWorkspaceGitFileDiffAsync(rootObj.path, relPath, repoRel);
+          sendJson(res, 200, out);
+          return true;
+        }
+
+        if (fAction === 'search' && req.method === 'GET') {
+          res.__tag = 'ag-fs';
+          const rootObj = resolveSessionFileRoot(s, u.searchParams.get('root'));
+          const q = u.searchParams.get('q') || '';
+          const limit = u.searchParams.get('limit') || 20;
+          const out = fsExplorer.searchWorkspaceFiles(rootObj.path, q, { limit });
           sendJson(res, 200, out);
           return true;
         }
@@ -6203,6 +6216,7 @@ function createAntigravityAdapter(options) {
           if (needRestart && s.processActive) {
             releaseProcess(s, false);
           }
+          writeSessionProfile(s, { ui: { model: s.model, effort: s.effort, mode: s.mode } });
           persistSessions();
           broadcast(s, 'status', { status: s.status, processActive: s.processActive, session: serializeSessionSummary(s) });
           sendJson(res, 200, { ok: true, session: serializeSessionSummary(s) });

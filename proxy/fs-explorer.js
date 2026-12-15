@@ -722,6 +722,109 @@ async function getWorkspaceGitFileDiffAsync(rootDir, relPath, repoRel) {
   return finalizeGitDiffPayload(repoTarget, fileTarget, diffText, synthesized, isDir);
 }
 
+const fileSearchCache = new Map();
+const FILE_SEARCH_CACHE_TTL_MS = 5000;
+
+function collectWorkspaceFileIndex(rootResolved, maxDepth, maxNodes) {
+  const now = Date.now();
+  const cached = fileSearchCache.get(rootResolved);
+  if (cached && (now - cached.ts) < FILE_SEARCH_CACHE_TTL_MS) {
+    return cached.entries;
+  }
+  const entries = [];
+  const queue = [{ dir: rootResolved, rel: '', depth: 0 }];
+  let scanned = 0;
+  while (queue.length > 0 && scanned < maxNodes) {
+    const cur = queue.shift();
+    let dirents = [];
+    try {
+      dirents = fs.readdirSync(cur.dir, { withFileTypes: true });
+    } catch (e) {
+      continue;
+    }
+    for (let i = 0; i < dirents.length && scanned < maxNodes; i++) {
+      const ent = dirents[i];
+      const name = ent.name;
+      if (!name) continue;
+      const low = name.toLowerCase();
+      if (DEFAULT_IGNORED_DIRS.has(low)) continue;
+      if (name.startsWith('.') && name !== '.gitignore' && name !== '.env.example') continue;
+      const isDir = ent.isDirectory();
+      const isFile = ent.isFile();
+      if (!isDir && !isFile) continue;
+      const relPath = cur.rel ? (cur.rel + '/' + name) : name;
+      scanned++;
+      entries.push({
+        relPath,
+        name,
+        nameLow: low,
+        relLow: relPath.toLowerCase(),
+        isDir,
+        ext: isDir ? '' : path.extname(name).toLowerCase(),
+        depth: cur.depth,
+      });
+      if (isDir && cur.depth + 1 < maxDepth) {
+        queue.push({ dir: path.join(cur.dir, name), rel: relPath, depth: cur.depth + 1 });
+      }
+    }
+  }
+  fileSearchCache.set(rootResolved, { ts: now, entries });
+  return entries;
+}
+
+function searchWorkspaceFiles(rootDir, query, opts) {
+  const rootResolved = path.resolve(rootDir);
+  if (!fs.existsSync(rootResolved) || !fs.statSync(rootResolved).isDirectory()) {
+    const err = new Error('工作区目录不存在');
+    err.statusCode = 404;
+    throw err;
+  }
+  const o = opts || {};
+  const limit = Math.min(50, Math.max(1, parseInt(o.limit, 10) || 20));
+  const maxDepth = Math.min(8, Math.max(1, parseInt(o.maxDepth, 10) || 6));
+  const maxNodes = Math.min(5000, Math.max(200, parseInt(o.maxNodes, 10) || 2500));
+  const q = String(query || '').trim().replace(/\\/g, '/').toLowerCase();
+  const entries = collectWorkspaceFileIndex(rootResolved, maxDepth, maxNodes);
+
+  const scored = [];
+  for (let i = 0; i < entries.length; i++) {
+    const item = entries[i];
+    let score = 0;
+    if (!q) {
+      // 无关键词时优先展示浅层文件与一级目录
+      score = (item.isDir ? 20 : 10) + item.depth * 100;
+    } else if (item.nameLow === q) {
+      score = 10 + item.depth;
+    } else if (item.nameLow.startsWith(q)) {
+      score = 30 + item.depth;
+    } else if (item.nameLow.indexOf(q) >= 0) {
+      score = 60 + item.depth;
+    } else if (item.relLow.indexOf(q) >= 0) {
+      score = 100 + item.depth;
+    } else {
+      continue;
+    }
+    scored.push({ item, score });
+  }
+  scored.sort((a, b) => {
+    if (a.score !== b.score) return a.score - b.score;
+    if (a.item.isDir !== b.item.isDir) return a.item.isDir ? 1 : -1;
+    return a.item.relPath.localeCompare(b.item.relPath);
+  });
+  const matches = scored.slice(0, limit).map(({ item }) => ({
+    relPath: item.relPath,
+    name: item.name,
+    isDir: item.isDir,
+    ext: item.ext,
+  }));
+  return {
+    ok: true,
+    query: String(query || '').trim(),
+    totalIndexed: entries.length,
+    matches,
+  };
+}
+
 module.exports = {
   MAX_EDIT_BYTES,
   PREVIEW_BYTES,
@@ -729,6 +832,7 @@ module.exports = {
   resolveSafePath,
   browseHostDirectories,
   listTree,
+  searchWorkspaceFiles,
   readWorkspaceFile,
   writeWorkspaceFile,
   createWorkspaceEntry,

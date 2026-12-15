@@ -557,3 +557,95 @@ test('per-session profile JSON store, API isolation, stale-timestamp protection 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('workspace @ file search, /files/search HTTP endpoint, planMode tag, circular rings & ES5 model picker gates', async () => {
+  const os = require('os');
+  const http = require('http');
+  const fsExplorer = require('./fs-explorer');
+  const ag = require('./antigravity');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-plan-mention-'));
+  const cfgFile = path.join(tmpDir, 'cfg.json');
+  const profilesDir = path.join(tmpDir, 'session-profiles');
+  fs.mkdirSync(path.join(tmpDir, 'src', 'ui'), { recursive: true });
+  fs.mkdirSync(path.join(tmpDir, 'node_modules', 'pkg'), { recursive: true });
+  fs.writeFileSync(path.join(tmpDir, 'README.md'), '# hello\n', 'utf8');
+  fs.writeFileSync(path.join(tmpDir, 'src', 'hero.js'), 'export const hp = 1;\n', 'utf8');
+  fs.writeFileSync(path.join(tmpDir, 'src', 'ui', 'heroCard.js'), 'export const card = 1;\n', 'utf8');
+  fs.writeFileSync(path.join(tmpDir, 'node_modules', 'pkg', 'hero.js'), 'ignored\n', 'utf8');
+  fs.writeFileSync(cfgFile, JSON.stringify({ antigravity: { projects: [{ id: 'p1', name: 'P1', cwd: tmpDir }] } }));
+
+  // 1. fs-explorer.searchWorkspaceFiles 过滤 node_modules 且按文件名优先排序
+  const sRes = fsExplorer.searchWorkspaceFiles(tmpDir, 'hero', { limit: 10 });
+  assert.equal(sRes.ok, true);
+  assert.equal(sRes.matches.length, 2);
+  assert.equal(sRes.matches[0].relPath, 'src/hero.js');
+  assert.equal(sRes.matches[1].relPath, 'src/ui/heroCard.js');
+
+  // 2. HTTP /files/search、/settings (model + effort + mode -> profile 落盘) 与 planMode 标记
+  const adapter = ag.createAntigravityAdapter({
+    cliDataDir: tmpDir,
+    desktopDataDir: path.join(tmpDir, 'desk'),
+    configFile: cfgFile,
+    sessionsFile: path.join(tmpDir, 'ag_sessions.json'),
+    sessionProfilesDir: profilesDir,
+    log: () => {},
+  });
+  const sess = adapter._internal.createSession({ projectId: 'p1', cwd: tmpDir, title: 'Plan Test' });
+  const server = http.createServer((req, res) => adapter.handleRequest(req, res, { log: () => {} }));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  const reqJson = (method, urlPath, body) => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: urlPath, method, headers: body ? { 'Content-Type': 'application/json' } : {} }, (res) => {
+      let data = '';
+      res.on('data', (c) => { data += c; });
+      res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(data) }));
+    });
+    req.on('error', reject);
+    if (body) req.write(JSON.stringify(body));
+    req.end();
+  });
+
+  try {
+    const fRes = await reqJson('GET', '/ag/api/sessions/' + sess.id + '/files/search?root=0&q=hero');
+    assert.equal(fRes.status, 200);
+    assert.equal(fRes.json.matches[0].relPath, 'src/hero.js');
+
+    const setRes = await reqJson('POST', '/ag/api/sessions/' + sess.id + '/settings', {
+      model: 'gemini-4-neon-high',
+      effort: 'high',
+      mode: 'plan',
+    });
+    assert.equal(setRes.status, 200);
+    assert.equal(setRes.json.session.model, 'gemini-4-neon-high');
+    assert.equal(setRes.json.session.effort, 'high');
+    assert.equal(setRes.json.session.mode, 'plan');
+
+    // 验证 plan 模式下收到助手回复时自动打上 planMode=true
+    adapter._internal.handleStreamEvent(sess, {
+      event: 'result',
+      result: { status: 'SUCCESS', response: '## 实施计划\n1. 修改 hero.js' },
+    });
+    const lastMsg = sess.messages[sess.messages.length - 1];
+    assert.equal(lastMsg.planMode, true);
+
+    // 3. 验证 HTML < 350 行门禁、双圆形进度圈 DOM 契约、输入框底栏无语音按钮、以及新增 JS 纯 ES5
+    const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+    assert.ok(html.split(/\r?\n/).length < 350, 'antigravity.html must stay < 350 lines');
+    for (const id of ['acctBar5h', 'acctBarWk', 'acctPct5h', 'acctPctWk', 'composerMetaBar', 'btnModelPicker', 'btnModeToggle']) {
+      assert.ok(html.includes('id="' + id + '"'), 'HTML missing #' + id);
+    }
+    assert.equal(html.includes('btnVoiceInput'), false, 'voice input button should not be present per user decision');
+    const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+    const secStart = clientJs.indexOf('// ===== 4. 输入框底栏：分组模型+深度+额度联动选单');
+    const secEnd = clientJs.indexOf('elInput.addEventListener(\'keydown\'', secStart);
+    assert.ok(secStart > 0 && secEnd > secStart);
+    const addedJs = clientJs.slice(secStart, secEnd);
+    assert.equal(/\b(const|let)\s+/.test(addedJs), false, 'new composer picker/mention section must be ES5');
+    assert.equal(/=>/.test(addedJs), false, 'new composer picker/mention section must not use arrow functions');
+    assert.equal(/`/.test(addedJs), false, 'new composer picker/mention section must not use template literals');
+  } finally {
+    server.close();
+    adapter.shutdown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -76,9 +76,9 @@
           <button class="acct-refresh-btn" id="btnRefreshAccount" type="button" title="刷新账号与实时额度">↻</button>
         </div>
         <div class="acct-collapsed-pct" id="acctCollapsedPct" title="Gemini 剩余额度">--%</div>
-        <div class="acct-mini-bars" id="acctMiniBars">
-          <div class="acct-mini-row"><span class="acct-mini-lbl">5h</span><span class="acct-bar-track"><span class="acct-bar-fill" id="acctBar5h" style="width:0%"></span></span><span class="acct-mini-val" id="acctPct5h">--%</span></div>
-          <div class="acct-mini-row"><span class="acct-mini-lbl">周</span><span class="acct-bar-track"><span class="acct-bar-fill" id="acctBarWk" style="width:0%"></span></span><span class="acct-mini-val" id="acctPctWk">--%</span></div>
+        <div class="acct-mini-bars acct-rings" id="acctMiniBars">
+          <div class="acct-ring-item" title="Gemini 5小时额度"><div class="acct-ring-wrap"><svg class="acct-ring-svg" viewBox="0 0 36 36"><circle class="acct-ring-bg" cx="18" cy="18" r="14.5"/><circle class="acct-ring-fg" id="acctBar5h" cx="18" cy="18" r="14.5"/></svg><span class="acct-ring-val" id="acctPct5h">--%</span></div><span class="acct-ring-lbl">5h</span></div>
+          <div class="acct-ring-item" title="Gemini 本周额度"><div class="acct-ring-wrap"><svg class="acct-ring-svg" viewBox="0 0 36 36"><circle class="acct-ring-bg" cx="18" cy="18" r="14.5"/><circle class="acct-ring-fg" id="acctBarWk" cx="18" cy="18" r="14.5"/></svg><span class="acct-ring-val" id="acctPctWk">--%</span></div><span class="acct-ring-lbl">周</span></div>
         </div>
       </div>
     </div>
@@ -169,7 +169,7 @@
       <div class="composer-attach-bar" id="composerAttachBar"></div>
       <div class="composer">
         <input id="fileImgInput" type="file" accept="image/*" multiple style="display:none">
-        <textarea id="input" rows="2" placeholder="输入指令继续对话（输入 / 调出快捷命令，支持 Ctrl+V 贴图）..."></textarea>
+        <div class="composer-box"><textarea id="input" rows="2" placeholder="输入指令继续对话（@ 引用文件 · / 快捷指令 · Ctrl+V 贴图）..."></textarea><div class="composer-meta-bar" id="composerMetaBar"><button class="composer-pill" id="btnModelPicker" type="button" title="切换当前会话模型与思考深度">✦ 默认模型 ▾</button><button class="composer-pill" id="btnModeToggle" type="button" title="切换执行模式 / 只读规划模式">⚡ 执行</button></div></div>
         <div class="composer-side-acts">
           <button class="btn upload-btn" id="btnUploadImg" type="button" title="上传图片或直接 Ctrl+V 粘贴截图">📎</button>
           <div class="composer-send-row"><button class="btn interrupt-btn" id="btnInterruptSend" type="button" title="停止当前回合并立即发送新内容 (Ctrl+Enter)">插话</button><button class="btn primary send-btn" id="btnSend" type="button">发送</button></div>
