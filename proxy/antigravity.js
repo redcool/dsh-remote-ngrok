@@ -14,6 +14,7 @@ const memoryArchiveMod = require('./memory-archive');
 const htmlTemplates = require('./templates/html-templates');
 const retryPolicy = require('./retry-policy');
 const atomicStore = require('./atomic-file-store');
+const dshHeadless = require('./dsh-headless');
 const idleWatcherMod = require('./idle-inbox-watcher');
 const flowLoggerMod = require('./flow-logger');
 const agyAccountMod = require('./agy-account');
@@ -1104,7 +1105,53 @@ function createAntigravityAdapter(options) {
   const cliDataDir = opts.cliDataDir || path.join(os.homedir(), '.gemini', 'antigravity-cli');
   const log = typeof opts.log === 'function' ? opts.log : () => {};
   const spawnFn = opts.spawnFn || spawn;
+  const dshSpawnFn = opts.dshSpawnFn || spawnFn;
   const execFileFn = opts.execFileFn || execFile;
+
+  function isDshRole(roleId, projObj) {
+    if (projObj && projObj.engine === 'agy') return false;
+    if (projObj && (projObj.engine === 'dsh' || projObj.platform === 'dsh')) return true;
+    const rid = String(roleId || '').trim();
+    if (!rid) return false;
+    return /^(?:FeiTuCart|(?:PM_Ops|Dev|Designer|Art|QA)_FeiTuCart)$/i.test(rid);
+  }
+
+  function resolveVirtualDshRoleProject(roleId) {
+    const rid = String(roleId || '').trim();
+    if (!/^FeiTuCart$/i.test(rid)) return null;
+    const candidates = [];
+    const cfg = loadConfig();
+    if (Array.isArray(cfg.workspaces)) {
+      for (const w of cfg.workspaces) {
+        if (w && w.cwd) candidates.push(w.cwd);
+      }
+    }
+    if (cfg && cfg.default_cwd) candidates.push(cfg.default_cwd);
+    const inboxDir = getInboxDir();
+    if (inboxDir) {
+      candidates.push(path.dirname(path.dirname(inboxDir)));
+    }
+    for (const root of candidates) {
+      if (!root) continue;
+      const cartDir = path.join(root, 'FeiTuCart');
+      try {
+        if (fs.existsSync(cartDir) && fs.statSync(cartDir).isDirectory()) {
+          return {
+            id: 'FeiTuCart',
+            name: '废土狂飙 (DSH)',
+            cwd: cartDir,
+            engine: 'dsh',
+            platform: 'dsh',
+          };
+        }
+      } catch (e) {}
+    }
+    return null;
+  }
+
+  function canLaunchDsh() {
+    return Boolean(opts.dshSpawnFn || dshHeadless.resolveDshLaunchSpec(opts));
+  }
   let cachedHostDesktopName = null;
   function detectWindowsDesktopName() {
     if (process.platform !== 'win32') return 'Default';
@@ -1431,6 +1478,7 @@ function createAntigravityAdapter(options) {
 
   function isSessionInternalGhost(s, metaMap) {
     if (!s) return true;
+    if (s.engine === 'dsh') return false;
     if (s.status === 'running') return false;
     const cid = String(s.conversationId || '');
     if (cid && metaMap && metaMap[cid]) {
@@ -2580,6 +2628,7 @@ function createAntigravityAdapter(options) {
           projectName: String(item.projectName || item.projectId || ''),
           cwd: String(item.cwd),
           conversationId: String(item.conversationId || ''),
+          engine: item.engine === 'dsh' ? 'dsh' : (isDshRole(item.projectId, null) ? 'dsh' : 'agy'),
           originSource: String(item.originSource || 'cli'),
           title: String(item.title || '新对话'),
           model: String(item.model || ''),
@@ -2704,6 +2753,7 @@ function createAntigravityAdapter(options) {
       syncFile,
       syncFileName: syncFile ? path.basename(syncFile) : '',
       conversationId: s.conversationId,
+      engine: s.engine || 'agy',
       originSource: s.originSource || 'cli',
       hasDesktopOrigin,
       desktopNewer,
@@ -3610,12 +3660,162 @@ function createAntigravityAdapter(options) {
     return studios;
   }
 
+  function spawnDshTurn(s, prompt, placeholderMsg) {
+    const launch = opts.dshSpawnFn
+      ? { command: opts.dshBin || 'dsh', prefixArgs: [], resolvedPath: opts.dshBin || 'dsh' }
+      : dshHeadless.resolveDshLaunchSpec(opts);
+    if (!launch) {
+      throw new Error('本机未找到 dsh 可执行文件，无法唤醒 DSH 会话');
+    }
+    const webPatchFile = dshHeadless.resolveDshWebPatchFile(opts);
+    const headlessArgs = dshHeadless.buildDshHeadlessArgs({
+      sessionId: s.conversationId || '',
+      permissionMode: s.mode === 'plan' ? 'read-only' : 'workspace-write',
+      approvalPolicy: 'never',
+      addDirs: getExtraDirs(),
+      cwd: s.cwd,
+      webPatchFile,
+    });
+    const fullArgs = launch.prefixArgs.concat(headlessArgs);
+    log('[dsh-turn] spawn ' + launch.command + ' ' + fullArgs.join(' ') + ' cwd=' + s.cwd);
+    const proc = dshSpawnFn(launch.command, fullArgs, {
+      cwd: s.cwd,
+      env: buildCleanAgyEnv(process.env),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const mapperState = dshHeadless.createDshTurnMapperState();
+    s.proc = proc;
+    s.processActive = true;
+    s.stdoutBuf = '';
+
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (chunk) => {
+      s.stdoutBuf += chunk;
+      let nl;
+      while ((nl = s.stdoutBuf.indexOf('\n')) >= 0) {
+        const line = s.stdoutBuf.slice(0, nl).trim();
+        s.stdoutBuf = s.stdoutBuf.slice(nl + 1);
+        if (!line) continue;
+        let ev;
+        try {
+          ev = JSON.parse(line);
+        } catch (e) {
+          log('[dsh-turn] non-json stdout [' + s.id + ']: ' + line.slice(0, 160));
+          continue;
+        }
+        const mapped = dshHeadless.mapDshEventToAgEvents(ev, mapperState);
+        for (const agEv of mapped) {
+          handleStreamEvent(s, agEv);
+        }
+      }
+    });
+
+    proc.stderr.setEncoding('utf8');
+    proc.stderr.on('data', (chunk) => {
+      const txt = String(chunk || '').trim();
+      if (!txt) return;
+      // 过滤 dsh headless 正常输出到 stderr 的 reasoning 头部，仅在异常诊断中保留真实错误尾段
+      if (!/^dsh:\s*reasoning:/i.test(txt)) {
+        s._lastStderr = ((s._lastStderr || '') + '\n' + txt).trim().slice(-1200);
+      }
+    });
+
+    proc.on('error', (err) => {
+      log('[dsh-turn] spawn error [' + s.id + ']: ' + err.message);
+      if (s.proc === proc) {
+        s.proc = null;
+        s.processActive = false;
+      }
+      if (!mapperState.finished) {
+        mapperState.finished = true;
+        handleStreamEvent(s, {
+          event: 'result',
+          result: {
+            conversation_id: mapperState.sessionId || s.conversationId || '',
+            status: 'ERROR',
+            response: '',
+            error: '启动 dsh headless 失败：' + err.message,
+          },
+        });
+      }
+    });
+
+    proc.on('close', (code, signal) => {
+      log('[dsh-turn] exit [' + s.id + '] code=' + code + ' signal=' + signal);
+      if (s.stdoutBuf && s.stdoutBuf.trim()) {
+        const tail = s.stdoutBuf.trim();
+        s.stdoutBuf = '';
+        try {
+          const ev = JSON.parse(tail);
+          const mapped = dshHeadless.mapDshEventToAgEvents(ev, mapperState);
+          for (const agEv of mapped) handleStreamEvent(s, agEv);
+        } catch (e) {}
+      }
+      if (s.proc === proc) {
+        s.proc = null;
+        s.processActive = false;
+      }
+      if (!mapperState.finished) {
+        mapperState.finished = true;
+        if (s._userCanceled) {
+          placeholderMsg.status = 'CANCELED';
+          s.currentAssistantMsg = null;
+          s.status = 'idle';
+          broadcast(s, 'status', { status: 'idle', processActive: false, canceled: true, assistantMessage: placeholderMsg, session: serializeSessionSummary(s) });
+          persistSessions();
+        } else if (code === 0) {
+          handleStreamEvent(s, {
+            event: 'result',
+            result: {
+              conversation_id: mapperState.sessionId || s.conversationId || '',
+              status: 'SUCCESS',
+              response: placeholderMsg.text || '',
+              error: '',
+              usage: mapperState.hasUsage ? Object.assign({}, mapperState.usage) : null,
+            },
+          });
+        } else {
+          handleStreamEvent(s, {
+            event: 'result',
+            result: {
+              conversation_id: mapperState.sessionId || s.conversationId || '',
+              status: 'ERROR',
+              response: '',
+              error: s._lastStderr || ('dsh headless 异常退出（code=' + code + ', signal=' + signal + '）'),
+            },
+          });
+        }
+      }
+    });
+
+    try {
+      proc.stdin.end(prompt);
+    } catch (writeErr) {
+      placeholderMsg.status = 'ERROR';
+      placeholderMsg.error = '写入 dsh 标准输入失败：' + (writeErr && writeErr.message ? writeErr.message : String(writeErr));
+      s.currentAssistantMsg = null;
+      s.status = 'error';
+      s.proc = null;
+      s.processActive = false;
+      broadcast(s, 'status', {
+        status: s.status,
+        processActive: false,
+        assistantMessage: placeholderMsg,
+        session: serializeSessionSummary(s),
+      });
+      persistSessions();
+      throw writeErr;
+    }
+    return proc;
+  }
+
   function createSession(params) {
     const cfg = loadConfig();
     const projects = getProjects();
     let proj = null;
     if (params.projectId) {
-      proj = projects.find((p) => p.id === params.projectId) || resolveFederatedRoleEntry(params.projectId) || null;
+      proj = projects.find((p) => p.id === params.projectId) || resolveFederatedRoleEntry(params.projectId) || resolveVirtualDshRoleProject(params.projectId) || null;
     }
 
     const conversationId = typeof params.conversationId === 'string' ? params.conversationId.trim() : '';
@@ -3693,13 +3893,15 @@ function createAntigravityAdapter(options) {
     }
 
     const resolvedTitle = title || (proj ? proj.name : path.basename(cwd));
+    const resolvedEngine = (params.engine === 'dsh' || isDshRole(params.projectId || (proj && proj.id), proj)) ? 'dsh' : 'agy';
     const s = {
       id: 'ag_' + crypto.randomBytes(6).toString('hex'),
       projectId: proj ? proj.id : '',
       projectName: proj ? proj.name : path.basename(cwd),
       cwd,
       conversationId,
-      originSource: source || (hasDesktopDb ? 'app' : 'cli'),
+      engine: resolvedEngine,
+      originSource: resolvedEngine === 'dsh' ? 'dsh' : (source || (hasDesktopDb ? 'app' : 'cli')),
       title: resolvedTitle,
       model,
       effort,
@@ -3751,7 +3953,8 @@ function createAntigravityAdapter(options) {
     s._userCanceled = false;
     s._lastStderr = '';
     s._hasUserTurn = true;
-    const proc = ensureProcess(s);
+    const isDsh = s.engine === 'dsh';
+    const proc = isDsh ? null : ensureProcess(s);
     const userMsg = {
       id: 'm_' + crypto.randomBytes(6).toString('hex'),
       role: 'user',
@@ -3764,7 +3967,7 @@ function createAntigravityAdapter(options) {
     appendMessage(s, userMsg);
     s.status = 'running';
     s.currentAssistantMsg = null;
-    // 立即预创建 RUNNING 助手占位气泡，消除 agy 冷启动期间 5~10s 无状态空白等待
+    // 立即预创建 RUNNING 助手占位气泡，消除冷启动期间无状态空白等待
     const placeholderMsg = ensureAssistantMessage(s);
     s._turnStartTs = placeholderMsg.ts;
     s._turnBaseUsage = s.usage ? Object.assign({}, s.usage) : null;
@@ -3776,6 +3979,11 @@ function createAntigravityAdapter(options) {
       assistantMessage: placeholderMsg,
       session: serializeSessionSummary(s),
     });
+    if (isDsh) {
+      spawnDshTurn(s, prompt, placeholderMsg);
+      persistSessions();
+      return userMsg;
+    }
     // 首次在 agy CLI 中续接桌面端导入会话时，附加一行无感环境提示，避免模型惯性调用桌面专属工具 update_focus / update_steps
     let wirePrompt = prompt;
     if (s.originSource === 'app' && !s.cliEnvHintSent) {
@@ -3889,28 +4097,43 @@ function createAntigravityAdapter(options) {
 
   function resolveOrCreateRoleSession(roleId) {
     const projects = getProjects();
-    let targetProj = projects.find((x) => x.id === roleId) || resolveFederatedRoleEntry(roleId);
+    let targetProj = projects.find((x) => x.id === roleId) || resolveFederatedRoleEntry(roleId) || resolveVirtualDshRoleProject(roleId);
     if (!targetProj) {
       throw new Error('目标角色未在 config.json 或联邦大脑中配置：' + roleId);
     }
+    const useDsh = isDshRole(roleId, targetProj);
     let targetSession = null;
     for (const s of sessions.values()) {
       if (s.projectId === roleId) {
         if (!targetSession || s.updatedAt > targetSession.updatedAt) targetSession = s;
       }
     }
+    if (targetSession && useDsh && targetSession.engine !== 'dsh') {
+      targetSession.engine = 'dsh';
+    }
     if (!targetSession) {
-      const desktopConvs = listDesktopConversations();
-      const cliConvs = listCliDiskConversations();
-      const matchedConv = findBestConversationForProject(roleId, desktopConvs, cliConvs)
-        || matchConversationForRoleId(roleId, targetProj.name, desktopConvs, cliConvs, '');
-      targetSession = createSession({
-        projectId: roleId,
-        cwd: targetProj.cwd,
-        conversationId: matchedConv ? matchedConv.id : (targetProj.defaultConversationId || ''),
-        source: matchedConv ? matchedConv.source : 'cli',
-        title: matchedConv ? matchedConv.title : ('_' + roleId + '_ ' + targetProj.name),
-      });
+      if (useDsh) {
+        targetSession = createSession({
+          projectId: roleId,
+          cwd: targetProj.cwd,
+          conversationId: targetProj.defaultConversationId || '',
+          engine: 'dsh',
+          source: 'dsh',
+          title: '_' + roleId + '_ ' + targetProj.name,
+        });
+      } else {
+        const desktopConvs = listDesktopConversations();
+        const cliConvs = listCliDiskConversations();
+        const matchedConv = findBestConversationForProject(roleId, desktopConvs, cliConvs)
+          || matchConversationForRoleId(roleId, targetProj.name, desktopConvs, cliConvs, '');
+        targetSession = createSession({
+          projectId: roleId,
+          cwd: targetProj.cwd,
+          conversationId: matchedConv ? matchedConv.id : (targetProj.defaultConversationId || ''),
+          source: matchedConv ? matchedConv.source : 'cli',
+          title: matchedConv ? matchedConv.title : ('_' + roleId + '_ ' + targetProj.name),
+        });
+      }
     }
     return { targetProj, targetSession };
   }
@@ -4243,8 +4466,14 @@ function createAntigravityAdapter(options) {
   }
 
   function getProjectsForSlot(projectName) {
-    const base = getProjects();
-    if (!projectName) return base;
+    const base = getProjects().slice();
+    if (!projectName) {
+      if (!base.some((p) => p.id === 'FeiTuCart')) {
+        const cartProj = resolveVirtualDshRoleProject('FeiTuCart');
+        if (cartProj && canLaunchDsh()) base.push(cartProj);
+      }
+      return base;
+    }
     const studioRoot = getPrimaryStudioRoot();
     const fedRoles = getFederatedRolesForStudioDir(studioRoot).filter((r) => r.project === projectName);
     const seen = new Set(fedRoles.map((r) => r.id));
@@ -5160,22 +5389,28 @@ function createAntigravityAdapter(options) {
           ('【波浪协作唤醒】请你立刻阅读 `' + targetMd + '`' + ticketHint + '，按其中最新 [DISPATCHED] 工单优先级顺序开工；完成后更新你的 Human_AI_Sync_Info 同步档案、回写收件箱为 [DONE] 并通知 inbox-PM.md。');
 
         if (roleId === 'FeiTuCart') {
-          sendJson(res, 200, {
-            ok: true,
-            status: 'dsh-manual-required',
-            platform: 'dsh',
-            roleId,
-            targetMd,
-            wakePrompt,
-          });
-          return true;
+          const cartProj = getProjects().find((x) => x.id === 'FeiTuCart') || resolveFederatedRoleEntry('FeiTuCart') || resolveVirtualDshRoleProject('FeiTuCart');
+          if (!cartProj || !canLaunchDsh()) {
+            sendJson(res, 200, {
+              ok: true,
+              status: 'dsh-manual-required',
+              platform: 'dsh',
+              roleId,
+              targetMd,
+              wakePrompt,
+            });
+            return true;
+          }
         }
 
         const { targetProj, targetSession } = resolveOrCreateRoleSession(roleId);
+        const targetPlatform = targetSession.engine === 'dsh' ? 'dsh' : 'antigravity';
         if (targetSession.status === 'running') {
           sendJson(res, 200, {
             ok: true,
             status: 'skipped-busy',
+            platform: targetPlatform,
+            engine: targetSession.engine || 'agy',
             roleId,
             name: targetProj.name,
             sessionId: targetSession.id,
@@ -5189,7 +5424,8 @@ function createAntigravityAdapter(options) {
         sendJson(res, 200, {
           ok: true,
           status: 'notified',
-          platform: 'antigravity',
+          platform: targetPlatform,
+          engine: targetSession.engine || 'agy',
           roleId,
           name: targetProj.name,
           sessionId: targetSession.id,
@@ -5255,17 +5491,20 @@ function createAntigravityAdapter(options) {
         const dispatchPrompt = bus.buildDispatchPrompt(ticket, inboxDisplay);
 
         if (targetRole === 'FeiTuCart') {
-          const updated = bus.updateTicketStatus(inboxDir, ticketId, {
-            status: 'DISPATCHED',
-            reply: '已批准派发（DSH 项目，请在 / 页面发送指令执行）',
-          });
-          sendJson(res, 200, {
-            ok: true,
-            platform: 'dsh',
-            ticket: updated,
-            dispatchPrompt,
-          });
-          return true;
+          const cartProj = getProjects().find((x) => x.id === 'FeiTuCart') || resolveFederatedRoleEntry('FeiTuCart') || resolveVirtualDshRoleProject('FeiTuCart');
+          if (!cartProj || !canLaunchDsh()) {
+            const updated = bus.updateTicketStatus(inboxDir, ticketId, {
+              status: 'DISPATCHED',
+              reply: '已批准派发（DSH 项目，请在 / 页面发送指令执行）',
+            });
+            sendJson(res, 200, {
+              ok: true,
+              platform: 'dsh',
+              ticket: updated,
+              dispatchPrompt,
+            });
+            return true;
+          }
         }
 
         let targetProj, targetSession;
@@ -5289,7 +5528,8 @@ function createAntigravityAdapter(options) {
         sendUserMessage(targetSession, dispatchPrompt);
         sendJson(res, 200, {
           ok: true,
-          platform: 'antigravity',
+          platform: targetSession.engine === 'dsh' ? 'dsh' : 'antigravity',
+          engine: targetSession.engine || 'agy',
           ticket: updated,
           targetSessionId: targetSession.id,
           targetSession: serializeSessionSummary(targetSession),

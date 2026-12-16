@@ -1130,7 +1130,7 @@ function createAutoDriver(deps) {
       const workerTickets = allTickets.filter((t) => {
         if (t.status !== 'DISPATCHED') return false;
         const roleId = t.to || t.inboxRole;
-        if (!roleId || isPmFamilyRole(roleId) || roleId === 'FeiTuCart') return false;
+        if (!roleId || isPmFamilyRole(roleId)) return false;
         if (!projMap.has(roleId)) return false;
         if (!ticketMatchesScope(t, state.scope)) return false;
         if (activeRoles.has(roleId)) return false;
@@ -1183,7 +1183,7 @@ function createAutoDriver(deps) {
       const stuckWorkerTickets = allTickets.filter((t) => {
         if (t.status !== 'DISPATCHED') return false;
         const roleId = t.to || t.inboxRole;
-        if (!roleId || isPmFamilyRole(roleId) || roleId === 'FeiTuCart' || !projMap.has(roleId)) return false;
+        if (!roleId || isPmFamilyRole(roleId) || !projMap.has(roleId)) return false;
         if (!ticketMatchesScope(t, state.scope)) return false;
         return (state.counters.ticketAttempts[t.id] || 0) >= state.limits.maxRetriesPerTicket;
       });

@@ -749,3 +749,166 @@ test('auto-driver defers busy target role without incrementing consecutiveFailur
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('dsh-headless driver: Web AG notify, bus dispatch, session-id resume, tool/usage mapping & auto-driver FeiTuCart execution', async () => {
+  const os = require('os');
+  const http = require('http');
+  const { EventEmitter } = require('events');
+  const { PassThrough } = require('stream');
+  const dshHeadless = require('./dsh-headless');
+  const ag = require('./antigravity');
+
+  // 1. 参数构造与事件映射单测
+  const args1 = dshHeadless.buildDshHeadlessArgs({
+    webPatchFile: 'D:\\Users\\Admin\\.dsh\\profiles\\web\\cordis.patch.yml',
+    sessionId: 'session-815c8e5a-4724-434e-a964-f3760eeaeec1',
+    permissionMode: 'workspace-write',
+    approvalPolicy: 'never',
+  });
+  assert.ok(args1.includes('--profile') && args1.includes('headless'));
+  assert.ok(args1.includes('--patch') && args1.includes('D:\\Users\\Admin\\.dsh\\profiles\\web\\cordis.patch.yml'));
+  assert.ok(args1.includes('--session-id') && args1.includes('session-815c8e5a-4724-434e-a964-f3760eeaeec1'));
+  assert.equal(args1[args1.length - 1], '-');
+
+  const st = dshHeadless.createDshTurnMapperState();
+  const evsInit = dshHeadless.mapDshEventToAgEvents({ type: 'session', sessionId: 'session-abc12345', cwd: '/repo' }, st);
+  assert.equal(evsInit[0].event, 'init');
+  assert.equal(evsInit[0].conversation_id, 'session-abc12345');
+  const evsToolCall = dshHeadless.mapDshEventToAgEvents({ type: 'tool_call', callId: 'c1', tool: 'bash', input: { command: 'ls' } }, st);
+  assert.equal(evsToolCall[0].step_update.step_type, 'tool');
+  assert.equal(evsToolCall[0].step_update.state, 'ACTIVE');
+  const evsToolRes = dshHeadless.mapDshEventToAgEvents({ type: 'tool_result', callId: 'c1', status: 'completed', result: 'ok' }, st);
+  assert.equal(evsToolRes[0].step_update.step_index, evsToolCall[0].step_update.step_index);
+  assert.equal(evsToolRes[0].step_update.state, 'DONE');
+  dshHeadless.mapDshEventToAgEvents({ type: 'status', phase: 'step_end', usage: { inputTokens: 1200, outputTokens: 350, cacheReadTokens: 8000, totalTokens: 1550 } }, st);
+  const evsFinal = dshHeadless.mapDshEventToAgEvents({ type: 'final', sessionId: 'session-abc12345', reason: 'stop', text: '已完成任务' }, st);
+  assert.equal(evsFinal[0].event, 'result');
+  assert.equal(evsFinal[0].result.status, 'SUCCESS');
+  assert.equal(evsFinal[0].result.usage.total_tokens, 1550);
+
+  // 2. 端到端 HTTP + Mock DSH 进程：PM 派工单给 FeiTuCart -> 自动唤醒 DSH 开工 -> 记录 sessionId -> 二次唤醒自动带 --session-id 续接
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-dsh-drive-'));
+  const studioDir = path.join(tmpDir, 'Studio');
+  const cartDir = path.join(studioDir, 'FeiTuCart');
+  const inboxDir = path.join(studioDir, 'SimpleFileBrain', 'Agent_Inbox');
+  const dshHome = path.join(tmpDir, 'dsh_home');
+  const webPatch = path.join(dshHome, 'profiles', 'web', 'cordis.patch.yml');
+  fs.mkdirSync(cartDir, { recursive: true });
+  fs.mkdirSync(inboxDir, { recursive: true });
+  fs.mkdirSync(path.dirname(webPatch), { recursive: true });
+  fs.writeFileSync(webPatch, 'plugins: {}\n', 'utf8');
+  fs.writeFileSync(path.join(inboxDir, 'inbox-FeiTuCart.md'), [
+    '# FeiTuCart 收件箱',
+    '',
+    '### [PENDING] T-20261215-777 | 狂飙赛道雾效优化',
+    '- **from**: PM',
+    '- **to**: FeiTuCart',
+    '- **priority**: P0',
+    '- **created_at**: 2026-12-15 20:40',
+    '',
+  ].join('\n'), 'utf8');
+  const cfgFile = path.join(tmpDir, 'cfg.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      default_cwd: studioDir,
+      inbox_dir: inboxDir,
+      workspaces: [{ id: 'Studio', name: 'Studio', cwd: studioDir }],
+      projects: [],
+    },
+  }), 'utf8');
+
+  const spawnedCalls = [];
+  const fakeDshSpawn = (cmd, args, spawnOpts) => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.killed = false;
+    child.kill = () => { child.killed = true; child.emit('close', 0, 'SIGTERM'); };
+    let stdinData = '';
+    child.stdin.on('data', (c) => { stdinData += c.toString('utf8'); });
+    child.stdin.on('end', () => {
+      spawnedCalls.push({ cmd, args: args.slice(), cwd: spawnOpts.cwd, prompt: stdinData });
+      setTimeout(() => {
+        child.stdout.write(JSON.stringify({ type: 'session', sessionId: 'session-cart-998877', cwd: spawnOpts.cwd }) + '\n');
+        child.stdout.write(JSON.stringify({ type: 'tool_call', callId: 'tc1', tool: 'bash', input: { cmd: 'npm test' } }) + '\n');
+        child.stdout.write(JSON.stringify({ type: 'tool_result', callId: 'tc1', status: 'completed', result: 'PASS' }) + '\n');
+        child.stdout.write(JSON.stringify({ type: 'text', text: 'DSH 已完成 T-20261215-777 赛道雾效优化' }) + '\n');
+        child.stdout.write(JSON.stringify({ type: 'status', phase: 'step_end', usage: { inputTokens: 500, outputTokens: 200, cacheReadTokens: 3000, totalTokens: 700 } }) + '\n');
+        child.stdout.write(JSON.stringify({ type: 'final', sessionId: 'session-cart-998877', reason: 'stop', text: 'DSH 已完成 T-20261215-777 赛道雾效优化' }) + '\n');
+        child.stdout.end();
+        child.emit('close', 0, null);
+      }, 20);
+    });
+    return child;
+  };
+
+  const adapter = ag.createAntigravityAdapter({
+    cliDataDir: path.join(tmpDir, 'cli'),
+    desktopDataDir: path.join(tmpDir, 'desk'),
+    configFile: cfgFile,
+    sessionsFile: path.join(tmpDir, 'ag_sessions.json'),
+    dshHome,
+    dshBin: 'mock-dsh',
+    dshSpawnFn: fakeDshSpawn,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    deferAutoDriverFirstTick: true,
+    disableIdleInboxWatcher: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+    log: () => {},
+  });
+
+  const server = http.createServer((req, res) => adapter.handleRequest(req, res, { log: () => {} }));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  const reqJson = (method, urlPath, body) => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: urlPath, method, headers: body ? { 'Content-Type': 'application/json' } : {} }, (res) => {
+      let data = '';
+      res.on('data', (c) => { data += c; });
+      res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(data) }));
+    });
+    req.on('error', reject);
+    if (body) req.write(JSON.stringify(body));
+    req.end();
+  });
+
+  try {
+    // 1) PM 通过工单总线派发给 FeiTuCart -> 自动唤醒 DSH 开工
+    const dispRes = await reqJson('POST', '/ag/api/bus/tickets/T-20261215-777/dispatch', {});
+    assert.equal(dispRes.status, 200);
+    assert.equal(dispRes.json.platform, 'dsh');
+    assert.equal(dispRes.json.engine, 'dsh');
+    assert.ok(dispRes.json.targetSessionId);
+
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(spawnedCalls.length, 1);
+    assert.equal(spawnedCalls[0].cwd, cartDir);
+    assert.ok(spawnedCalls[0].args.includes('--patch') && spawnedCalls[0].args.includes(webPatch));
+    assert.ok(spawnedCalls[0].prompt.includes('T-20261215-777'));
+
+    // 检查会话已收口、拿到 sessionId 与本轮 usage
+    const snap1 = await reqJson('GET', '/ag/api/sessions/' + dispRes.json.targetSessionId);
+    assert.equal(snap1.json.session.engine, 'dsh');
+    assert.equal(snap1.json.session.conversationId, 'session-cart-998877');
+    assert.equal(snap1.json.session.status, 'idle');
+    const lastA = snap1.json.session.messages[snap1.json.session.messages.length - 1];
+    assert.ok(lastA.text.includes('赛道雾效优化'));
+    assert.equal(lastA.usage.total_tokens, 700);
+
+    // 2) 二次唤醒（POST /ag/api/roles/FeiTuCart/notify）自动带 --session-id session-cart-998877 续接
+    const notifyRes = await reqJson('POST', '/ag/api/roles/FeiTuCart/notify', { ticketId: 'T-20261215-777' });
+    assert.equal(notifyRes.status, 200);
+    assert.equal(notifyRes.json.status, 'notified');
+    assert.equal(notifyRes.json.engine, 'dsh');
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(spawnedCalls.length, 2);
+    assert.ok(spawnedCalls[1].args.includes('--session-id'));
+    assert.ok(spawnedCalls[1].args.includes('session-cart-998877'));
+  } finally {
+    server.close();
+    adapter.shutdown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

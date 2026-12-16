@@ -7640,15 +7640,16 @@
           showToast('正在派发工单 ' + dispId + '...', 2500);
           api('POST', '/ag/api/bus/tickets/' + encodeURIComponent(dispId) + '/dispatch', {}).then(function(d){
             loadBusTickets();
-            if (d.platform === 'dsh') {
-              if (d.dispatchPrompt) copyText(d.dispatchPrompt, 'DSH 工单已标记派发并复制指令，请切到 DSH (/) 粘贴执行');
-              return;
-            }
             if (d.targetSessionId) {
               if (window.innerWidth < 1200) openBusModal(false);
               connectSession(d.targetSessionId);
               refreshLists();
-              showToast('已派发并切换到 ' + (d.targetSession ? d.targetSession.projectName : '目标会话') + ' 实时监控', 3200);
+              showToast('已派发并唤醒 ' + (d.targetSession ? d.targetSession.projectName : '目标会话') + (d.engine === 'dsh' ? ' (DSH)' : '') + ' 开工', 3200);
+              return;
+            }
+            if (d.platform === 'dsh') {
+              if (d.dispatchPrompt) copyText(d.dispatchPrompt, 'DSH 工单已标记派发并复制指令，请切到 DSH (/) 粘贴执行');
+              return;
             }
           }).catch(function(err){ showToast('派发失败：' + err.message, 4000); });
           return;
@@ -8205,12 +8206,18 @@
 
   function updateComposerMetaBar() {
     var s = state.activeSession;
+    var isDsh = Boolean(s && s.engine === 'dsh');
     var curModel = (s && typeof s.model === 'string') ? s.model : (elSelModel ? elSelModel.value : '');
     var curEffort = (s && typeof s.effort === 'string') ? s.effort : '';
     var curMode = (s && typeof s.mode === 'string') ? s.mode : (elSelMode ? elSelMode.value : 'bypass');
     if (elBtnModelPicker) {
-      elBtnModelPicker.textContent = '✦ ' + formatShortModelLabel(curModel, curEffort) + ' ▾';
-      elBtnModelPicker.title = '当前模型：' + (curModel || 'CLI 默认') + (curEffort ? (' · 深度 ' + curEffort) : '') + '（点击切换）';
+      if (isDsh) {
+        elBtnModelPicker.textContent = '⚡ DSH 默认模型';
+        elBtnModelPicker.title = '当前为 DSH 引擎会话，模型请在 DSH (/) 界面中控制';
+      } else {
+        elBtnModelPicker.textContent = '✦ ' + formatShortModelLabel(curModel, curEffort) + ' ▾';
+        elBtnModelPicker.title = '当前模型：' + (curModel || 'CLI 默认') + (curEffort ? (' · 深度 ' + curEffort) : '') + '（点击切换）';
+      }
     }
     if (elBtnModeToggle) {
       var isPlan = curMode === 'plan';
@@ -8327,6 +8334,10 @@
   if (elBtnModelPicker) {
     elBtnModelPicker.addEventListener('click', function(e) {
       e.stopPropagation();
+      if (state.activeSession && state.activeSession.engine === 'dsh') {
+        showToast('当前为 DSH 引擎会话，模型由 DSH (/) 配置控制', 2600);
+        return;
+      }
       if (modelPopState.open) closeModelPicker();
       else openModelPicker();
     });
@@ -8695,16 +8706,16 @@
         if (fedRole) {
           e.stopPropagation();
           var fPlat = String(t.getAttribute('data-fed-platform') || '');
-          if (/dsh/i.test(fPlat)) {
-            location.href = '/';
-            return;
-          }
           var fSess = t.getAttribute('data-fed-sess') || '';
           var fConv = t.getAttribute('data-fed-conv') || '';
           var fConvKey = t.getAttribute('data-fed-conv-key') || '';
           var fSrc = t.getAttribute('data-fed-source') || 'cli';
           var fTitle = t.getAttribute('data-fed-title') || fedRole;
           var fCwd = t.getAttribute('data-fed-cwd') || '';
+          if (/dsh/i.test(fPlat) && !fSess && !fCwd) {
+            location.href = '/';
+            return;
+          }
           openDrawer(false);
           if (fSess) acknowledgeSessionAlerts(fSess);
           if (fConvKey) acknowledgeSessionAlerts(fConvKey);
