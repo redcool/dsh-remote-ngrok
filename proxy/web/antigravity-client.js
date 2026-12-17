@@ -68,6 +68,9 @@
       searchTimer: null
     },
     attachments: [],
+    queueEditId: '',
+    queueExpanded: {},
+    queueRenderSig: '',
     roleTracker: {},
     unreadRoles: {},
     unreadConvs: {},
@@ -143,7 +146,8 @@
   var elBtnJumpBottom = document.getElementById('btnJumpBottom');
   var elInput = document.getElementById('input');
   var elBtnSend = document.getElementById('btnSend');
-  var elBtnInterruptSend = document.getElementById('btnInterruptSend');
+  var elBtnStopTurn = document.getElementById('btnStopTurn');
+  var elPendingQueueBar = document.getElementById('pendingQueueBar');
   var elBtnUploadImg = document.getElementById('btnUploadImg');
   var elFileImgInput = document.getElementById('fileImgInput');
   var elComposerAttachBar = document.getElementById('composerAttachBar');
@@ -472,16 +476,83 @@
     var s = state.activeSession;
     var isRunning = Boolean(s && s.status === 'running');
     if (isRunning) {
-      elBtnSend.textContent = '停止';
-      elBtnSend.className = 'btn danger send-btn';
-      elBtnInterruptSend.className = 'btn interrupt-btn show';
-      elBtnInterruptSend.disabled = !(elInput.value || '').trim();
+      elBtnSend.textContent = '排队';
+      elBtnSend.className = 'btn primary send-btn';
+      elBtnSend.title = '加入待接收列表（Agent 空闲后自动发送）';
+      if (elBtnStopTurn) elBtnStopTurn.style.display = 'inline-flex';
     } else {
       elBtnSend.textContent = '发送';
       elBtnSend.className = 'btn primary send-btn';
-      elBtnInterruptSend.className = 'btn interrupt-btn';
-      elBtnInterruptSend.disabled = true;
+      elBtnSend.title = '发送消息';
+      if (elBtnStopTurn) elBtnStopTurn.style.display = 'none';
     }
+    renderPendingQueue();
+  }
+
+  function renderPendingQueue(force) {
+    if (!elPendingQueueBar) return;
+    var s = state.activeSession;
+    var q = (s && Array.isArray(s.pendingQueue)) ? s.pendingQueue : [];
+    var isRunning = Boolean(s && s.status === 'running');
+    var paused = Boolean(s && s.queuePaused);
+    if (!q.length) {
+      state.queueEditId = '';
+      state.queueRenderSig = '';
+      elPendingQueueBar.className = 'pending-queue-bar';
+      elPendingQueueBar.innerHTML = '';
+      return;
+    }
+    // 校验当前正在编辑的条目是否仍存在
+    if (state.queueEditId) {
+      var stillThere = false;
+      for (var ci = 0; ci < q.length; ci++) {
+        if (q[ci] && q[ci].id === state.queueEditId) { stillThere = true; break; }
+      }
+      if (!stillThere) state.queueEditId = '';
+    }
+    var sigParts = [s ? s.id : '', isRunning ? '1' : '0', paused ? '1' : '0', state.queueEditId];
+    for (var si = 0; si < q.length; si++) {
+      var qi = q[si];
+      sigParts.push(qi.id + ':' + (qi.updatedAt || 0) + ':' + (qi.editing ? '1' : '0') + ':' + (state.queueExpanded[qi.id] ? '1' : '0'));
+    }
+    var nextSig = sigParts.join('|');
+    if (!force && nextSig === state.queueRenderSig) return;
+    state.queueRenderSig = nextSig;
+
+    var headRight = (!isRunning && paused)
+      ? '<span class="pq-paused-tag">⏸ 已暂停 · 可修改或点「立即发」</span>'
+      : (isRunning ? '<span>空闲后自动按序发送</span>' : '<span>点右侧「立即发」开始执行</span>');
+    var html = '<div class="pq-head"><strong>⏳ 待接收请求 (' + q.length + ')</strong>' + headRight + '</div><div class="pq-list">';
+    for (var i = 0; i < q.length; i++) {
+      var item = q[i];
+      var isEditing = state.queueEditId === item.id;
+      if (isEditing) {
+        html += '<div class="pq-item editing" data-pq-id="' + escHtml(item.id) + '">'
+          + '<textarea class="pq-edit-ta" data-pq-edit-ta="' + escHtml(item.id) + '">' + escHtml(item.content || '') + '</textarea>'
+          + '<div class="pq-edit-bar"><span class="pq-edit-hint">🔒 编辑中，暂不会自动发送</span>'
+          + '<div class="pq-acts">'
+          + '<button class="pq-btn" type="button" data-pq-cancel="' + escHtml(item.id) + '">取消</button>'
+          + '<button class="pq-btn send-now" type="button" data-pq-save="' + escHtml(item.id) + '">保存</button>'
+          + '</div></div></div>';
+      } else {
+        var expanded = Boolean(state.queueExpanded[item.id]);
+        var previewText = expanded ? String(item.content || '') : String(item.content || '').replace(/\s+/g, ' ');
+        var actCls = isRunning ? 'pq-btn interrupt' : 'pq-btn send-now';
+        var actLbl = isRunning ? '插话' : '立即发';
+        var actTip = isRunning ? '停止当前回合并立即发送此请求' : '立即发送此请求';
+        html += '<div class="pq-item" data-pq-id="' + escHtml(item.id) + '">'
+          + '<span class="pq-idx">#' + (i + 1) + '</span>'
+          + '<div class="pq-text' + (expanded ? ' expanded' : '') + '" data-pq-toggle="' + escHtml(item.id) + '" title="点击展开/收起全文">' + escHtml(previewText) + '</div>'
+          + '<div class="pq-acts">'
+          + '<button class="pq-btn" type="button" data-pq-edit="' + escHtml(item.id) + '" title="修改待发内容">修改</button>'
+          + '<button class="' + actCls + '" type="button" data-pq-interrupt="' + escHtml(item.id) + '" title="' + actTip + '">' + actLbl + '</button>'
+          + '<button class="pq-btn del" type="button" data-pq-del="' + escHtml(item.id) + '" title="移除该请求">✕</button>'
+          + '</div></div>';
+      }
+    }
+    html += '</div>';
+    elPendingQueueBar.innerHTML = html;
+    elPendingQueueBar.className = 'pending-queue-bar show';
   }
 
   function updateHeader() {
@@ -3634,6 +3705,8 @@
         }
         state.activeSession.status = snap.status;
         state.activeSession.title = snap.title;
+        if (Array.isArray(snap.pendingQueue)) state.activeSession.pendingQueue = snap.pendingQueue;
+        if (typeof snap.queuePaused === 'boolean') state.activeSession.queuePaused = snap.queuePaused;
         if (snap.lastActivityTs) state.activeSession.lastActivityTs = snap.lastActivityTs;
         markServerConnected();
         updateHeader();
@@ -3779,7 +3852,11 @@
     acknowledgeSessionAlerts(sid);
     if (!isSameSessionReconnect) {
       state.attachments = [];
+      state.queueEditId = '';
+      state.queueExpanded = {};
+      state.queueRenderSig = '';
       renderAttachmentsBar();
+      renderPendingQueue(true);
       state.win.loading = false;
       state.win.hasUnreadBelow = false;
       state.search.matches = [];
@@ -3808,6 +3885,8 @@
             }
             state.activeSession.status = d.session.status;
             state.activeSession.title = d.session.title;
+            if (Array.isArray(d.session.pendingQueue)) state.activeSession.pendingQueue = d.session.pendingQueue;
+            if (typeof d.session.queuePaused === 'boolean') state.activeSession.queuePaused = d.session.queuePaused;
             if (d.session.lastActivityTs) state.activeSession.lastActivityTs = d.session.lastActivityTs;
             markServerConnected();
             updateHeader();
@@ -4047,6 +4126,21 @@
       } catch (err) {}
     });
 
+    es.addEventListener('queue', function(e) {
+      try {
+        var d = JSON.parse(e.data);
+        if (!state.activeSession || sid !== state.activeId) return;
+        if (Array.isArray(d.pendingQueue)) {
+          state.activeSession.pendingQueue = d.pendingQueue;
+        }
+        if (typeof d.queuePaused === 'boolean') {
+          state.activeSession.queuePaused = d.queuePaused;
+        }
+        renderPendingQueue();
+        putCachedSessionEntry(sid, state.activeSession, undefined);
+      } catch (err) {}
+    });
+
     es.addEventListener('stderr', function(e) {
       try {
         var d = JSON.parse(e.data);
@@ -4083,6 +4177,167 @@
     });
   }
 
+  function stopCurrentTurn() {
+    var s = state.activeSession;
+    if (!s || !state.activeId) return;
+    api('POST', '/ag/api/sessions/' + encodeURIComponent(s.id) + '/cancel', {}).then(function() {
+      showToast('已发送停止请求');
+    }).catch(function(err) { showToast(err.message); });
+  }
+
+  function enqueuePendingPrompt(rawText, composed, savedAtts) {
+    var sid = state.activeId;
+    if (!sid) return;
+    elBtnSend.disabled = true;
+    api('POST', '/ag/api/sessions/' + encodeURIComponent(sid) + '/queue', { content: composed, sendIfIdle: true })
+      .then(function(d) {
+        elBtnSend.disabled = false;
+        if (state.activeSession && state.activeId === sid) {
+          if (Array.isArray(d.pendingQueue)) state.activeSession.pendingQueue = d.pendingQueue;
+          if (typeof d.queuePaused === 'boolean') state.activeSession.queuePaused = d.queuePaused;
+          if (d.session) {
+            state.activeSession.status = d.session.status;
+            state.activeSession.title = d.session.title;
+          }
+          if (d.queued === false) {
+            if (d.message) pushLiveMessage(d.message, true);
+            if (d.assistantMessage) pushLiveMessage(d.assistantMessage, true);
+          } else {
+            showToast('已加入待接收队列（可修改或点插话）', 2200);
+          }
+          updateHeader();
+          syncActiveSessionIntoList();
+          putCachedSessionEntry(sid, state.activeSession, undefined);
+        }
+      })
+      .catch(function(err) {
+        elBtnSend.disabled = false;
+        elInput.value = rawText;
+        state.attachments = savedAtts;
+        renderAttachmentsBar();
+        autoResize();
+        updateComposerButtons();
+        showToast('入队失败：' + err.message, 3500);
+      });
+  }
+
+  function startEditQueuedItem(qid) {
+    if (!state.activeId || !qid) return;
+    var sid = state.activeId;
+    if (state.queueEditId && state.queueEditId !== qid) {
+      var prevId = state.queueEditId;
+      api('PATCH', '/ag/api/sessions/' + encodeURIComponent(sid) + '/queue/' + encodeURIComponent(prevId), { editing: false }).catch(function() {});
+    }
+    state.queueEditId = qid;
+    renderPendingQueue(true);
+    var ta = elPendingQueueBar ? elPendingQueueBar.querySelector('[data-pq-edit-ta]') : null;
+    if (ta) {
+      ta.focus();
+      try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch (e) {}
+    }
+    api('PATCH', '/ag/api/sessions/' + encodeURIComponent(sid) + '/queue/' + encodeURIComponent(qid), { editing: true })
+      .then(function(d) {
+        if (state.activeSession && state.activeId === sid && d && Array.isArray(d.pendingQueue)) {
+          state.activeSession.pendingQueue = d.pendingQueue;
+        }
+      })
+      .catch(function(err) {
+        state.queueEditId = '';
+        renderPendingQueue(true);
+        showToast(err && err.message ? err.message : '该请求已被读取执行', 2600);
+      });
+  }
+
+  function saveEditQueuedItem(qid) {
+    if (!state.activeId || !qid) return;
+    var sid = state.activeId;
+    var ta = elPendingQueueBar ? elPendingQueueBar.querySelector('[data-pq-edit-ta="' + qid + '"]') : null;
+    var val = ta ? String(ta.value || '').trim() : '';
+    if (!val) {
+      showToast('修改内容不能为空', 2000);
+      if (ta) ta.focus();
+      return;
+    }
+    api('PATCH', '/ag/api/sessions/' + encodeURIComponent(sid) + '/queue/' + encodeURIComponent(qid), { content: val, editing: false })
+      .then(function(d) {
+        state.queueEditId = '';
+        if (state.activeSession && state.activeId === sid && d) {
+          if (Array.isArray(d.pendingQueue)) state.activeSession.pendingQueue = d.pendingQueue;
+          if (typeof d.queuePaused === 'boolean') state.activeSession.queuePaused = d.queuePaused;
+          renderPendingQueue(true);
+          putCachedSessionEntry(sid, state.activeSession, undefined);
+        }
+        showToast('已更新待发请求', 1600);
+      })
+      .catch(function(err) {
+        state.queueEditId = '';
+        renderPendingQueue(true);
+        showToast('保存失败：' + (err && err.message ? err.message : '未知错误'), 3000);
+      });
+  }
+
+  function cancelEditQueuedItem(qid) {
+    var sid = state.activeId;
+    state.queueEditId = '';
+    renderPendingQueue(true);
+    if (!sid || !qid) return;
+    api('PATCH', '/ag/api/sessions/' + encodeURIComponent(sid) + '/queue/' + encodeURIComponent(qid), { editing: false })
+      .then(function(d) {
+        if (state.activeSession && state.activeId === sid && d && Array.isArray(d.pendingQueue)) {
+          state.activeSession.pendingQueue = d.pendingQueue;
+          renderPendingQueue();
+        }
+      })
+      .catch(function() {});
+  }
+
+  function deleteQueuedItem(qid) {
+    if (!state.activeId || !qid) return;
+    var sid = state.activeId;
+    if (state.queueEditId === qid) state.queueEditId = '';
+    api('DELETE', '/ag/api/sessions/' + encodeURIComponent(sid) + '/queue/' + encodeURIComponent(qid))
+      .then(function(d) {
+        if (state.activeSession && state.activeId === sid && d) {
+          if (Array.isArray(d.pendingQueue)) state.activeSession.pendingQueue = d.pendingQueue;
+          if (typeof d.queuePaused === 'boolean') state.activeSession.queuePaused = d.queuePaused;
+          renderPendingQueue(true);
+          putCachedSessionEntry(sid, state.activeSession, undefined);
+        }
+      })
+      .catch(function(err) {
+        showToast(err && err.message ? err.message : '移除失败', 2600);
+      });
+  }
+
+  function interruptQueuedItem(qid) {
+    if (!state.activeId || !qid) return;
+    var sid = state.activeId;
+    var isRunning = Boolean(state.activeSession && state.activeSession.status === 'running');
+    if (state.queueEditId === qid) state.queueEditId = '';
+    showToast(isRunning ? '正在停止当前回合并插话发送...' : '正在立即发送该请求...', 2200);
+    api('POST', '/ag/api/sessions/' + encodeURIComponent(sid) + '/queue/' + encodeURIComponent(qid) + '/interrupt', {})
+      .then(function(d) {
+        if (state.activeSession && state.activeId === sid && d) {
+          if (Array.isArray(d.pendingQueue)) state.activeSession.pendingQueue = d.pendingQueue;
+          if (typeof d.queuePaused === 'boolean') state.activeSession.queuePaused = d.queuePaused;
+          if (d.session) {
+            state.activeSession.status = d.session.status;
+            state.activeSession.title = d.session.title;
+            state.activeSession.hasError = false;
+            state.activeSession.lastTurnError = '';
+          }
+          if (d.message) pushLiveMessage(d.message, true);
+          if (d.assistantMessage) pushLiveMessage(d.assistantMessage, true);
+          updateHeader();
+          syncActiveSessionIntoList();
+          putCachedSessionEntry(sid, state.activeSession, undefined);
+        }
+      })
+      .catch(function(err) {
+        showToast('发送失败：' + (err && err.message ? err.message : '未知错误'), 3500);
+      });
+  }
+
   function interruptAndSend() {
     var s = state.activeSession;
     if (!s || !state.activeId) return;
@@ -4102,7 +4357,6 @@
     autoResize();
     updateComposerButtons();
     showToast('正在停止当前回合并插话发送...', 2200);
-    elBtnInterruptSend.disabled = true;
     elBtnSend.disabled = true;
     api('POST', '/ag/api/sessions/' + encodeURIComponent(state.activeId) + '/interrupt-send', { content: composed })
       .then(function(d) {
@@ -4138,14 +4392,22 @@
 
   function sendCurrent() {
     var s = state.activeSession;
-    if (s && s.status === 'running') {
-      api('POST', '/ag/api/sessions/' + encodeURIComponent(s.id) + '/cancel', {}).then(function() {
-        showToast('已发送停止请求');
-      }).catch(function(err) { showToast(err.message); });
-      return;
-    }
+    var isRunning = Boolean(s && s.status === 'running');
     var rawText = elInput.value.trim();
     if (!rawText && (!state.attachments || !state.attachments.length)) return;
+    if (isRunning && state.activeId) {
+      var qComposed = buildComposedPrompt(rawText);
+      var qSavedAtts = state.attachments.slice();
+      pushInputHistory(rawText);
+      elInput.value = '';
+      state.attachments = [];
+      renderAttachmentsBar();
+      clearSessionDraft(state.activeId);
+      autoResize();
+      updateComposerButtons();
+      enqueuePendingPrompt(rawText, qComposed, qSavedAtts);
+      return;
+    }
     // 拦截 /plan 指令：自动切换至只读规划模式；仅输入 /plan 时只切模式不发空消息
     if (/^\/plan(?:\s+([\s\S]*))?$/i.test(rawText)) {
       var planMatch = /^\/plan(?:\s+([\s\S]*))?$/i.exec(rawText);
@@ -7592,6 +7854,7 @@
   });
 
   elBtnBus.addEventListener('click', function(){
+    if (elSettings) elSettings.className = 'settings-bar';
     var isOpen = elBusMask.className.indexOf('open') >= 0;
     openBusModal(!isOpen);
   });
@@ -7676,6 +7939,7 @@
   });
 
   elBtnHandoff.addEventListener('click', function(){
+    if (elSettings) elSettings.className = 'settings-bar';
     var isOpen = elHandoffMask.className.indexOf('open') >= 0;
     openHandoffModal(!isOpen);
   });
@@ -7768,7 +8032,10 @@
     });
   }
 
-  elBtnChatSearch.addEventListener('click', function() { openChatSearch(!state.search.open); });
+  elBtnChatSearch.addEventListener('click', function() {
+    if (elSettings) elSettings.className = 'settings-bar';
+    openChatSearch(!state.search.open);
+  });
   elBtnSearchClose.addEventListener('click', function() { openChatSearch(false); });
   elBtnSearchPrev.addEventListener('click', function() {
     if (state.search.matches.length) jumpToSearchMatch(state.search.activeIdx - 1);
@@ -7880,7 +8147,46 @@
   elSelMode.addEventListener('change', applySettings);
 
   elBtnSend.addEventListener('click', sendCurrent);
-  elBtnInterruptSend.addEventListener('click', interruptAndSend);
+  if (elBtnStopTurn) elBtnStopTurn.addEventListener('click', stopCurrentTurn);
+  if (elPendingQueueBar) {
+    elPendingQueueBar.addEventListener('click', function(e) {
+      var t = e.target;
+      while (t && t !== elPendingQueueBar) {
+        if (t.getAttribute) {
+          var editId = t.getAttribute('data-pq-edit');
+          if (editId) { startEditQueuedItem(editId); return; }
+          var saveId = t.getAttribute('data-pq-save');
+          if (saveId) { saveEditQueuedItem(saveId); return; }
+          var cancelId = t.getAttribute('data-pq-cancel');
+          if (cancelId) { cancelEditQueuedItem(cancelId); return; }
+          var intId = t.getAttribute('data-pq-interrupt');
+          if (intId) { interruptQueuedItem(intId); return; }
+          var delId = t.getAttribute('data-pq-del');
+          if (delId) { deleteQueuedItem(delId); return; }
+          var togId = t.getAttribute('data-pq-toggle');
+          if (togId) {
+            state.queueExpanded[togId] = !state.queueExpanded[togId];
+            renderPendingQueue(true);
+            return;
+          }
+        }
+        t = t.parentNode;
+      }
+    });
+    elPendingQueueBar.addEventListener('keydown', function(e) {
+      var t = e.target;
+      if (!t || !t.getAttribute) return;
+      var qid = t.getAttribute('data-pq-edit-ta');
+      if (!qid) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        cancelEditQueuedItem(qid);
+      } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        saveEditQueuedItem(qid);
+      }
+    });
+  }
   if (elBtnUploadImg && elFileImgInput) {
     elBtnUploadImg.addEventListener('click', function() { elFileImgInput.click(); });
     elFileImgInput.addEventListener('change', function() {
@@ -8580,6 +8886,11 @@
         if ((e.ctrlKey || e.metaKey) && ((elInput.value || '').trim() || state.attachments.length > 0)) {
           e.preventDefault();
           interruptAndSend();
+          return;
+        }
+        if (window.innerWidth >= 768 && ((elInput.value || '').trim() || state.attachments.length > 0)) {
+          e.preventDefault();
+          sendCurrent();
         }
         return;
       }

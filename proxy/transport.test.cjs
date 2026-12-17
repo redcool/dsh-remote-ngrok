@@ -635,6 +635,19 @@ test('workspace @ file search, /files/search HTTP endpoint, planMode tag, circul
       assert.ok(html.includes('id="' + id + '"'), 'HTML missing #' + id);
     }
     assert.equal(html.includes('btnVoiceInput'), false, 'voice input button should not be present per user decision');
+    const topbarStart = html.indexOf('<div class="topbar">');
+    const topbarEnd = html.indexOf('<div class="conn-banner"', topbarStart);
+    const topbarHtml = html.slice(topbarStart, topbarEnd);
+    assert.ok(topbarHtml.includes('id="btnFiles"') && topbarHtml.includes('id="btnSettings"'));
+    assert.equal(topbarHtml.includes('id="btnBus"'), false, 'btnBus moved into settingsBar');
+    assert.equal(topbarHtml.includes('id="btnHandoff"'), false, 'btnHandoff moved into settingsBar');
+    assert.equal(topbarHtml.includes('id="btnChatSearch"'), false, 'btnChatSearch moved into settingsBar');
+    const settingsStart = html.indexOf('<div class="settings-bar"');
+    const settingsEnd = html.indexOf('<div class="chat-search-bar"', settingsStart);
+    const settingsHtml = html.slice(settingsStart, settingsEnd);
+    for (const id of ['btnChatSearch', 'btnBus', 'btnHandoff']) {
+      assert.ok(settingsHtml.includes('id="' + id + '"'), 'settingsBar missing #' + id);
+    }
     const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
     const secStart = clientJs.indexOf('// ===== 4. 输入框底栏：分组模型+深度+额度联动选单');
     const secEnd = clientJs.indexOf('elInput.addEventListener(\'keydown\'', secStart);
@@ -906,6 +919,144 @@ test('dsh-headless driver: Web AG notify, bus dispatch, session-id resume, tool/
     assert.equal(spawnedCalls.length, 2);
     assert.ok(spawnedCalls[1].args.includes('--session-id'));
     assert.ok(spawnedCalls[1].args.includes('session-cart-998877'));
+  } finally {
+    server.close();
+    adapter.shutdown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('pendingQueue: enqueue while running, edit-lock anti-race, auto-drain on DONE, per-item interrupt, and pause on cancel', async () => {
+  const os = require('os');
+  const http = require('http');
+  const ag = require('./antigravity');
+  const { EventEmitter } = require('node:events');
+  const { PassThrough } = require('node:stream');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-pqueue-'));
+  const projDir = path.join(tmpDir, 'proj');
+  fs.mkdirSync(projDir, { recursive: true });
+  const cfgFile = path.join(tmpDir, 'cfg.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: { projects: [{ id: 'ToolsDev', name: '工具开发', cwd: projDir }] },
+  }), 'utf8');
+
+  const procs = [];
+  const fakeSpawn = () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.written = [];
+    child.killed = false;
+    child.stdin.on('data', (c) => child.written.push(c.toString('utf8')));
+    child.kill = () => { child.killed = true; child.emit('close', 0, 'SIGTERM'); };
+    procs.push(child);
+    return child;
+  };
+
+  const adapter = ag.createAntigravityAdapter({
+    cliDataDir: path.join(tmpDir, 'cli'),
+    desktopDataDir: path.join(tmpDir, 'desk'),
+    configFile: cfgFile,
+    sessionsFile: path.join(tmpDir, 'ag_sessions.json'),
+    spawnFn: fakeSpawn,
+    interruptSettleMs: 10,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    deferAutoDriverFirstTick: true,
+    disableIdleInboxWatcher: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+    log: () => {},
+  });
+
+  const server = http.createServer((req, res) => adapter.handleRequest(req, res, { log: () => {} }));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  const reqJson = (method, urlPath, body) => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: urlPath, method, headers: body ? { 'Content-Type': 'application/json' } : {} }, (res) => {
+      let data = '';
+      res.on('data', (c) => { data += c; });
+      res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(data) }));
+    });
+    req.on('error', reject);
+    if (body) req.write(JSON.stringify(body));
+    req.end();
+  });
+
+  try {
+    const cRes = await reqJson('POST', '/ag/api/sessions', { projectId: 'ToolsDev' });
+    const sid = cRes.json.session.id;
+
+    // 1) 发送第一条消息，使会话进入 running
+    const m1 = await reqJson('POST', '/ag/api/sessions/' + sid + '/message', { content: '第一轮任务' });
+    assert.equal(m1.status, 200);
+    assert.equal(m1.json.session.status, 'running');
+    assert.equal(procs.length, 1);
+
+    // 2) 运行期间排队两条待接收请求
+    const q1 = await reqJson('POST', '/ag/api/sessions/' + sid + '/queue', { content: '第二轮待发原稿' });
+    assert.equal(q1.status, 200);
+    assert.equal(q1.json.queued, true);
+    const q2 = await reqJson('POST', '/ag/api/sessions/' + sid + '/queue', { content: '第三轮待发' });
+    assert.equal(q2.status, 200);
+    assert.equal(q2.json.pendingQueue.length, 2);
+
+    // 3) 锁定队首进入编辑态，此时第一轮正常结束也不应抢跑消费
+    const lk = await reqJson('PATCH', '/ag/api/sessions/' + sid + '/queue/' + q1.json.item.id, { editing: true });
+    assert.equal(lk.status, 200);
+    procs[0].stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '第一轮完成' } }) + '\n');
+    await new Promise((r) => setTimeout(r, 80));
+    const snapLocked = await reqJson('GET', '/ag/api/sessions/' + sid);
+    assert.equal(snapLocked.json.session.status, 'idle');
+    assert.equal(snapLocked.json.session.pendingQueue.length, 2);
+
+    // 4) 保存修改并解锁 -> 立即自动出队派发修改后的内容
+    const sv = await reqJson('PATCH', '/ag/api/sessions/' + sid + '/queue/' + q1.json.item.id, { content: '第二轮修改版', editing: false });
+    assert.equal(sv.status, 200);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(procs[0].written.join('').includes('第二轮修改版'));
+    const snapAfterDrain = await reqJson('GET', '/ag/api/sessions/' + sid);
+    assert.equal(snapAfterDrain.json.session.status, 'running');
+    assert.equal(snapAfterDrain.json.session.pendingQueue.length, 1);
+
+    // 对已消费条目修改应返回 409
+    const stale = await reqJson('PATCH', '/ag/api/sessions/' + sid + '/queue/' + q1.json.item.id, { content: '过期修改' });
+    assert.equal(stale.status, 409);
+
+    // 5) 对剩余条目点「插话」-> 立即杀旧进程并派发该条
+    const q3 = await reqJson('POST', '/ag/api/sessions/' + sid + '/queue', { content: '第四轮待保留' });
+    assert.equal(q3.json.pendingQueue.length, 2);
+    const intr = await reqJson('POST', '/ag/api/sessions/' + sid + '/queue/' + q2.json.item.id + '/interrupt', {});
+    assert.equal(intr.status, 200);
+    assert.equal(intr.json.interrupted, true);
+    assert.equal(intr.json.message.text, '第三轮待发');
+    assert.equal(procs[0].killed, true);
+    assert.equal(procs.length, 2);
+    assert.ok(procs[1].written.join('').includes('第三轮待发'));
+    assert.equal(intr.json.pendingQueue.length, 1);
+    assert.equal(intr.json.pendingQueue[0].id, q3.json.item.id);
+
+    // 6) 手动停止 cancel -> 剩余队列暂停不盲发，且可删除
+    const can = await reqJson('POST', '/ag/api/sessions/' + sid + '/cancel', {});
+    assert.equal(can.status, 200);
+    await new Promise((r) => setTimeout(r, 60));
+    const snapPaused = await reqJson('GET', '/ag/api/sessions/' + sid);
+    assert.equal(snapPaused.json.session.status, 'idle');
+    assert.equal(snapPaused.json.session.queuePaused, true);
+    assert.equal(snapPaused.json.session.pendingQueue.length, 1);
+
+    const del = await reqJson('DELETE', '/ag/api/sessions/' + sid + '/queue/' + q3.json.item.id);
+    assert.equal(del.status, 200);
+    assert.equal(del.json.pendingQueue.length, 0);
+
+    // 7) 静态检查：HTML < 350 行、移除外置 btnInterruptSend、保留 btnStopTurn & pendingQueueBar、server.js 含手机 DSH 回车换行补丁
+    const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+    assert.ok(html.split('\n').length < 350, 'antigravity.html 应保持 < 350 行');
+    assert.ok(!html.includes('id="btnInterruptSend"'), '不应再保留外置插话按钮');
+    assert.ok(html.includes('id="btnStopTurn"') && html.includes('id="pendingQueueBar"'));
+    const srvJs = fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8');
+    assert.ok(srvJs.includes('__dshMobileEnterFix') && srvJs.includes('[data-composer-input]') && srvJs.includes('enterkeyhint'));
   } finally {
     server.close();
     adapter.shutdown();

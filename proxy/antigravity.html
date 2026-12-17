@@ -93,12 +93,8 @@
         <div class="title-sub"><span class="dot" id="hdrDot"></span><span id="hdrSub">加载中...</span></div>
       </div>
       <button class="btn sm alert-jump-pill" id="btnNextAlert" type="button" style="display:none" title="点击跳转到下一个未读或异常会话"></button>
-      <button class="btn sm" id="btnChatSearch" type="button" title="搜索当前会话 (Ctrl+Shift+F)">🔍</button>
       <button class="btn sm" id="btnFiles" type="button">文件</button>
-      <button class="btn sm" id="btnBus" type="button">工单 <span class="badge" id="busBadge" style="display:none">0</span></button>
-      <button class="btn sm" id="btnHandoff" type="button" style="display:none">交接</button>
-      <button class="btn sm" id="btnSettings" type="button">⚙</button>
-      <a class="btn sm" href="/">DSH</a>
+      <button class="btn sm" id="btnSettings" type="button" title="更多工具与会话设置">⚙</button>
     </div>
 
     <div class="conn-banner" id="connBanner">
@@ -121,6 +117,11 @@
     </div>
 
     <div class="settings-bar" id="settingsBar">
+      <button class="btn sm" id="btnChatSearch" type="button" title="搜索当前会话 (Ctrl+Shift+F)">🔍 搜索</button>
+      <button class="btn sm" id="btnBus" type="button">工单 <span class="badge" id="busBadge" style="display:none">0</span></button>
+      <button class="btn sm" id="btnHandoff" type="button" style="display:none">交接</button>
+      <a class="btn sm" href="/hub">总控台</a>
+      <a class="btn sm" href="/">DSH</a>
       <label class="field">模型
         <select id="selModel"><option value="">CLI 默认</option></select>
       </label>
@@ -138,7 +139,6 @@
       </label>
       <button class="btn sm warn" id="btnSyncDesktop" type="button" style="display:none">同步桌面进度</button>
       <button class="btn sm" id="btnRelease" type="button" title="释放 agy 常驻进程">释放进程</button>
-      <a class="btn sm" href="/hub">总控台</a>
     </div>
 
     <div class="chat-search-bar" id="chatSearchBar">
@@ -166,16 +166,17 @@
     <button class="btn sm primary jump-bottom" id="btnJumpBottom" type="button">↓ 回到底部</button>
 
     <div class="composer-wrap">
+      <div class="pending-queue-bar" id="pendingQueueBar"></div>
       <div class="composer-attach-bar" id="composerAttachBar"></div>
       <div class="composer">
         <input id="fileImgInput" type="file" accept="image/*" multiple style="display:none">
-        <div class="composer-box"><textarea id="input" rows="2" placeholder="输入指令继续对话（@ 引用文件 · / 快捷指令 · Ctrl+V 贴图）..."></textarea><div class="composer-meta-bar" id="composerMetaBar"><button class="composer-pill" id="btnModelPicker" type="button" title="切换当前会话模型与思考深度">✦ 默认模型 ▾</button><button class="composer-pill" id="btnModeToggle" type="button" title="切换执行模式 / 只读规划模式">⚡ 执行</button></div></div>
+        <div class="composer-box"><textarea id="input" rows="2" placeholder="输入指令继续对话（@ 引用文件 · / 快捷指令 · Ctrl+V 贴图）..."></textarea><div class="composer-meta-bar" id="composerMetaBar"><button class="composer-pill" id="btnModelPicker" type="button" title="切换当前会话模型与思考深度">✦ 默认模型 ▾</button><button class="composer-pill" id="btnModeToggle" type="button" title="切换执行模式 / 只读规划模式">⚡ 执行</button><button class="composer-pill stop-pill" id="btnStopTurn" type="button" style="display:none" title="停止当前正在执行的回合">⏹ 停止</button></div></div>
         <div class="composer-side-acts">
           <button class="btn upload-btn" id="btnUploadImg" type="button" title="上传图片或直接 Ctrl+V 粘贴截图">📎</button>
-          <div class="composer-send-row"><button class="btn interrupt-btn" id="btnInterruptSend" type="button" title="停止当前回合并立即发送新内容 (Ctrl+Enter)">插话</button><button class="btn primary send-btn" id="btnSend" type="button">发送</button></div>
+          <div class="composer-send-row"><button class="btn primary send-btn" id="btnSend" type="button">发送</button></div>
         </div>
       </div>
-      <div class="composer-hint">PC 快捷键：Enter 发送 · Shift+Enter 换行 · ↑/↓ 历史输入 · Ctrl+V 贴图 · 执行中 Ctrl+Enter 插话 · Ctrl+Shift+F 搜索</div>
+      <div class="composer-hint">PC 快捷键：Enter 发送/排队 · Shift+Enter 换行 · ↑/↓ 历史输入 · Ctrl+V 贴图 · 执行中 Ctrl+Enter 快速插话 · Ctrl+Shift+F 搜索</div>
     </div>
   </main>
 

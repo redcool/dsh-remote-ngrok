@@ -1779,10 +1779,11 @@ test('T-033: atomic interrupt-send kills active process, marks old turn CANCELED
   assert.equal(spawnedProcs.length, 2);
   assert.ok(spawnedProcs[1].written.join('').includes('停下！先改这里'));
 
-  // 前端 UI 含 tools-group 与 btnInterruptSend 且内联 JS 无语法错误
+  // 前端 UI 含 tools-group、pendingQueueBar、btnStopTurn 与 /interrupt-send 且内联 JS 无语法错误
   const html = readAgUiCombinedSource().all;
   assert.ok(html.includes('details.tools-group'));
-  assert.ok(html.includes('id="btnInterruptSend"'));
+  assert.ok(html.includes('id="pendingQueueBar"'));
+  assert.ok(html.includes('id="btnStopTurn"'));
   assert.ok(html.includes('/interrupt-send'));
   const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
   assert.ok(scriptMatch);

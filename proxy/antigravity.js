@@ -2646,6 +2646,9 @@ function createAntigravityAdapter(options) {
           historyLoaded: Boolean(item.historyLoaded) || (Array.isArray(item.messages) && item.messages.some((m) => m && m.role !== 'system')),
           cliEnvHintSent: Boolean(item.cliEnvHintSent),
           messages: sanitizePersistedMessages(Array.isArray(item.messages) ? item.messages.slice(-MAX_MESSAGES_PER_SESSION) : []),
+          pendingQueue: normalizePendingQueue(item.pendingQueue),
+          _queuePaused: Array.isArray(item.pendingQueue) && item.pendingQueue.length > 0,
+          _queueDrainPending: false,
           sseClients: new Set(),
           proc: null,
           stdoutBuf: '',
@@ -2775,6 +2778,8 @@ function createAntigravityAdapter(options) {
       usage: s.usage,
       numTurns: s.numTurns,
       messageCount: s.messages.length,
+      pendingQueueCount: Array.isArray(s.pendingQueue) ? s.pendingQueue.length : 0,
+      queuePaused: Boolean(s._queuePaused),
     };
   }
 
@@ -2844,6 +2849,125 @@ function createAntigravityAdapter(options) {
     return out;
   }
 
+  const MAX_PENDING_QUEUE = 20;
+
+  function normalizePendingQueue(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    const now = Date.now();
+    for (let i = 0; i < raw.length && out.length < MAX_PENDING_QUEUE; i++) {
+      const it = raw[i];
+      if (!it || typeof it !== 'object') continue;
+      const content = String(it.content || '').trim();
+      if (!content) continue;
+      out.push({
+        id: String(it.id || ('q_' + crypto.randomBytes(6).toString('hex'))),
+        content,
+        createdAt: Number(it.createdAt) || now,
+        updatedAt: Number(it.updatedAt) || Number(it.createdAt) || now,
+        editing: false,
+      });
+    }
+    return out;
+  }
+
+  function serializePendingQueue(s) {
+    if (!s || !Array.isArray(s.pendingQueue)) return [];
+    return s.pendingQueue.map((it) => ({
+      id: it.id,
+      content: it.content,
+      createdAt: it.createdAt,
+      updatedAt: it.updatedAt,
+      editing: Boolean(it.editing),
+    }));
+  }
+
+  function broadcastQueue(s) {
+    broadcast(s, 'queue', {
+      pendingQueue: serializePendingQueue(s),
+      queuePaused: Boolean(s._queuePaused),
+      session: serializeSessionSummary(s),
+    });
+  }
+
+  function maybeDrainPendingQueue(s) {
+    if (!s || !sessions.has(s.id)) return false;
+    if (s.status !== 'idle') return false;
+    if (!Array.isArray(s.pendingQueue) || s.pendingQueue.length === 0) {
+      s._queueDrainPending = false;
+      return false;
+    }
+    if (s._queuePaused) return false;
+    const head = s.pendingQueue[0];
+    if (!head) return false;
+    if (head.editing) {
+      // 用户正在修改队首请求：挂起等待编辑解锁后再派发，防止抢跑
+      s._queueDrainPending = true;
+      broadcastQueue(s);
+      return false;
+    }
+    s.pendingQueue.shift();
+    s._queueDrainPending = false;
+    s._queuePaused = false;
+    broadcastQueue(s);
+    try {
+      sendUserMessage(s, head.content);
+      return true;
+    } catch (err) {
+      log('[ag] drain pendingQueue failed [' + s.id + ']: ' + (err && err.message));
+      s.pendingQueue.unshift(head);
+      s._queuePaused = true;
+      persistSessions();
+      broadcastQueue(s);
+      return false;
+    }
+  }
+
+  function schedulePendingQueueDrain(s) {
+    if (!s || s._queueDrainScheduled) return;
+    s._queueDrainScheduled = true;
+    const timer = setTimeout(() => {
+      s._queueDrainScheduled = false;
+      maybeDrainPendingQueue(s);
+    }, 20);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  }
+
+  async function interruptAndSendContent(s, content) {
+    const clean = String(content || '').trim();
+    if (!clean) throw new Error('插话内容不能为空');
+    s._userCanceled = true;
+    s._queueDrainPending = false;
+    s._queuePaused = false;
+    cancelPendingAutoRetry(s, true);
+    const wasRunning = s.status === 'running' || Boolean(s.proc);
+    if (wasRunning) {
+      await releaseProcess(s, true);
+      s.status = 'idle';
+      let canceledMsg = null;
+      if (s.currentAssistantMsg) {
+        canceledMsg = s.currentAssistantMsg;
+        canceledMsg.status = 'CANCELED';
+        if (Array.isArray(canceledMsg.tools) && canceledMsg.tools.length) {
+          canceledMsg.tools = canceledMsg.tools.map((t) => {
+            if (!t || typeof t !== 'object') return t;
+            const st = String(t.state || '').toUpperCase();
+            if (!t.error && st && st !== 'DONE' && st !== 'INTERRUPTED' && st !== 'CANCELED') {
+              return Object.assign({}, t, { state: 'CANCELED' });
+            }
+            return t;
+          });
+        }
+        s.currentAssistantMsg = null;
+      }
+      broadcast(s, 'status', { status: 'idle', processActive: false, canceled: true, interrupted: true, assistantMessage: canceledMsg, session: serializeSessionSummary(s) });
+      // 留出短暂窗口让刚退出的 agy 子进程释放 SQLite 会话锁
+      await new Promise((r) => setTimeout(r, opts.interruptSettleMs != null ? opts.interruptSettleMs : 150));
+    }
+    const msg = sendUserMessage(s, clean);
+    return { interrupted: wasRunning, message: msg, assistantMessage: s.currentAssistantMsg };
+  }
+
   function serializeSession(s, serOpts) {
     const compactTools = Boolean(serOpts && serOpts.compactTools);
     return Object.assign(serializeSessionSummary(s), {
@@ -2851,6 +2975,7 @@ function createAntigravityAdapter(options) {
       cliEnvHintSent: Boolean(s.cliEnvHintSent),
       contextStats: computeSessionContextStats(s.messages),
       messages: compactTools ? s.messages.map(compactMessageForWire) : s.messages,
+      pendingQueue: serializePendingQueue(s),
       totalMessages: s.messages.length,
       windowStart: 0,
       windowEnd: s.messages.length,
@@ -2867,6 +2992,7 @@ function createAntigravityAdapter(options) {
       cliEnvHintSent: Boolean(s.cliEnvHintSent),
       contextStats: computeSessionContextStats(s.messages),
       messages: compactTools ? sliced.messages.map(compactMessageForWire) : sliced.messages,
+      pendingQueue: serializePendingQueue(s),
       totalMessages: sliced.totalMessages,
       windowStart: sliced.windowStart,
       windowEnd: sliced.windowEnd,
@@ -3138,9 +3264,18 @@ function createAntigravityAdapter(options) {
       });
       persistSessions();
       if (msg.status === 'ERROR') {
+        s._queueDrainPending = false;
+        if (Array.isArray(s.pendingQueue) && s.pendingQueue.length > 0) {
+          s._queuePaused = true;
+          broadcastQueue(s);
+        }
         maybeScheduleDirectAutoRetry(s, msg.error || s._lastStderr, { exitCode: null });
       } else {
         cancelPendingAutoRetry(s, true);
+        s._queuePaused = false;
+        if (Array.isArray(s.pendingQueue) && s.pendingQueue.length > 0) {
+          schedulePendingQueueDrain(s);
+        }
       }
     }
   }
@@ -3917,6 +4052,9 @@ function createAntigravityAdapter(options) {
       historyLoaded: false,
       cliEnvHintSent: false,
       messages: [],
+      pendingQueue: [],
+      _queuePaused: false,
+      _queueDrainPending: false,
       sseClients: new Set(),
       proc: null,
       stdoutBuf: '',
@@ -6057,10 +6195,12 @@ function createAntigravityAdapter(options) {
         return true;
       }
 
-      const m = /^\/ag\/api\/sessions\/([a-zA-Z0-9_-]+)(?:\/(events|message|messages|search|outline|profile|cancel|interrupt-send|upload-image|release|settings|sync-desktop|sync-doc|handoff))?$/.exec(p);
+      const m = /^\/ag\/api\/sessions\/([a-zA-Z0-9_-]+)(?:\/(events|message|messages|queue|search|outline|profile|cancel|interrupt-send|upload-image|release|settings|sync-desktop|sync-doc|handoff)(?:\/([a-zA-Z0-9_-]+)(?:\/(interrupt|send))?)?)?$/.exec(p);
       if (m) {
         const sid = m[1];
         const action = m[2] || '';
+        const subId = m[3] || '';
+        const subAction = m[4] || '';
         const s = sessions.get(sid);
         if (!s) {
           sendJson(res, 404, { error: '会话不存在或已删除' });
@@ -6186,9 +6326,116 @@ function createAntigravityAdapter(options) {
           return true;
         }
 
+        if (action === 'queue') {
+          res.__tag = 'ag-api';
+          if (!Array.isArray(s.pendingQueue)) s.pendingQueue = [];
+          if (!subId && req.method === 'GET') {
+            sendJson(res, 200, { ok: true, pendingQueue: serializePendingQueue(s), queuePaused: Boolean(s._queuePaused), session: serializeSessionSummary(s) });
+            return true;
+          }
+          if (!subId && req.method === 'POST') {
+            const body = await readJsonBody(req);
+            const content = String((body && body.content) || '').trim();
+            if (!content) {
+              sendJson(res, 400, { error: '消息不能为空' });
+              return true;
+            }
+            if (body && body.sendIfIdle && s.status !== 'running' && s.pendingQueue.length === 0) {
+              const msg = sendUserMessage(s, content);
+              sendJson(res, 200, { ok: true, queued: false, message: msg, assistantMessage: s.currentAssistantMsg, pendingQueue: serializePendingQueue(s), queuePaused: false, session: serializeSessionSummary(s) });
+              return true;
+            }
+            if (s.pendingQueue.length >= MAX_PENDING_QUEUE) {
+              sendJson(res, 400, { error: '待接收队列已满（最多 ' + MAX_PENDING_QUEUE + ' 条）' });
+              return true;
+            }
+            const now = Date.now();
+            const item = {
+              id: 'q_' + crypto.randomBytes(6).toString('hex'),
+              content,
+              createdAt: now,
+              updatedAt: now,
+              editing: false,
+            };
+            s.pendingQueue.push(item);
+            if (s.status === 'running') s._queuePaused = false;
+            persistSessions();
+            broadcastQueue(s);
+            sendJson(res, 200, { ok: true, queued: true, item, pendingQueue: serializePendingQueue(s), queuePaused: Boolean(s._queuePaused), session: serializeSessionSummary(s) });
+            return true;
+          }
+          if (subId && !subAction && (req.method === 'PATCH' || req.method === 'PUT')) {
+            const body = await readJsonBody(req);
+            const item = s.pendingQueue.find((it) => it && it.id === subId);
+            if (!item) {
+              sendJson(res, 409, { error: '该待发请求已被 Agent 读取执行或已删除', consumed: true, pendingQueue: serializePendingQueue(s) });
+              return true;
+            }
+            if (body && body.content !== undefined) {
+              const nextContent = String(body.content || '').trim();
+              if (!nextContent) {
+                sendJson(res, 400, { error: '修改内容不能为空' });
+                return true;
+              }
+              item.content = nextContent;
+              item.updatedAt = Date.now();
+            }
+            if (body && typeof body.editing === 'boolean') {
+              item.editing = body.editing;
+            }
+            persistSessions();
+            broadcastQueue(s);
+            if (body && body.editing === false && s._queueDrainPending && s.status === 'idle' && !s._queuePaused) {
+              schedulePendingQueueDrain(s);
+            }
+            sendJson(res, 200, { ok: true, item: Object.assign({}, item), pendingQueue: serializePendingQueue(s), queuePaused: Boolean(s._queuePaused), session: serializeSessionSummary(s) });
+            return true;
+          }
+          if (subId && !subAction && req.method === 'DELETE') {
+            const idx = s.pendingQueue.findIndex((it) => it && it.id === subId);
+            if (idx < 0) {
+              sendJson(res, 409, { error: '该待发请求已被 Agent 读取执行或已删除', consumed: true, pendingQueue: serializePendingQueue(s) });
+              return true;
+            }
+            s.pendingQueue.splice(idx, 1);
+            if (s.pendingQueue.length === 0) {
+              s._queuePaused = false;
+              s._queueDrainPending = false;
+            }
+            persistSessions();
+            broadcastQueue(s);
+            if (s._queueDrainPending && s.status === 'idle' && !s._queuePaused && s.pendingQueue.length > 0) {
+              schedulePendingQueueDrain(s);
+            }
+            sendJson(res, 200, { ok: true, deletedId: subId, pendingQueue: serializePendingQueue(s), queuePaused: Boolean(s._queuePaused), session: serializeSessionSummary(s) });
+            return true;
+          }
+          if (subId && (subAction === 'interrupt' || subAction === 'send') && req.method === 'POST') {
+            const idx = s.pendingQueue.findIndex((it) => it && it.id === subId);
+            if (idx < 0) {
+              sendJson(res, 409, { error: '该待发请求已被 Agent 读取执行或已删除', consumed: true, pendingQueue: serializePendingQueue(s) });
+              return true;
+            }
+            const [item] = s.pendingQueue.splice(idx, 1);
+            s._queuePaused = false;
+            s._queueDrainPending = false;
+            persistSessions();
+            broadcastQueue(s);
+            const result = await interruptAndSendContent(s, item.content);
+            sendJson(res, 200, { ok: true, interrupted: result.interrupted, itemId: subId, message: result.message, assistantMessage: result.assistantMessage, pendingQueue: serializePendingQueue(s), queuePaused: false, session: serializeSessionSummary(s) });
+            return true;
+          }
+          sendJson(res, 405, { error: '不支持的请求方法' });
+          return true;
+        }
+
         if (action === 'cancel' && req.method === 'POST') {
           res.__tag = 'ag-api';
           s._userCanceled = true;
+          s._queueDrainPending = false;
+          if (Array.isArray(s.pendingQueue) && s.pendingQueue.length > 0) {
+            s._queuePaused = true;
+          }
           const canceledRetry = cancelPendingAutoRetry(s, true);
           releaseProcess(s, true);
           s.status = 'idle';
@@ -6219,6 +6466,9 @@ function createAntigravityAdapter(options) {
             appendMessage(s, retryCancelNotice);
           }
           broadcast(s, 'status', { status: 'idle', processActive: false, canceled: true, assistantMessage: canceledMsg, message: retryCancelNotice, session: serializeSessionSummary(s) });
+          if (Array.isArray(s.pendingQueue) && s.pendingQueue.length > 0) {
+            broadcastQueue(s);
+          }
           persistSessions();
           sendJson(res, 200, { ok: true, canceledRetry, assistantMessage: canceledMsg, session: serializeSessionSummary(s) });
           return true;
@@ -6232,34 +6482,8 @@ function createAntigravityAdapter(options) {
             sendJson(res, 400, { error: '插话内容不能为空' });
             return true;
           }
-          s._userCanceled = true;
-          cancelPendingAutoRetry(s, true);
-          const wasRunning = s.status === 'running' || Boolean(s.proc);
-          if (wasRunning) {
-            await releaseProcess(s, true);
-            s.status = 'idle';
-            let canceledMsg = null;
-            if (s.currentAssistantMsg) {
-              canceledMsg = s.currentAssistantMsg;
-              canceledMsg.status = 'CANCELED';
-              if (Array.isArray(canceledMsg.tools) && canceledMsg.tools.length) {
-                canceledMsg.tools = canceledMsg.tools.map((t) => {
-                  if (!t || typeof t !== 'object') return t;
-                  const st = String(t.state || '').toUpperCase();
-                  if (!t.error && st && st !== 'DONE' && st !== 'INTERRUPTED' && st !== 'CANCELED') {
-                    return Object.assign({}, t, { state: 'CANCELED' });
-                  }
-                  return t;
-                });
-              }
-              s.currentAssistantMsg = null;
-            }
-            broadcast(s, 'status', { status: 'idle', processActive: false, canceled: true, interrupted: true, assistantMessage: canceledMsg, session: serializeSessionSummary(s) });
-            // 留出短暂窗口让刚退出的 agy 子进程释放 SQLite 会话锁
-            await new Promise((r) => setTimeout(r, opts.interruptSettleMs != null ? opts.interruptSettleMs : 150));
-          }
-          const msg = sendUserMessage(s, content);
-          sendJson(res, 200, { ok: true, interrupted: wasRunning, message: msg, assistantMessage: s.currentAssistantMsg, session: serializeSessionSummary(s) });
+          const result = await interruptAndSendContent(s, content);
+          sendJson(res, 200, { ok: true, interrupted: result.interrupted, message: result.message, assistantMessage: result.assistantMessage, session: serializeSessionSummary(s) });
           return true;
         }
 

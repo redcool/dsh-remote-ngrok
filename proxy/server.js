@@ -292,6 +292,41 @@ const POLYFILL = `(function(){
       });
     };
   }
+  // ---- Mobile Web DSH Enter-for-newline patch ----
+  // 手机软键盘在 DSH Lexical 输入框 ([data-composer-input]) 按回车时默认会触发发送，无法换行。
+  // 在 document 捕获阶段拦断 plain Enter 的 keydown 传播（不 preventDefault），
+  // 让浏览器原生 beforeinput(insertParagraph/insertLineBreak) 落入 Lexical 插入换行，PC 端完全不受影响。
+  if (typeof document !== 'undefined' && !window.__dshMobileEnterFix) {
+    window.__dshMobileEnterFix = true;
+    var _isMobileInputEnv = function(){
+      try {
+        if (/Android|iPhone|iPad|iPod|Mobile|HarmonyOS/i.test(navigator.userAgent || '')) return true;
+        if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches && window.innerWidth < 1024) return true;
+      } catch(e){}
+      return false;
+    };
+    document.addEventListener('focusin', function(e){
+      try {
+        if (!_isMobileInputEnv()) return;
+        var el = e.target && e.target.closest ? e.target.closest('[data-composer-input]') : null;
+        if (el && el.getAttribute('enterkeyhint') !== 'enter') {
+          el.setAttribute('enterkeyhint', 'enter');
+        }
+      } catch(err){}
+    }, true);
+    document.addEventListener('keydown', function(e){
+      try {
+        if (!_isMobileInputEnv()) return;
+        if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key !== 'Enter' && e.keyCode !== 13) return;
+        var el = e.target && e.target.closest ? e.target.closest('[data-composer-input]') : null;
+        if (!el) return;
+        if (document.querySelector('[role="listbox"] [aria-selected="true"]')) return;
+        e.stopImmediatePropagation();
+      } catch(err){}
+    }, true);
+  }
 })();`;
 
 function injectPolyfill(html) {
