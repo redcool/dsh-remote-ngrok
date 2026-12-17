@@ -1055,6 +1055,9 @@ test('pendingQueue: enqueue while running, edit-lock anti-race, auto-drain on DO
     assert.ok(html.split('\n').length < 350, 'antigravity.html 应保持 < 350 行');
     assert.ok(!html.includes('id="btnInterruptSend"'), '不应再保留外置插话按钮');
     assert.ok(html.includes('id="btnStopTurn"') && html.includes('id="pendingQueueBar"'));
+    assert.ok(html.includes('id="btnFileBack"') && html.includes('back-btn') && html.includes('id="btnFileShowTree"'));
+    const clientSrc = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+    assert.ok(clientSrc.includes('pushOverlayHistory') && clientSrc.includes('popOverlayHistory') && clientSrc.includes('id="btnLbBack"'));
     const srvJs = fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8');
     assert.ok(srvJs.includes('__dshMobileEnterFix') && srvJs.includes('[data-composer-input]') && srvJs.includes('enterkeyhint'));
   } finally {

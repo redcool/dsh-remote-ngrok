@@ -43,6 +43,7 @@
       expanded: {},
       cache: {},
       selectedDir: '',
+      openedFrom: 'tree',
       currentFile: null,
       editMode: false,
       mdPreview: false,
@@ -5003,7 +5004,30 @@
     return '';
   }
 
-  function openFilesModal(open) {
+  var overlayHistoryStack = [];
+  var ignoreOverlayPopCount = 0;
+
+  function pushOverlayHistory(tag) {
+    if (!tag || !window.history || typeof window.history.pushState !== 'function') return;
+    if (overlayHistoryStack.length && overlayHistoryStack[overlayHistoryStack.length - 1] === tag) return;
+    overlayHistoryStack.push(tag);
+    try {
+      window.history.pushState({ agOverlay: tag, agDepth: overlayHistoryStack.length }, '');
+    } catch (e) {}
+  }
+
+  function popOverlayHistory(tag) {
+    var idx = overlayHistoryStack.lastIndexOf(tag);
+    if (idx < 0) return;
+    var steps = overlayHistoryStack.length - idx;
+    overlayHistoryStack.splice(idx, steps);
+    if (window.history && typeof window.history.go === 'function' && steps > 0) {
+      ignoreOverlayPopCount += 1;
+      try { window.history.go(-steps); } catch (e) { ignoreOverlayPopCount = Math.max(0, ignoreOverlayPopCount - 1); }
+    }
+  }
+
+  function openFilesModal(open, fromPopstate) {
     if (open) {
       if (state.activeId) {
         state.files.scopeType = 'session';
@@ -5021,6 +5045,19 @@
       }
       elBusMask.className = 'modal-mask';
       elHandoffMask.className = 'modal-mask';
+      if (!elFileEditorView || elFileEditorView.className.indexOf('open') < 0) {
+        state.files.openedFrom = 'tree';
+      }
+      if (window.innerWidth < 1200) pushOverlayHistory('files');
+    } else {
+      if (state.files.openedFrom === 'chat' && elFileEditorView && elFileEditorView.className.indexOf('open') >= 0) {
+        showFileTreeView();
+      }
+      if (!fromPopstate) {
+        if (overlayHistoryStack.indexOf('files') >= 0) popOverlayHistory('files');
+        else if (overlayHistoryStack.indexOf('file-from-chat') >= 0) popOverlayHistory('file-from-chat');
+        else if (overlayHistoryStack.indexOf('file-view') >= 0) popOverlayHistory('file-view');
+      }
     }
     var isReading = elFileEditorView && elFileEditorView.className.indexOf('open') >= 0;
     elFilesMask.className = open ? ('modal-mask files-dock open' + (isReading ? ' reading-file' : '')) : 'modal-mask files-dock';
@@ -5037,6 +5074,7 @@
     elBusMask.className = 'modal-mask';
     elHandoffMask.className = 'modal-mask';
     elFilesMask.className = 'modal-mask files-dock open';
+    if (window.innerWidth < 1200) pushOverlayHistory('files');
     updatePanelButtons();
     initFilesPanel(true);
   }
@@ -5267,6 +5305,7 @@
             }
             var openPath = t.getAttribute('data-git-open-file');
             if (openPath) {
+              state.files.openedFrom = 'git';
               openWorkspaceFile(openPath);
               return;
             }
@@ -6551,12 +6590,29 @@
     if (elFileGitChangesView) elFileGitChangesView.className = 'git-changes-wrap';
     var wasClosed = elFileEditorView.className.indexOf('open') < 0;
     elFileEditorView.className = 'file-pane open';
-    if (wasClosed && window.history && typeof window.history.pushState === 'function') {
-      try {
-        if (!(window.history.state && window.history.state.agFileView)) {
-          window.history.pushState({ agFileView: true }, '');
-        }
-      } catch (e) {}
+    if (wasClosed) {
+      if (state.files.openedFrom === 'chat') {
+        pushOverlayHistory('file-from-chat');
+      } else {
+        pushOverlayHistory('file-view');
+      }
+    }
+    var elBackBtn = document.getElementById('btnFileBack');
+    if (elBackBtn) {
+      if (state.files.openedFrom === 'chat') {
+        elBackBtn.textContent = '← 返回';
+        elBackBtn.title = '返回对话';
+      } else if (state.files.openedFrom === 'git') {
+        elBackBtn.textContent = '← 改动';
+        elBackBtn.title = '返回 Git 改动列表';
+      } else {
+        elBackBtn.textContent = '← 目录';
+        elBackBtn.title = '返回工作区目录';
+      }
+    }
+    var elShowTreeBtn = document.getElementById('btnFileShowTree');
+    if (elShowTreeBtn) {
+      elShowTreeBtn.style.display = state.files.openedFrom === 'chat' ? 'inline-flex' : 'none';
     }
     setFilesMaskReadingClass(true);
     setFileMorePopOpen(false);
@@ -6746,6 +6802,7 @@
       elHandoffMask.className = 'modal-mask';
       elFilesMask.className = 'modal-mask files-dock open';
       updatePanelButtons();
+      state.files.openedFrom = 'chat';
       state.files.rootIndex = best.rootIndex;
       if (elFilesRootSel) elFilesRootSel.value = String(best.rootIndex);
       openWorkspaceFile(best.relPath, lineNum || 0);
@@ -7620,6 +7677,7 @@
         }
         var fp = t.getAttribute('data-tree-file');
         if (fp) {
+          state.files.openedFrom = 'tree';
           openWorkspaceFile(fp);
           return;
         }
@@ -7628,21 +7686,57 @@
     }
   });
 
-  document.getElementById('btnFileBack').addEventListener('click', function(){
-    if (state.files.dirty && !confirm('有未保存修改，确定放弃并返回目录？')) return;
-    state.files.dirty = false;
-    state.files.editMode = false;
-    showFileTreeView();
-  });
-  window.addEventListener('popstate', function(){
-    if (!elFileEditorView || elFileEditorView.className.indexOf('open') < 0) return;
-    if (state.files.dirty && !confirm('有未保存修改，确定放弃并返回目录？')) {
-      try { window.history.pushState({ agFileView: true }, ''); } catch (e) {}
+  function handleFilePreviewBack(fromPopstate) {
+    if (state.files.dirty && !confirm('有未保存修改，确定放弃并返回？')) {
+      if (fromPopstate) {
+        pushOverlayHistory(state.files.openedFrom === 'chat' ? 'file-from-chat' : 'file-view');
+      }
       return;
     }
     state.files.dirty = false;
     state.files.editMode = false;
-    showFileTreeView();
+    if (state.files.openedFrom === 'chat') {
+      showFileTreeView();
+      openFilesModal(false, fromPopstate);
+    } else {
+      showFileTreeView();
+      if (!fromPopstate) popOverlayHistory('file-view');
+    }
+  }
+
+  document.getElementById('btnFileBack').addEventListener('click', function(){
+    handleFilePreviewBack(false);
+  });
+  var elBtnFileShowTree = document.getElementById('btnFileShowTree');
+  if (elBtnFileShowTree) {
+    elBtnFileShowTree.addEventListener('click', function(){
+      if (state.files.dirty && !confirm('有未保存修改，确定放弃并查看目录？')) return;
+      state.files.dirty = false;
+      state.files.editMode = false;
+      state.files.openedFrom = 'tree';
+      var chatIdx = overlayHistoryStack.lastIndexOf('file-from-chat');
+      if (chatIdx >= 0) overlayHistoryStack[chatIdx] = 'files';
+      showFileTreeView();
+      if (!state.files.cache['']) loadTreeDir('');
+    });
+  }
+  window.addEventListener('popstate', function(){
+    if (ignoreOverlayPopCount > 0) {
+      ignoreOverlayPopCount -= 1;
+      return;
+    }
+    if (overlayHistoryStack.length) overlayHistoryStack.pop();
+    if (lightboxState.open) {
+      closeImgLightbox(true);
+      return;
+    }
+    if (elFileEditorView && elFileEditorView.className.indexOf('open') >= 0) {
+      handleFilePreviewBack(true);
+      return;
+    }
+    if (elFilesMask && elFilesMask.className.indexOf('open') >= 0 && window.innerWidth < 1200) {
+      openFilesModal(false, true);
+    }
   });
   document.getElementById('btnFileRef').addEventListener('click', function(){
     setFileMorePopOpen(false);
@@ -8234,6 +8328,7 @@
     mask.id = 'imgLightboxMask';
     mask.innerHTML =
       '<div class="img-lightbox-bar">' +
+        '<button class="btn sm back-btn" id="btnLbBack" type="button" title="返回">← 返回</button>' +
         '<span class="img-lightbox-title" id="imgLightboxTitle">图片预览</span>' +
         '<span class="img-lightbox-acts">' +
           '<button class="btn sm" id="btnLbZoomOut" type="button" title="缩小">−</button>' +
@@ -8249,14 +8344,15 @@
     elImgLightboxImg = document.getElementById('imgLightboxImg');
     elImgLightboxTitle = document.getElementById('imgLightboxTitle');
     elImgLightboxPct = document.getElementById('imgLightboxPct');
-    document.getElementById('btnLbClose').addEventListener('click', closeImgLightbox);
+    document.getElementById('btnLbBack').addEventListener('click', function() { closeImgLightbox(false); });
+    document.getElementById('btnLbClose').addEventListener('click', function() { closeImgLightbox(false); });
     document.getElementById('btnLbZoomOut').addEventListener('click', function() { setLightboxScale(lightboxState.scale - 0.25); });
     document.getElementById('btnLbZoomIn').addEventListener('click', function() { setLightboxScale(lightboxState.scale + 0.25); });
     document.getElementById('btnLbOpenRaw').addEventListener('click', function() {
       if (lightboxState.src) window.open(lightboxState.src, '_blank', 'noopener');
     });
     document.getElementById('imgLightboxStage').addEventListener('click', function(ev) {
-      if (ev.target === this) closeImgLightbox();
+      if (ev.target === this) closeImgLightbox(false);
     });
     elImgLightboxImg.addEventListener('click', function(ev) {
       ev.stopPropagation();
@@ -8285,6 +8381,7 @@
   function openImgLightbox(src, alt) {
     if (!src) return;
     ensureImgLightbox();
+    var wasOpen = lightboxState.open;
     lightboxState.open = true;
     lightboxState.src = src;
     if (elImgLightboxImg) {
@@ -8294,11 +8391,14 @@
     if (elImgLightboxTitle) elImgLightboxTitle.textContent = alt || '图片预览（点击图片切换 1×/2× 缩放）';
     setLightboxScale(1);
     if (elImgLightboxMask) elImgLightboxMask.className = 'img-lightbox-mask open';
+    if (!wasOpen) pushOverlayHistory('lightbox');
   }
 
-  function closeImgLightbox() {
+  function closeImgLightbox(fromPopstate) {
+    var wasOpen = lightboxState.open;
     lightboxState.open = false;
     if (elImgLightboxMask) elImgLightboxMask.className = 'img-lightbox-mask';
+    if (wasOpen && !fromPopstate) popOverlayHistory('lightbox');
   }
 
   if (elChatStream) {
