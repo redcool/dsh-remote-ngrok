@@ -225,6 +225,12 @@ function convertDshEventsToAgMessages(records, options) {
     const ts = Number(ev.time) || Date.now();
 
     if (type === 'user/message') {
+      // 过滤 DSH 内部注入的 time-context / runtime-context / skill-catalog / user-approval 等非人类消息，
+      // 且不在中途打断正在合并的同一轮 assistant 回复
+      const srcKind = data.source && typeof data.source === 'object' ? String(data.source.kind || '') : '';
+      if (srcKind && srcKind !== 'user' && srcKind !== 'retry') {
+        continue;
+      }
       flushAssistant('DONE');
       const content = data.content !== undefined ? data.content : (data.message && data.message.content);
       const text = extractDshMessageText(content);
