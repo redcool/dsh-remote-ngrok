@@ -249,12 +249,19 @@ function loadDshWorkspaceSessionIdSet(opts) {
     const raw = JSON.parse(fs.readFileSync(wsFile, 'utf8'));
     const workspaces = raw && raw.tables && raw.tables.workspaces;
     if (!workspaces || typeof workspaces !== 'object') return null;
+    const archivedSet = new Set();
+    if (raw.global && Array.isArray(raw.global.archivedSessionIds)) {
+      for (const aid of raw.global.archivedSessionIds) {
+        if (typeof aid === 'string' && aid.trim()) archivedSet.add(aid.trim());
+      }
+    }
     const set = new Set();
     for (const k of Object.keys(workspaces)) {
       const ws = workspaces[k];
       if (!ws || !Array.isArray(ws.sessionIds)) continue;
       for (const sid of ws.sessionIds) {
-        if (typeof sid === 'string' && sid.trim()) set.add(sid.trim());
+        const clean = typeof sid === 'string' ? sid.trim() : '';
+        if (clean && !archivedSet.has(clean)) set.add(clean);
       }
     }
     return set;

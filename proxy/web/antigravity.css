@@ -122,7 +122,11 @@ mark.hl.current{background:#fde047;color:#0f172a;box-shadow:0 0 0 1px #f59e0b}
 .msg-user-body{white-space:pre-wrap;word-break:break-word}
 .msg.user.is-ticket .bubble{background:#1c2c52;border:1px solid #35508a;color:#e6eefc}
 .msg.assistant .bubble{background:#181e2c;border:1px solid #253047;color:#e8edf7;border-bottom-left-radius:4px}
-.msg.system .bubble{background:#161c28;border:1px dashed #2c3750;color:#9aa7bd;font-size:12px;padding:6px 11px;border-radius:10px;text-align:center}
+.msg.system .bubble{background:#161c28;border:1px dashed #2c3750;color:#9aa7bd;font-size:12px;padding:6px 11px;border-radius:10px;text-align:left;max-width:100%}
+.msg.system .msg-system-body{white-space:pre-wrap;word-break:break-word;text-align:center}
+.msg.system .msg-footer{margin-top:5px;padding-top:4px;border-top:1px dashed rgba(148,163,184,.18);display:flex;align-items:center;justify-content:flex-end;gap:6px}
+.msg.system.msg-folded .bubble{padding:6px 11px;width:100%;max-width:100%;overflow:hidden}
+.msg.system.msg-folded .msg-fold-text{font-size:12px}
 .msg-fold-summary{display:flex;align-items:center;gap:6px;cursor:pointer;user-select:none;max-width:100%;min-width:0;overflow:hidden}
 .msg-fold-summary:hover .msg-fold-text{opacity:1;text-decoration:underline;text-underline-offset:3px}
 .msg-fold-text{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13.5px;line-height:1.45;opacity:.94;min-width:0;flex:1}

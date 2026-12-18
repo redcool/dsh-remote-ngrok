@@ -820,6 +820,31 @@
     return '<div class="msg-head">' + originHtml + (timeStr ? ('<span>' + escHtml(timeStr) + '</span>') : '') + '</div>';
   }
 
+  function loadSavedMsgFoldOverrides() {
+    try {
+      var raw = localStorage.getItem('ag_msg_fold_overrides');
+      if (!raw) return {};
+      var parsed = JSON.parse(raw);
+      return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function saveMsgFoldOverrides() {
+    try {
+      var keys = Object.keys(state.msgFoldOverrides || {});
+      if (keys.length > 240) {
+        var trimmed = {};
+        for (var i = keys.length - 200; i < keys.length; i++) {
+          trimmed[keys[i]] = state.msgFoldOverrides[keys[i]];
+        }
+        state.msgFoldOverrides = trimmed;
+      }
+      localStorage.setItem('ag_msg_fold_overrides', JSON.stringify(state.msgFoldOverrides || {}));
+    } catch (e) {}
+  }
+
   function getMsgFoldKey(mid) {
     return (state.activeId || '') + ':' + String(mid || '');
   }
@@ -851,13 +876,11 @@
 
   function analyzeMessageFoldMeta(m, isLiveRunning) {
     var text = String((m && m.text) || '');
-    if (!text) {
-      return { isTicketLike: false, foldable: false, defaultFolded: false, summaryLine: '' };
-    }
+    var errText = String((m && m.error) || '');
     var normalized = text.replace(/\r/g, '');
-    var lineCount = normalized.split('\n').length;
+    var lineCount = normalized ? normalized.split('\n').length : 0;
     var charCount = normalized.length;
-    if (m.role === 'user') {
+    if (m && m.role === 'user') {
       var head = normalized.slice(0, 180);
       var isTicketLike = Boolean(
         /^\s*【(?:跨\s*Agent\s*工单派发|有界自治|按身份找回记忆|自动续跑|系统通知|项目级|验收|波浪式)/.test(head) ||
@@ -867,29 +890,48 @@
         var canFoldTicket = lineCount >= 2 || charCount > 60;
         return {
           isTicketLike: true,
-          foldable: canFoldTicket,
+          foldable: true,
           defaultFolded: canFoldTicket,
           summaryLine: extractTicketSummaryLine(normalized)
         };
       }
-      var canFoldUser = lineCount > 4 || charCount > 180;
       return {
         isTicketLike: false,
-        foldable: canFoldUser,
+        foldable: true,
         defaultFolded: false,
-        summaryLine: extractFirstMeaningfulLine(normalized) || normalized.slice(0, 80)
+        summaryLine: extractFirstMeaningfulLine(normalized) || normalized.slice(0, 80) || '用户消息'
       };
     }
-    if (m.role === 'assistant') {
+    if (m && m.role === 'system') {
+      return {
+        isTicketLike: false,
+        foldable: Boolean(text || errText),
+        defaultFolded: false,
+        summaryLine: extractFirstMeaningfulLine(normalized) || normalized.slice(0, 80) || '系统提示'
+      };
+    }
+    if (m && m.role === 'assistant') {
       if (isLiveRunning) {
         return { isTicketLike: false, foldable: false, defaultFolded: false, summaryLine: '' };
       }
-      var canFoldAssistant = lineCount > 6 || charCount > 260;
+      var toolCount = (m.toolSummary && m.toolSummary.count)
+        ? m.toolSummary.count
+        : (Array.isArray(m.tools) ? m.tools.length : 0);
+      var summary = '';
+      if (normalized) {
+        summary = extractFirstMeaningfulLine(normalized) || normalized.slice(0, 80);
+      } else if (errText) {
+        summary = '⚠️ ' + (extractFirstMeaningfulLine(errText) || errText.replace(/\s+/g, ' ').slice(0, 80));
+      } else if (toolCount > 0) {
+        summary = '🔧 已调用 ' + toolCount + ' 个工具';
+      } else {
+        summary = '（' + String(m.status || '空回复') + '）';
+      }
       return {
         isTicketLike: false,
-        foldable: canFoldAssistant,
+        foldable: true,
         defaultFolded: false,
-        summaryLine: extractFirstMeaningfulLine(normalized) || normalized.slice(0, 80)
+        summaryLine: summary
       };
     }
     return { isTicketLike: false, foldable: false, defaultFolded: false, summaryLine: '' };
@@ -908,6 +950,7 @@
     if (!mid) return;
     var key = getMsgFoldKey(mid);
     state.msgFoldOverrides[key] = Boolean(folded);
+    saveMsgFoldOverrides();
     var m = findMsg(mid);
     var existing = findMsgElementById(mid);
     if (!m || !existing || !existing.parentNode) return;
@@ -945,7 +988,17 @@
       return '<div class="' + uCls + '"' + midAttr + '>' + renderMsgHead(m) + '<div class="bubble">' + uBodyHtml + uFooterHtml + '</div></div>';
     }
     if (m.role === 'system') {
-      return '<div class="msg system"' + midAttr + '><div class="bubble">' + escHtml(m.text) + '</div></div>';
+      var sFoldMeta = analyzeMessageFoldMeta(m, false);
+      var sFolded = isMessageFolded(mid, sFoldMeta);
+      var sCls = 'msg system' + (sFolded ? ' msg-folded' : '');
+      var sBodyHtml = sFolded
+        ? ('<div class="msg-fold-summary" data-toggle-fold="' + escHtml(mid) + '" title="点击展开全文"><span class="msg-fold-text">' + escHtml(sFoldMeta.summaryLine) + '</span></div>')
+        : ('<div class="msg-system-body">' + escHtml(m.text) + '</div>');
+      var sBtns = [];
+      if (m.text) sBtns.push('<button class="msg-act-btn" type="button" data-copy-msg="' + escHtml(mid) + '">复制</button>');
+      if (sFoldMeta.foldable) sBtns.push('<button class="msg-act-btn" type="button" data-toggle-fold="' + escHtml(mid) + '">' + (sFolded ? '展开' : '折叠') + '</button>');
+      var sFooterHtml = sBtns.length ? ('<div class="msg-footer"><span class="msg-actions">' + sBtns.join('') + '</span></div>') : '';
+      return '<div class="' + sCls + '"' + midAttr + '><div class="bubble">' + sBodyHtml + sFooterHtml + '</div></div>';
     }
     var isLiveRunning = m.status === 'RUNNING' && Boolean(state.activeSession && state.activeSession.status === 'running');
     var effectiveStatus = isLiveRunning ? 'RUNNING' : (m.status === 'RUNNING' ? 'INTERRUPTED' : m.status);
@@ -967,7 +1020,7 @@
     } else if (!m.error && hasTools) {
       bodyHtml = '<div class="md" style="color:#7e8ca8;font-size:12.5px">（该回合仅完成工具调用，未生成最终正文）</div>';
     }
-    var errHtml = m.error ? ('<div class="err-box">' + escHtml(m.error) + '</div>') : '';
+    var errHtml = (!aFolded && m.error) ? ('<div class="err-box">' + escHtml(m.error) + '</div>') : '';
     var metaItems = [];
     if (effectiveStatus && effectiveStatus !== 'SUCCESS' && effectiveStatus !== 'RUNNING' && effectiveStatus !== 'DONE') metaItems.push(effectiveStatus);
     if (typeof m.durationSeconds === 'number' && m.durationSeconds > 0) metaItems.push(formatDurationSec(m.durationSeconds));
@@ -976,7 +1029,7 @@
       metaItems.push(tokPrefix + formatCompactTokens(m.usage.total_tokens) + (m.usage.cache_read_tokens ? (' (cache ' + formatCompactTokens(m.usage.cache_read_tokens) + ')') : ''));
     }
     var aBtns = [];
-    if (m.text) aBtns.push('<button class="msg-act-btn" type="button" data-copy-msg="' + escHtml(mid) + '">复制</button>');
+    if (m.text || m.error) aBtns.push('<button class="msg-act-btn" type="button" data-copy-msg="' + escHtml(mid) + '">复制</button>');
     if (aFoldMeta.foldable) aBtns.push('<button class="msg-act-btn" type="button" data-toggle-fold="' + escHtml(mid) + '">' + (aFolded ? '展开' : '折叠') + '</button>');
     var actionsHtml = aBtns.length ? ('<span class="msg-actions">' + aBtns.join('') + '</span>') : '';
     var metaInner = (metaItems.length ? ('<span>' + escHtml(metaItems.join(' · ')) + '</span>') : '') + actionsHtml;
@@ -2282,6 +2335,7 @@
       var savedScope = localStorage.getItem('ag_quick_scope');
       if (savedScope === 'default' || savedScope === 'all') state.quickScope = savedScope;
       state.drawerCollapsed = localStorage.getItem('ag_drawer_collapsed') === '1';
+      state.msgFoldOverrides = loadSavedMsgFoldOverrides();
       var savedExp = localStorage.getItem('ag_ws_expanded');
       if (savedExp) {
         var parsed = JSON.parse(savedExp);
@@ -8291,7 +8345,8 @@
         var copyMsgId = t.getAttribute('data-copy-msg');
         if (copyMsgId) {
           var cm = findMsg(copyMsgId);
-          if (cm && cm.text) copyText(cm.text, '已复制消息内容');
+          var copyPayload = cm ? (cm.text || cm.error || '') : '';
+          if (copyPayload) copyText(copyPayload, '已复制消息内容');
           return;
         }
         var foldMsgId = t.getAttribute('data-toggle-fold');

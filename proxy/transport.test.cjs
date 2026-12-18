@@ -1821,3 +1821,42 @@ test('dsh-web-client: auth cookie exchange, visible workspace+session creation, 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('universal message fold (user/assistant/error-only/system) & archived DSH session exclusion', () => {
+  const os = require('os');
+  const dshHeadless = require('./dsh-headless');
+
+  // 1) archivedSessionIds 中的旧 DSH 会话不再被视为 inWorkspace，确保自动切换至新迁入会话
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-arch-ws-'));
+  try {
+    fs.mkdirSync(path.join(tmpDir, 'storages'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'storages', 'workspace.json'), JSON.stringify({
+      global: { archivedSessionIds: ['session-old-archived-001'] },
+      tables: {
+        workspaces: {
+          ws_old: { path: 'H:\\old', title: 'openGamePrj', sessionIds: ['session-old-archived-001'] },
+          ws_new: { path: 'H:\\new', title: 'FeiTuCart', sessionIds: ['session-new-active-002'] },
+        },
+      },
+    }), 'utf8');
+    const wsSet = dshHeadless.loadDshWorkspaceSessionIdSet({ dshHome: tmpDir });
+    assert.equal(wsSet.has('session-old-archived-001'), false);
+    assert.equal(wsSet.has('session-new-active-002'), true);
+    const matched = dshHeadless.matchDshSessionForRole('Dev_FeiTuCart', '研发', [
+      { id: 'session-old-archived-001', title: 'Dev_FeiTuCart', adoptable: true, inWorkspace: false },
+      { id: 'session-new-active-002', title: 'Dev_FeiTuCart', adoptable: true, inWorkspace: true },
+    ], 'FeiTuCart');
+    assert.equal(matched && matched.id, 'session-new-active-002');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 2) Web AG 客户端全部消息（用户/助手/纯报错/系统提示）均支持折叠、折叠后隐藏 err-box、持久化至 localStorage
+  const clientSrc = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+  assert.ok(clientSrc.includes("m.role === 'system'"));
+  assert.ok(clientSrc.includes("var errHtml = (!aFolded && m.error)"));
+  assert.ok(clientSrc.includes('ag_msg_fold_overrides'));
+  assert.ok(clientSrc.includes('msg-system-body'));
+  // 确保严格 ES5 兼容（语法可被 Function 解析）
+  assert.doesNotThrow(() => new Function(clientSrc));
+});
