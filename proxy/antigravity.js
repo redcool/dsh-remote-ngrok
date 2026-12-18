@@ -15,6 +15,7 @@ const htmlTemplates = require('./templates/html-templates');
 const retryPolicy = require('./retry-policy');
 const atomicStore = require('./atomic-file-store');
 const dshHeadless = require('./dsh-headless');
+const codexHeadless = require('./codex-headless');
 const idleWatcherMod = require('./idle-inbox-watcher');
 const flowLoggerMod = require('./flow-logger');
 const agyAccountMod = require('./agy-account');
@@ -1106,14 +1107,25 @@ function createAntigravityAdapter(options) {
   const log = typeof opts.log === 'function' ? opts.log : () => {};
   const spawnFn = opts.spawnFn || spawn;
   const dshSpawnFn = opts.dshSpawnFn || spawnFn;
+  const codexSpawnFn = opts.codexSpawnFn || spawnFn;
   const execFileFn = opts.execFileFn || execFile;
 
+  function isCodexRole(roleId, projObj) {
+    if (projObj && (projObj.engine === 'agy' || projObj.engine === 'dsh')) return false;
+    if (projObj && (projObj.engine === 'codex' || String(projObj.platform || '').trim().toLowerCase() === 'codex')) return true;
+    return false;
+  }
+
   function isDshRole(roleId, projObj) {
-    if (projObj && projObj.engine === 'agy') return false;
-    if (projObj && (projObj.engine === 'dsh' || projObj.platform === 'dsh')) return true;
+    if (projObj && (projObj.engine === 'agy' || projObj.engine === 'codex')) return false;
+    if (projObj && (projObj.engine === 'dsh' || String(projObj.platform || '').trim().toLowerCase() === 'dsh')) return true;
     const rid = String(roleId || '').trim();
     if (!rid) return false;
     return /^(?:FeiTuCart|(?:PM_Ops|Dev|Designer|Art|QA)_FeiTuCart)$/i.test(rid);
+  }
+
+  function canLaunchCodex() {
+    return Boolean(opts.codexSpawnFn || codexHeadless.resolveCodexLaunchSpec(opts));
   }
 
   function resolveVirtualDshRoleProject(roleId) {
@@ -1478,7 +1490,7 @@ function createAntigravityAdapter(options) {
 
   function isSessionInternalGhost(s, metaMap) {
     if (!s) return true;
-    if (s.engine === 'dsh') return false;
+    if (s.engine === 'dsh' || s.engine === 'codex') return false;
     if (s.status === 'running') return false;
     const cid = String(s.conversationId || '');
     if (cid && metaMap && metaMap[cid]) {
@@ -2628,7 +2640,7 @@ function createAntigravityAdapter(options) {
           projectName: String(item.projectName || item.projectId || ''),
           cwd: String(item.cwd),
           conversationId: String(item.conversationId || ''),
-          engine: item.engine === 'dsh' ? 'dsh' : (isDshRole(item.projectId, null) ? 'dsh' : 'agy'),
+          engine: item.engine === 'dsh' ? 'dsh' : (item.engine === 'codex' ? 'codex' : (isDshRole(item.projectId, null) ? 'dsh' : 'agy')),
           originSource: String(item.originSource || 'cli'),
           title: String(item.title || '新对话'),
           model: String(item.model || ''),
@@ -3630,11 +3642,14 @@ function createAntigravityAdapter(options) {
         const matchedConv = matchConversationForRoleId(r.id, r.label, desktopConvs, cliConvs, r.id);
         const coreSummary = activeSess ? serializeSessionSummary(activeSess) : null;
         const coreRunning = Boolean(activeSess && activeSess.status === 'running');
+        const coreIsCodex = Boolean((activeSess && activeSess.engine === 'codex') || isCodexRole(r.id, r));
+        const coreIsDsh = !coreIsCodex && Boolean((activeSess && activeSess.engine === 'dsh') || isDshRole(r.id, r));
         return {
           id: r.id,
           label: r.label,
           shortLabel: r.shortLabel,
-          platform: r.platform,
+          platform: coreIsCodex ? 'Codex' : (coreIsDsh ? 'DSH' : r.platform),
+          engine: coreIsCodex ? 'codex' : (coreIsDsh ? 'dsh' : 'agy'),
           inboxFile: r.inboxFile,
           syncFile: r.syncFile,
           brainName: 'SimpleFileBrain',
@@ -3717,11 +3732,14 @@ function createAntigravityAdapter(options) {
           const hasSession = Boolean(activeSess || (matchedConv && matchedConv.id));
           if (isRunning) runningCount++;
           if (activeSess) activeCount++;
+          const roleIsCodex = Boolean((activeSess && activeSess.engine === 'codex') || isCodexRole(r.id, r));
+          const roleIsDsh = !roleIsCodex && Boolean((activeSess && activeSess.engine === 'dsh') || isDshRole(r.id, r));
           return {
             id: r.id,
             label: r.label,
             shortLabel: r.shortLabel,
-            platform: r.platform,
+            platform: roleIsCodex ? 'Codex' : (roleIsDsh ? 'DSH' : r.platform),
+            engine: roleIsCodex ? 'codex' : (roleIsDsh ? 'dsh' : 'agy'),
             inboxFile: r.inboxFile,
             syncFile: r.syncFile,
             brainName: relBrain,
@@ -3945,6 +3963,151 @@ function createAntigravityAdapter(options) {
     return proc;
   }
 
+  function spawnCodexTurn(s, prompt, placeholderMsg) {
+    const launch = opts.codexSpawnFn
+      ? { command: opts.codexBin || 'codex', prefixArgs: [], resolvedPath: opts.codexBin || 'codex' }
+      : codexHeadless.resolveCodexLaunchSpec(opts);
+    if (!launch) {
+      throw new Error('本机未找到 codex 可执行文件，无法唤醒 Codex 会话（请安装 Codex CLI/桌面版或设置 CODEX_BIN）');
+    }
+    const execArgs = codexHeadless.buildCodexExecArgs({
+      sessionId: s.conversationId || '',
+      mode: s.mode || 'auto',
+      permissionMode: s.permissionMode || (s.mode === 'bypass' ? 'bypass' : 'workspace-write'),
+      addDirs: getExtraDirs(),
+      cwd: s.cwd,
+    });
+    const fullArgs = launch.prefixArgs.concat(execArgs);
+    log('[codex-turn] spawn ' + launch.command + ' ' + fullArgs.join(' ') + ' cwd=' + s.cwd);
+    const proc = codexSpawnFn(launch.command, fullArgs, {
+      cwd: s.cwd,
+      env: buildCleanAgyEnv(process.env),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const mapperState = codexHeadless.createCodexTurnMapperState();
+    s.proc = proc;
+    s.processActive = true;
+    s.stdoutBuf = '';
+
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (chunk) => {
+      s.stdoutBuf += chunk;
+      let nl;
+      while ((nl = s.stdoutBuf.indexOf('\n')) >= 0) {
+        const line = s.stdoutBuf.slice(0, nl).trim();
+        s.stdoutBuf = s.stdoutBuf.slice(nl + 1);
+        if (!line) continue;
+        let ev;
+        try {
+          ev = JSON.parse(line);
+        } catch (e) {
+          log('[codex-turn] non-json stdout [' + s.id + ']: ' + line.slice(0, 160));
+          continue;
+        }
+        const mapped = codexHeadless.mapCodexEventToAgEvents(ev, mapperState);
+        for (const agEv of mapped) {
+          handleStreamEvent(s, agEv);
+        }
+      }
+    });
+
+    proc.stderr.setEncoding('utf8');
+    proc.stderr.on('data', (chunk) => {
+      const txt = String(chunk || '').trim();
+      if (!txt) return;
+      s._lastStderr = ((s._lastStderr || '') + '\n' + txt).trim().slice(-1200);
+    });
+
+    proc.on('error', (err) => {
+      log('[codex-turn] spawn error [' + s.id + ']: ' + err.message);
+      if (s.proc === proc) {
+        s.proc = null;
+        s.processActive = false;
+      }
+      if (!mapperState.finished) {
+        mapperState.finished = true;
+        handleStreamEvent(s, {
+          event: 'result',
+          result: {
+            conversation_id: mapperState.sessionId || s.conversationId || '',
+            status: 'ERROR',
+            response: '',
+            error: '启动 codex headless 失败：' + err.message,
+          },
+        });
+      }
+    });
+
+    proc.on('close', (code, signal) => {
+      log('[codex-turn] exit [' + s.id + '] code=' + code + ' signal=' + signal);
+      if (s.stdoutBuf && s.stdoutBuf.trim()) {
+        const tail = s.stdoutBuf.trim();
+        s.stdoutBuf = '';
+        try {
+          const ev = JSON.parse(tail);
+          const mapped = codexHeadless.mapCodexEventToAgEvents(ev, mapperState);
+          for (const agEv of mapped) handleStreamEvent(s, agEv);
+        } catch (e) {}
+      }
+      if (s.proc === proc) {
+        s.proc = null;
+        s.processActive = false;
+      }
+      if (!mapperState.finished) {
+        mapperState.finished = true;
+        if (s._userCanceled) {
+          placeholderMsg.status = 'CANCELED';
+          s.currentAssistantMsg = null;
+          s.status = 'idle';
+          broadcast(s, 'status', { status: 'idle', processActive: false, canceled: true, assistantMessage: placeholderMsg, session: serializeSessionSummary(s) });
+          persistSessions();
+        } else if (code === 0) {
+          handleStreamEvent(s, {
+            event: 'result',
+            result: {
+              conversation_id: mapperState.sessionId || s.conversationId || '',
+              status: 'SUCCESS',
+              response: placeholderMsg.text || mapperState.lastEmittedText || '',
+              error: '',
+              usage: mapperState.hasUsage ? Object.assign({}, mapperState.usage) : null,
+            },
+          });
+        } else {
+          handleStreamEvent(s, {
+            event: 'result',
+            result: {
+              conversation_id: mapperState.sessionId || s.conversationId || '',
+              status: 'ERROR',
+              response: '',
+              error: s._lastStderr || ('codex headless 异常退出（code=' + code + ', signal=' + signal + '）'),
+            },
+          });
+        }
+      }
+    });
+
+    try {
+      proc.stdin.end(prompt);
+    } catch (writeErr) {
+      placeholderMsg.status = 'ERROR';
+      placeholderMsg.error = '写入 codex 标准输入失败：' + (writeErr && writeErr.message ? writeErr.message : String(writeErr));
+      s.currentAssistantMsg = null;
+      s.status = 'error';
+      s.proc = null;
+      s.processActive = false;
+      broadcast(s, 'status', {
+        status: s.status,
+        processActive: false,
+        assistantMessage: placeholderMsg,
+        session: serializeSessionSummary(s),
+      });
+      persistSessions();
+      throw writeErr;
+    }
+    return proc;
+  }
+
   function createSession(params) {
     const cfg = loadConfig();
     const projects = getProjects();
@@ -4028,7 +4191,10 @@ function createAntigravityAdapter(options) {
     }
 
     const resolvedTitle = title || (proj ? proj.name : path.basename(cwd));
-    const resolvedEngine = (params.engine === 'dsh' || isDshRole(params.projectId || (proj && proj.id), proj)) ? 'dsh' : 'agy';
+    const roleHint = params.projectId || (proj && proj.id);
+    const resolvedEngine = (params.engine === 'codex' || isCodexRole(roleHint, proj))
+      ? 'codex'
+      : ((params.engine === 'dsh' || isDshRole(roleHint, proj)) ? 'dsh' : 'agy');
     const s = {
       id: 'ag_' + crypto.randomBytes(6).toString('hex'),
       projectId: proj ? proj.id : '',
@@ -4036,7 +4202,7 @@ function createAntigravityAdapter(options) {
       cwd,
       conversationId,
       engine: resolvedEngine,
-      originSource: resolvedEngine === 'dsh' ? 'dsh' : (source || (hasDesktopDb ? 'app' : 'cli')),
+      originSource: resolvedEngine === 'codex' ? 'codex' : (resolvedEngine === 'dsh' ? 'dsh' : (source || (hasDesktopDb ? 'app' : 'cli'))),
       title: resolvedTitle,
       model,
       effort,
@@ -4092,7 +4258,8 @@ function createAntigravityAdapter(options) {
     s._lastStderr = '';
     s._hasUserTurn = true;
     const isDsh = s.engine === 'dsh';
-    const proc = isDsh ? null : ensureProcess(s);
+    const isCodex = s.engine === 'codex';
+    const proc = (isDsh || isCodex) ? null : ensureProcess(s);
     const userMsg = {
       id: 'm_' + crypto.randomBytes(6).toString('hex'),
       role: 'user',
@@ -4119,6 +4286,11 @@ function createAntigravityAdapter(options) {
     });
     if (isDsh) {
       spawnDshTurn(s, prompt, placeholderMsg);
+      persistSessions();
+      return userMsg;
+    }
+    if (isCodex) {
+      spawnCodexTurn(s, prompt, placeholderMsg);
       persistSessions();
       return userMsg;
     }
@@ -4239,18 +4411,30 @@ function createAntigravityAdapter(options) {
     if (!targetProj) {
       throw new Error('目标角色未在 config.json 或联邦大脑中配置：' + roleId);
     }
-    const useDsh = isDshRole(roleId, targetProj);
+    const useCodex = isCodexRole(roleId, targetProj);
+    const useDsh = !useCodex && isDshRole(roleId, targetProj);
     let targetSession = null;
     for (const s of sessions.values()) {
       if (s.projectId === roleId) {
         if (!targetSession || s.updatedAt > targetSession.updatedAt) targetSession = s;
       }
     }
-    if (targetSession && useDsh && targetSession.engine !== 'dsh') {
+    if (targetSession && useCodex && targetSession.engine !== 'codex') {
+      targetSession.engine = 'codex';
+    } else if (targetSession && useDsh && targetSession.engine !== 'dsh') {
       targetSession.engine = 'dsh';
     }
     if (!targetSession) {
-      if (useDsh) {
+      if (useCodex) {
+        targetSession = createSession({
+          projectId: roleId,
+          cwd: targetProj.cwd,
+          conversationId: targetProj.defaultConversationId || '',
+          engine: 'codex',
+          source: 'codex',
+          title: '_' + roleId + '_ ' + targetProj.name,
+        });
+      } else if (useDsh) {
         targetSession = createSession({
           projectId: roleId,
           cwd: targetProj.cwd,
@@ -4289,6 +4473,7 @@ function createAntigravityAdapter(options) {
     const matched = findBestConversationForProject(roleId, desktopConvs, cliConvs)
       || matchConversationForRoleId(roleId, proj.name, desktopConvs, cliConvs, '');
     if (matched && matched.id) return true;
+    if (isCodexRole(roleId, proj)) return canLaunchCodex();
     // 联邦子项目 5 席支持按需懒激活（即使尚未预建历史会话也可由槽位直接唤醒）
     return Boolean(proj.brainName);
   }
@@ -5542,7 +5727,7 @@ function createAntigravityAdapter(options) {
         }
 
         const { targetProj, targetSession } = resolveOrCreateRoleSession(roleId);
-        const targetPlatform = targetSession.engine === 'dsh' ? 'dsh' : 'antigravity';
+        const targetPlatform = targetSession.engine === 'codex' ? 'codex' : (targetSession.engine === 'dsh' ? 'dsh' : 'antigravity');
         if (targetSession.status === 'running') {
           sendJson(res, 200, {
             ok: true,
@@ -5666,7 +5851,7 @@ function createAntigravityAdapter(options) {
         sendUserMessage(targetSession, dispatchPrompt);
         sendJson(res, 200, {
           ok: true,
-          platform: targetSession.engine === 'dsh' ? 'dsh' : 'antigravity',
+          platform: targetSession.engine === 'codex' ? 'codex' : (targetSession.engine === 'dsh' ? 'dsh' : 'antigravity'),
           engine: targetSession.engine || 'agy',
           ticket: updated,
           targetSessionId: targetSession.id,

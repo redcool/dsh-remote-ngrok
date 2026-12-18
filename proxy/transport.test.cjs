@@ -1058,8 +1058,215 @@ test('pendingQueue: enqueue while running, edit-lock anti-race, auto-drain on DO
     assert.ok(html.includes('id="btnFileBack"') && html.includes('back-btn') && html.includes('id="btnFileShowTree"'));
     const clientSrc = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
     assert.ok(clientSrc.includes('pushOverlayHistory') && clientSrc.includes('popOverlayHistory') && clientSrc.includes('id="btnLbBack"'));
+    assert.ok(clientSrc.includes('fed-dsh-pill') && clientSrc.includes('fed-codex-pill'));
     const srvJs = fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8');
     assert.ok(srvJs.includes('__dshMobileEnterFix') && srvJs.includes('[data-composer-input]') && srvJs.includes('enterkeyhint'));
+  } finally {
+    server.close();
+    adapter.shutdown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('codex-headless driver: exec/resume args, JSONL event mapping, federated Codex role dispatch & session resume', async () => {
+  const os = require('os');
+  const http = require('http');
+  const { EventEmitter } = require('node:events');
+  const { PassThrough } = require('node:stream');
+  const codexHeadless = require('./codex-headless');
+  const ag = require('./antigravity');
+
+  // 1) 参数构造与 JSONL 事件映射单测
+  const newArgs = codexHeadless.buildCodexExecArgs({
+    cwd: 'H:\\aiworks\\openGamePrj\\CodexGame',
+    addDirs: ['H:\\aiworks\\openGamePrj\\SharedAssets'],
+    mode: 'auto',
+  });
+  assert.equal(newArgs[0], 'exec');
+  assert.ok(newArgs.includes('--json') && newArgs.includes('--skip-git-repo-check'));
+  assert.ok(newArgs.includes('--sandbox') && newArgs.includes('workspace-write'));
+  assert.ok(newArgs.includes('-C') && newArgs.includes('--add-dir'));
+  assert.equal(newArgs[newArgs.length - 1], '-');
+
+  const planArgs = codexHeadless.buildCodexExecArgs({ mode: 'plan' });
+  assert.ok(planArgs.includes('--sandbox') && planArgs.includes('read-only'));
+
+  const threadUuid = '019b1234-5678-7abc-8def-0123456789ab';
+  const resumeArgs = codexHeadless.buildCodexExecArgs({
+    sessionId: threadUuid,
+    cwd: 'H:\\aiworks\\openGamePrj\\CodexGame',
+    addDirs: ['H:\\aiworks\\openGamePrj\\SharedAssets'],
+  });
+  assert.equal(resumeArgs[0], 'exec');
+  assert.equal(resumeArgs[1], 'resume');
+  assert.ok(!resumeArgs.includes('-C') && !resumeArgs.includes('--sandbox') && !resumeArgs.includes('--add-dir'));
+  assert.equal(resumeArgs[resumeArgs.length - 2], threadUuid);
+  assert.equal(resumeArgs[resumeArgs.length - 1], '-');
+
+  const st = codexHeadless.createCodexTurnMapperState();
+  const evInit = codexHeadless.mapCodexEventToAgEvents({ type: 'thread.started', thread_id: threadUuid }, st);
+  assert.equal(evInit[0].event, 'init');
+  assert.equal(evInit[0].conversation_id, threadUuid);
+  const evCmdStart = codexHeadless.mapCodexEventToAgEvents({
+    type: 'item.started',
+    item: { id: 'it_1', type: 'command_execution', command: 'npm test', status: 'in_progress' },
+  }, st);
+  assert.equal(evCmdStart[0].step_update.step_type, 'tool');
+  assert.equal(evCmdStart[0].step_update.tool_name, 'shell');
+  assert.equal(evCmdStart[0].step_update.state, 'ACTIVE');
+  const evCmdDone = codexHeadless.mapCodexEventToAgEvents({
+    type: 'item.completed',
+    item: { id: 'it_1', type: 'command_execution', command: 'npm test', aggregated_output: 'PASS', exit_code: 0, status: 'completed' },
+  }, st);
+  assert.equal(evCmdDone[0].step_update.step_index, evCmdStart[0].step_update.step_index);
+  assert.equal(evCmdDone[0].step_update.state, 'DONE');
+  const evReason = codexHeadless.mapCodexEventToAgEvents({
+    type: 'item.completed',
+    item: { id: 'it_r', type: 'reasoning', text: 'internal thought' },
+  }, st);
+  assert.equal(evReason.length, 0);
+  const evMsg = codexHeadless.mapCodexEventToAgEvents({
+    type: 'item.completed',
+    item: { id: 'it_2', type: 'agent_message', text: 'Codex 已完成任务' },
+  }, st);
+  assert.equal(evMsg[0].step_update.step_type, 'agent_response');
+  const evDone = codexHeadless.mapCodexEventToAgEvents({
+    type: 'turn.completed',
+    usage: { input_tokens: 900, cached_input_tokens: 2000, output_tokens: 180 },
+  }, st);
+  assert.equal(evDone[0].event, 'result');
+  assert.equal(evDone[0].result.status, 'SUCCESS');
+  assert.equal(evDone[0].result.usage.total_tokens, 1080);
+  assert.equal(evDone[0].result.usage.cache_read_tokens, 2000);
+
+  // 2) 端到端 HTTP + Mock Codex 进程：联邦子项目 README 写明 Codex -> 派单自动唤醒 -> 记录 thread_id -> 二次唤醒自动 exec resume
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-codex-drive-'));
+  const studioDir = path.join(tmpDir, 'Studio');
+  const rootInbox = path.join(studioDir, 'SimpleFileBrain', 'Agent_Inbox');
+  const gameDir = path.join(studioDir, 'CodexGame');
+  const subInbox = path.join(gameDir, 'SimpleFileBrain', 'Agent_Inbox');
+  fs.mkdirSync(rootInbox, { recursive: true });
+  fs.mkdirSync(subInbox, { recursive: true });
+  fs.writeFileSync(path.join(rootInbox, 'README.md'), '# Core\n| 角色 ID | 名称 | 平台 | 收件箱 | 同步档案 |\n| --- | --- | --- | --- | --- |\n| `PM` | PM | Antigravity | `inbox-PM.md` | `Agent同步状态-PM.md` |\n', 'utf8');
+  fs.writeFileSync(path.join(subInbox, 'README.md'), [
+    '# CodexGame',
+    '| 角色 ID | 名称 | 平台 | 收件箱 | 同步档案 |',
+    '| --- | --- | --- | --- | --- |',
+    '| `Dev_CodexGame` | Codex研发 | Codex | `inbox-Dev_CodexGame.md` | `Agent同步状态-研发.md` |',
+  ].join('\n'), 'utf8');
+  fs.writeFileSync(path.join(subInbox, 'inbox-Dev_CodexGame.md'), [
+    '# Dev_CodexGame 收件箱',
+    '',
+    '### [PENDING] T-20261218-888 | Codex 自动唤醒回归验证',
+    '- **from**: PM',
+    '- **to**: Dev_CodexGame',
+    '- **priority**: P0',
+    '- **created_at**: 2026-12-18 12:45',
+    '',
+  ].join('\n'), 'utf8');
+  const cfgFile = path.join(tmpDir, 'cfg.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      default_cwd: studioDir,
+      inbox_dir: rootInbox,
+      workspaces: [{ id: 'Studio', name: 'Studio', cwd: studioDir }],
+      projects: [],
+    },
+  }), 'utf8');
+
+  const spawnedCalls = [];
+  const fakeCodexSpawn = (cmd, args, spawnOpts) => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.killed = false;
+    child.kill = () => { child.killed = true; child.emit('close', 0, 'SIGTERM'); };
+    let stdinData = '';
+    child.stdin.on('data', (c) => { stdinData += c.toString('utf8'); });
+    child.stdin.on('end', () => {
+      spawnedCalls.push({ cmd, args: args.slice(), cwd: spawnOpts.cwd, prompt: stdinData });
+      setTimeout(() => {
+        child.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: threadUuid }) + '\n');
+        child.stdout.write(JSON.stringify({ type: 'item.started', item: { id: 'c1', type: 'command_execution', command: 'node -v', status: 'in_progress' } }) + '\n');
+        child.stdout.write(JSON.stringify({ type: 'item.completed', item: { id: 'c1', type: 'command_execution', command: 'node -v', aggregated_output: 'v24', exit_code: 0, status: 'completed' } }) + '\n');
+        child.stdout.write(JSON.stringify({ type: 'item.completed', item: { id: 'm1', type: 'agent_message', text: 'Codex 已完成 T-20261218-888 回归验证' } }) + '\n');
+        child.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 400, cached_input_tokens: 1000, output_tokens: 120 } }) + '\n');
+        child.stdout.end();
+        child.emit('close', 0, null);
+      }, 20);
+    });
+    return child;
+  };
+
+  const adapter = ag.createAntigravityAdapter({
+    cliDataDir: path.join(tmpDir, 'cli'),
+    desktopDataDir: path.join(tmpDir, 'desk'),
+    configFile: cfgFile,
+    sessionsFile: path.join(tmpDir, 'ag_sessions.json'),
+    codexBin: 'mock-codex',
+    codexSpawnFn: fakeCodexSpawn,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    deferAutoDriverFirstTick: true,
+    disableIdleInboxWatcher: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+    log: () => {},
+  });
+
+  const server = http.createServer((req, res) => adapter.handleRequest(req, res, { log: () => {} }));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  const reqJson = (method, urlPath, body) => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: urlPath, method, headers: body ? { 'Content-Type': 'application/json' } : {} }, (res) => {
+      let data = '';
+      res.on('data', (c) => { data += c; });
+      res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(data) }));
+    });
+    req.on('error', reject);
+    if (body) req.write(JSON.stringify(body));
+    req.end();
+  });
+
+  try {
+    // 确认联邦工作室发现正确标记 engine=codex, platform=Codex
+    const convRes = await reqJson('GET', '/ag/api/conversations');
+    const sub = convRes.json.studios[0].subprojects.find((p) => p.id === 'CodexGame');
+    assert.ok(sub);
+    assert.equal(sub.roles[0].engine, 'codex');
+    assert.equal(sub.roles[0].platform, 'Codex');
+
+    // 1) 工单总线派发 -> 自动唤醒 Codex CLI
+    const dispRes = await reqJson('POST', '/ag/api/bus/tickets/T-20261218-888/dispatch', { project: 'CodexGame' });
+    assert.equal(dispRes.status, 200);
+    assert.equal(dispRes.json.platform, 'codex');
+    assert.equal(dispRes.json.engine, 'codex');
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(spawnedCalls.length, 1);
+    assert.equal(spawnedCalls[0].cwd, gameDir);
+    assert.equal(spawnedCalls[0].args[0], 'exec');
+    assert.ok(spawnedCalls[0].prompt.includes('T-20261218-888'));
+
+    const snap1 = await reqJson('GET', '/ag/api/sessions/' + dispRes.json.targetSessionId);
+    assert.equal(snap1.json.session.engine, 'codex');
+    assert.equal(snap1.json.session.conversationId, threadUuid);
+    assert.equal(snap1.json.session.status, 'idle');
+    const lastA = snap1.json.session.messages[snap1.json.session.messages.length - 1];
+    assert.ok(lastA.text.includes('T-20261218-888'));
+    assert.equal(lastA.usage.total_tokens, 520);
+
+    // 2) 二次唤醒 -> 自动走 codex exec resume <threadUuid> -
+    const notifyRes = await reqJson('POST', '/ag/api/roles/Dev_CodexGame/notify', { ticketId: 'T-20261218-888' });
+    assert.equal(notifyRes.status, 200);
+    assert.equal(notifyRes.json.status, 'notified');
+    assert.equal(notifyRes.json.engine, 'codex');
+    assert.equal(notifyRes.json.platform, 'codex');
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(spawnedCalls.length, 2);
+    assert.equal(spawnedCalls[1].args[0], 'exec');
+    assert.equal(spawnedCalls[1].args[1], 'resume');
+    assert.ok(spawnedCalls[1].args.includes(threadUuid));
   } finally {
     server.close();
     adapter.shutdown();

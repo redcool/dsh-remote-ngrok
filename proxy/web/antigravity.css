@@ -308,6 +308,8 @@ details.tool summary::-webkit-details-marker{display:none}
 .fed-state-pill.running{background:#163052;color:#7cc4ff;border-color:#2b5d99}
 .fed-state-pill.unread,.fed-state-pill.active{background:#133326;color:#6ee7b7;border-color:#22664a}
 .fed-state-pill.warn{background:#3b2c12;color:#fde68a;border-color:#8a621c}
+.fed-dsh-pill{flex:0 0 auto;font-size:9.5px;font-weight:700;letter-spacing:.03em;padding:1px 4px;border-radius:4px;background:#16293d;color:#67e8f9;border:1px solid #1f536e;line-height:1.2}
+.fed-codex-pill{flex:0 0 auto;font-size:9.5px;font-weight:700;letter-spacing:.03em;padding:1px 4px;border-radius:4px;background:#153129;color:#6ee7b7;border:1px solid #1f6b55;line-height:1.2}
 .fed-sub-roles{padding:2px 4px 5px 14px;border-top:1px solid #1d273c;display:flex;flex-direction:column;gap:2px}
 .fed-role-row{display:flex;align-items:center;justify-content:space-between;gap:5px;padding:4px 6px;border-radius:7px;cursor:pointer;font-size:12px;color:#c7d5f0;border:1px solid transparent}
 .fed-role-row:hover{background:#1b263d;color:#fff}

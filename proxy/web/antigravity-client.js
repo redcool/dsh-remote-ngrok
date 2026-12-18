@@ -572,6 +572,8 @@
     elHdrTitle.textContent = s.title || s.projectName || 'Antigravity';
     var parts = [];
     if (s.projectName) parts.push(s.projectName);
+    if (s.engine === 'dsh') parts.push('DSH');
+    else if (s.engine === 'codex') parts.push('Codex');
     if (s.status === 'running') parts.push('执行中...');
     else if (s.processActive) parts.push('常驻就绪');
     else parts.push('待机');
@@ -3191,6 +3193,7 @@
         recoveryPrompt: r.recoveryPrompt || '',
         cwd: r.cwd || fallbackCwd || '',
         platform: r.platform || 'Antigravity',
+        engine: r.engine || (/codex/i.test(r.platform || '') ? 'codex' : (/dsh/i.test(r.platform || '') ? 'dsh' : 'agy')),
         sessionId: r.sessionId || '',
         conversationId: r.conversationId || '',
         source: r.source || 'cli'
@@ -3409,6 +3412,11 @@
               var rRightStatus = rr.isRunning
                 ? '<span class="role-badge-run"><span class="run-word">执行中</span><span class="run-dots"></span></span>'
                 : '<span class="fed-role-tag">' + (rr.hasSession ? '就绪' : '按需') + '</span>';
+              var rIsCodex = Boolean(rr.engine === 'codex' || /codex/i.test(rr.platform || ''));
+              var rIsDsh = !rIsCodex && Boolean(rr.engine === 'dsh' || /dsh/i.test(rr.platform || ''));
+              var rDshTag = rIsCodex
+                ? '<span class="fed-codex-pill" title="OpenAI Codex CLI 引擎驱动">CODEX</span>'
+                : (rIsDsh ? '<span class="fed-dsh-pill" title="DSH (DeepSeek) 引擎驱动">DSH</span>' : '');
               rolesHtml += '<div class="fed-role-row ' + (rActive ? 'active' : '') + '" ' +
                 'data-open-fed-role="' + escHtml(rr.id) + '" ' +
                 'data-fed-sess="' + escHtml(rr.sessionId || '') + '" ' +
@@ -3418,8 +3426,8 @@
                 'data-fed-title="' + escHtml(rr.title || rr.label) + '" ' +
                 'data-fed-cwd="' + escHtml(rr.cwd || sws.cwd) + '" ' +
                 'data-fed-platform="' + escHtml(rr.platform || 'Antigravity') + '" ' +
-                'title="' + escHtml(rr.label + ' (' + rr.id + ') · ' + rStatusTip) + '">' +
-                '<span class="fed-role-left"><span class="' + rDot + '"></span><span class="fed-role-name">' + escHtml(rr.shortLabel || rr.label) + '</span></span>' +
+                'title="' + escHtml(rr.label + ' (' + rr.id + (rIsCodex ? ' · Codex' : (rIsDsh ? ' · DSH' : '')) + ') · ' + rStatusTip) + '">' +
+                '<span class="fed-role-left"><span class="' + rDot + '"></span><span class="fed-role-name">' + escHtml(rr.shortLabel || rr.label) + '</span>' + rDshTag + '</span>' +
                 '<span class="fed-role-right">' +
                   '<button class="ws-icon-btn fed-role-recover" type="button" data-recover-role="' + escHtml(rr.id) + '" title="按身份找回记忆（预填口令，不自动发送）">🧠</button>' +
                   rRightStatus +
@@ -3428,6 +3436,11 @@
             }
             rolesHtml += '</div>';
           }
+          var spAllCodex = spRoles.length > 0 && spRoles.every(function(x) { return x && (x.engine === 'codex' || /codex/i.test(x.platform || '')); });
+          var spAllDsh = !spAllCodex && spRoles.length > 0 && spRoles.every(function(x) { return x && (x.engine === 'dsh' || /dsh/i.test(x.platform || '')); });
+          var spDshTag = spAllCodex
+            ? '<span class="fed-codex-pill" title="Codex 驱动项目">CODEX</span>'
+            : (spAllDsh ? '<span class="fed-dsh-pill" title="DSH 驱动项目">DSH</span>' : '');
           var spBrainTag = sp.isEmbedded ? ' (项目内嵌大脑)' : (sp.hasGit ? ' (外置大脑·Git)' : ' (外置大脑)');
           subHtml += '<div class="fed-sub-node" data-subproj-id="' + escHtml(sp.id) + '" data-brain-rel="' + escHtml(spRelBrain) + '">' +
             '<div class="fed-sub-head" data-subproj-toggle="' + escHtml(spKey) + '" title="' + escHtml(sp.label + ' · ' + spRelBrain + spBrainTag) + '">' +
@@ -3436,6 +3449,7 @@
                 '<span class="' + spDot + '"></span>' +
                 '<span>🎮</span>' +
                 '<span class="fed-sub-name">' + escHtml(sp.label) + '</span>' +
+                spDshTag +
               '</span>' +
               '<span class="fed-sub-right">' +
                 '<span class="fed-state-pill ' + spPillCls + '">' + spPillTxt + '</span>' +
@@ -4622,6 +4636,7 @@
         projectId: rec.id,
         cwd: targetCwd,
         conversationId: targetConvId,
+        engine: (rec.engine === 'codex' || /codex/i.test(rec.platform || '')) ? 'codex' : ((rec.engine === 'dsh' || /dsh/i.test(rec.platform || '')) ? 'dsh' : undefined),
         source: targetSrc === 'app' ? 'app' : 'cli',
         title: targetTitle,
         model: elSelModel.value,
@@ -8613,11 +8628,15 @@
   function updateComposerMetaBar() {
     var s = state.activeSession;
     var isDsh = Boolean(s && s.engine === 'dsh');
+    var isCodex = Boolean(s && s.engine === 'codex');
     var curModel = (s && typeof s.model === 'string') ? s.model : (elSelModel ? elSelModel.value : '');
     var curEffort = (s && typeof s.effort === 'string') ? s.effort : '';
     var curMode = (s && typeof s.mode === 'string') ? s.mode : (elSelMode ? elSelMode.value : 'bypass');
     if (elBtnModelPicker) {
-      if (isDsh) {
+      if (isCodex) {
+        elBtnModelPicker.textContent = '⚡ Codex 默认模型';
+        elBtnModelPicker.title = '当前为 Codex CLI 引擎会话，默认沿用 ~/.codex/config.toml 模型配置';
+      } else if (isDsh) {
         elBtnModelPicker.textContent = '⚡ DSH 默认模型';
         elBtnModelPicker.title = '当前为 DSH 引擎会话，模型请在 DSH (/) 界面中控制';
       } else {
@@ -8740,6 +8759,10 @@
   if (elBtnModelPicker) {
     elBtnModelPicker.addEventListener('click', function(e) {
       e.stopPropagation();
+      if (state.activeSession && state.activeSession.engine === 'codex') {
+        showToast('当前为 Codex CLI 会话，模型由 ~/.codex/config.toml 配置控制', 2600);
+        return;
+      }
       if (state.activeSession && state.activeSession.engine === 'dsh') {
         showToast('当前为 DSH 引擎会话，模型由 DSH (/) 配置控制', 2600);
         return;
@@ -9140,6 +9163,7 @@
               projectId: fedRole,
               cwd: fCwd,
               conversationId: fConv,
+              engine: /codex/i.test(fPlat) ? 'codex' : (/dsh/i.test(fPlat) ? 'dsh' : undefined),
               source: fSrc === 'app' ? 'app' : 'cli',
               title: fTitle,
               model: elSelModel.value,
