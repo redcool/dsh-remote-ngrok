@@ -192,6 +192,186 @@ function mapDshSessionEventToAgEvents(wireEvent, state) {
   return out;
 }
 
+function convertDshEventsToAgMessages(records, options) {
+  const opts = options || {};
+  const list = Array.isArray(records) ? records : [];
+  const running = Boolean(opts.running);
+  const pendingInput = Array.isArray(opts.pendingInput) ? opts.pendingInput : [];
+  const maxMessages = Math.max(10, Math.min(200, Number(opts.maxMessages) || 80));
+
+  const messages = [];
+  let curAssistant = null;
+  let curTurn = null;
+  const toolByCallId = new Map();
+
+  const flushAssistant = (finalStatus) => {
+    if (!curAssistant) return;
+    if (finalStatus && curAssistant.status === 'RUNNING') {
+      curAssistant.status = finalStatus;
+    } else if (!curAssistant.status || curAssistant.status === 'RUNNING') {
+      curAssistant.status = 'DONE';
+    }
+    curAssistant = null;
+    curTurn = null;
+  };
+
+  for (let i = 0; i < list.length; i++) {
+    const rec = list[i];
+    const ev = (rec && rec.event && typeof rec.event === 'object') ? rec.event : rec;
+    if (!ev || typeof ev !== 'object') continue;
+    const type = String(ev.type || '');
+    const data = ev.data && typeof ev.data === 'object' ? ev.data : {};
+    const seq = typeof ev.seq === 'number' ? ev.seq : i;
+    const ts = Number(ev.time) || Date.now();
+
+    if (type === 'user/message') {
+      flushAssistant('DONE');
+      const content = data.content !== undefined ? data.content : (data.message && data.message.content);
+      const text = extractDshMessageText(content);
+      if (text) {
+        messages.push({
+          id: 'dsh_u_' + seq,
+          role: 'user',
+          text,
+          ts,
+          originSource: 'dsh',
+        });
+      }
+      continue;
+    }
+
+    if (type === 'assistant/message') {
+      const turnId = data.turn !== undefined ? data.turn : null;
+      if (curAssistant && curTurn !== null && turnId !== null && curTurn !== turnId) {
+        flushAssistant('DONE');
+      }
+      if (!curAssistant) {
+        curAssistant = {
+          id: 'dsh_a_' + seq,
+          role: 'assistant',
+          text: '',
+          tools: [],
+          subagents: [],
+          status: 'DONE',
+          error: '',
+          durationSeconds: 0,
+          usage: null,
+          ts,
+          originSource: 'dsh',
+        };
+        curTurn = turnId;
+        messages.push(curAssistant);
+      }
+      const msg = data.message && typeof data.message === 'object' ? data.message : data;
+      const content = msg.content;
+      const calls = extractToolCallsFromContent(content);
+      for (const tc of calls) {
+        const cid = tc.callId || ('call_' + seq + '_' + curAssistant.tools.length);
+        const toolObj = {
+          stepIndex: curAssistant.tools.length + 1,
+          name: tc.name,
+          state: 'ACTIVE',
+          parameters: tc.input,
+          output: '',
+          error: null,
+        };
+        curAssistant.tools.push(toolObj);
+        toolByCallId.set(cid, toolObj);
+      }
+      const text = extractDshMessageText(content);
+      if (text) {
+        curAssistant.text = curAssistant.text ? (curAssistant.text + '\n\n' + text) : text;
+      }
+      const usage = data.usage && typeof data.usage === 'object' ? data.usage : null;
+      if (usage) {
+        const inT = Number(usage.inputTokens || usage.uncachedInputTokens || usage.input_tokens) || 0;
+        const outT = Number(usage.outputTokens || usage.output_tokens) || 0;
+        const cacheT = Number(usage.cacheReadTokens || usage.cache_read_tokens) || 0;
+        const totT = Number(usage.totalTokens || usage.total_tokens) || (inT + outT);
+        if (inT || outT || cacheT || totT) {
+          if (!curAssistant.usage) {
+            curAssistant.usage = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, total_tokens: 0 };
+          }
+          curAssistant.usage.input_tokens += inT;
+          curAssistant.usage.output_tokens += outT;
+          curAssistant.usage.cache_read_tokens += cacheT;
+          curAssistant.usage.total_tokens += (totT || (inT + outT));
+        }
+      }
+      continue;
+    }
+
+    if (type === 'tool/result') {
+      const msg = data.message && typeof data.message === 'object' ? data.message : data;
+      const callId = String(msg.toolCallId || (msg.source && msg.source.callId) || data.callId || '');
+      const output = extractToolResultText(msg.content).slice(0, 4000);
+      const isErr = Boolean(msg.isError || data.isError || data.status === 'error');
+      const hit = callId ? toolByCallId.get(callId) : null;
+      if (hit) {
+        hit.state = isErr ? 'ERROR' : 'DONE';
+        hit.output = output;
+        hit.error = isErr ? (output.slice(0, 800) || 'tool error') : null;
+      }
+      continue;
+    }
+
+    if (type === 'turn/end') {
+      const reasonKind = data.reason && typeof data.reason === 'object'
+        ? String(data.reason.kind || '')
+        : '';
+      const reasonErr = data.reason && typeof data.reason === 'object' && data.reason.error
+        ? String(data.reason.error.message || data.reason.error.code || '')
+        : '';
+      if (curAssistant) {
+        if (/^(?:error|failed)$/i.test(reasonKind)) {
+          curAssistant.status = 'ERROR';
+          if (reasonErr && !curAssistant.error) curAssistant.error = reasonErr;
+        } else if (/^aborted|canceled$/i.test(reasonKind)) {
+          curAssistant.status = 'CANCELED';
+        } else {
+          curAssistant.status = 'DONE';
+        }
+        // 收口遗留未完成的工具态
+        for (const t of curAssistant.tools) {
+          if (t && t.state === 'ACTIVE') t.state = curAssistant.status === 'ERROR' ? 'ERROR' : 'DONE';
+        }
+      }
+      flushAssistant();
+    }
+  }
+
+  if (running) {
+    if (curAssistant) {
+      curAssistant.status = 'RUNNING';
+      if (pendingInput.length && !curAssistant.text.includes('等待人工确认')) {
+        const notice = '⏳ DSH 正在等待人工确认（' + pendingInput.join('/') + '），请在 DSH 界面处理。';
+        curAssistant.text = curAssistant.text ? (curAssistant.text + '\n\n' + notice) : notice;
+      }
+    } else {
+      const notice = pendingInput.length
+        ? ('⏳ DSH 正在等待人工确认（' + pendingInput.join('/') + '），请在 DSH 界面处理。')
+        : '';
+      messages.push({
+        id: 'dsh_live_running',
+        role: 'assistant',
+        text: notice,
+        tools: [],
+        subagents: [],
+        status: 'RUNNING',
+        error: '',
+        durationSeconds: 0,
+        usage: null,
+        ts: Date.now(),
+        originSource: 'dsh',
+      });
+    }
+  } else {
+    flushAssistant('DONE');
+  }
+
+  return messages.length > maxMessages ? messages.slice(-maxMessages) : messages;
+}
+
 function createDshWebClient(options) {
   const opts = options || {};
   const target = String(opts.dshTarget || process.env.DSH_PROXY_TARGET || DEFAULT_DSH_TARGET).replace(/\/+$/, '');
@@ -619,6 +799,7 @@ module.exports = {
   createDshWebClient,
   createDshWebMapperState,
   mapDshSessionEventToAgEvents,
+  convertDshEventsToAgMessages,
   extractDshMessageText,
   extractToolCallsFromContent,
 };

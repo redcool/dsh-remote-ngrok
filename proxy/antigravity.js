@@ -1117,6 +1117,12 @@ function createAntigravityAdapter(options) {
     waitSliceMs: opts.dshWaitSliceMs,
     log,
   });
+  const dshLiveStatusMap = new Map(); // dshSessionId -> { running, updatedAt, cursor, title, blank }
+  const dshSsePollers = new Map(); // adapterSessionId -> intervalHandle
+  let dshLiveStatusFetchedAt = 0;
+  let dshLiveStatusInFlight = null;
+  const dshLiveStatusTtlMs = Math.max(300, Number(opts.dshLiveStatusTtlMs) || 1500);
+  const dshSsePollIntervalMs = Math.max(400, Number(opts.dshSsePollIntervalMs) || 2000);
   const codexSpawnFn = opts.codexSpawnFn || spawnFn;
   const execFileFn = opts.execFileFn || execFile;
 
@@ -2408,8 +2414,181 @@ function createAntigravityAdapter(options) {
     return true;
   }
 
+  function refreshDshLiveStatusMap(force) {
+    if (opts.disableDshLiveSync || !shouldUseDshWebRpc()) return Promise.resolve(dshLiveStatusMap);
+    const now = Date.now();
+    if (!force && dshLiveStatusFetchedAt && (now - dshLiveStatusFetchedAt) < dshLiveStatusTtlMs) {
+      return Promise.resolve(dshLiveStatusMap);
+    }
+    if (dshLiveStatusInFlight) return dshLiveStatusInFlight;
+    dshLiveStatusInFlight = (async () => {
+      try {
+        const items = await dshWebClient.listSessions();
+        const tsNow = Date.now();
+        dshLiveStatusMap.clear();
+        for (const item of items) {
+          if (!item || !item.sessionId) continue;
+          const vals = item.projections && item.projections.values ? item.projections.values : {};
+          dshLiveStatusMap.set(item.sessionId, {
+            running: Boolean(item.running),
+            updatedAt: Number(item.updatedAt) || 0,
+            cursor: (item.projections && typeof item.projections.asOfSeq === 'number') ? item.projections.asOfSeq : -1,
+            title: typeof vals.title === 'string' ? vals.title : '',
+            blank: Boolean(item.blank),
+          });
+        }
+        // 将外部 DSH Web 的实时运行态同步到内存中无本地驱动句柄的 DSH 会话，确保左侧边栏与会话列表立即可见
+        for (const s of sessions.values()) {
+          if (!s || s.engine !== 'dsh' || s.proc || !s.conversationId) continue;
+          const live = dshLiveStatusMap.get(s.conversationId);
+          if (!live) continue;
+          if (live.running && s.status !== 'running') {
+            s.status = 'running';
+          } else if (!live.running && s.status === 'running') {
+            s.status = 'idle';
+            s.currentAssistantMsg = null;
+          }
+          if (live.updatedAt && live.updatedAt > (s.lastActivityAt || 0)) {
+            s.lastActivityAt = live.updatedAt;
+          }
+        }
+        dshLiveStatusFetchedAt = tsNow;
+      } catch (e) {
+        // DSH Web 暂不可达时静默降级，不阻塞 /ag/api/conversations
+      } finally {
+        dshLiveStatusInFlight = null;
+      }
+      return dshLiveStatusMap;
+    })();
+    return dshLiveStatusInFlight;
+  }
+
+  function syncDshSessionFromWebRpc(s, syncOpts) {
+    const so = syncOpts || {};
+    if (opts.disableDshLiveSync || !shouldUseDshWebRpc()) return Promise.resolve(false);
+    if (!s || s.engine !== 'dsh' || s.proc || !s.conversationId || !dshHeadless.DSH_SESSION_ID_RE.test(s.conversationId)) {
+      return Promise.resolve(false);
+    }
+    if (s._dshSyncPromise) return s._dshSyncPromise;
+    s._dshSyncPromise = (async () => {
+      try {
+        const st = await dshWebClient.getSessionState(s.conversationId);
+        if (!st || typeof st !== 'object') return false;
+        // 等待期间若 Web AG 自己启动了该会话驱动，让位给本端事件流避免覆盖
+        if (s.proc) return false;
+        const cursor = typeof st.cursor === 'number' ? st.cursor : -1;
+        const running = Boolean(st.running);
+        const pendingInput = Array.isArray(st.pendingInput) ? st.pendingInput : [];
+        const pendingKey = pendingInput.join(',');
+        const wasRunning = s.status === 'running';
+        const convChanged = s._dshLoadedConvId !== s.conversationId;
+        const cursorChanged = s._dshSyncedCursor !== cursor;
+        const statusChanged = running !== wasRunning;
+        const pendingChanged = (s._dshPendingKey || '') !== pendingKey;
+        const needFetch = Boolean(so.force || convChanged || cursorChanged || statusChanged || pendingChanged || !Array.isArray(s.messages) || s.messages.length === 0);
+        if (!needFetch) return false;
+
+        const page = await dshWebClient.getSessionEvents(s.conversationId, DEFAULT_HISTORY_LIMIT);
+        if (s.proc) return false;
+        const records = Array.isArray(page && page.records) ? page.records : [];
+        const syncedMsgs = dshWebClientMod.convertDshEventsToAgMessages(records, {
+          running,
+          pendingInput,
+          maxMessages: DEFAULT_HISTORY_LIMIT,
+        });
+        const nextStatus = running ? 'running' : 'idle';
+        const lastMsg = syncedMsgs.length ? syncedMsgs[syncedMsgs.length - 1] : null;
+        s.messages = syncedMsgs;
+        s.status = nextStatus;
+        s.currentAssistantMsg = (running && lastMsg && lastMsg.role === 'assistant') ? lastMsg : null;
+        s._dshSyncedCursor = cursor;
+        s._dshLoadedConvId = s.conversationId;
+        s._dshPendingKey = pendingKey;
+        s._dshHistoryFingerprint = dshHeadless.getDshSessionFingerprint(opts, s.conversationId) || s._dshHistoryFingerprint || '';
+        s.historyLoaded = true;
+        const newestTs = lastMsg && Number(lastMsg.ts) ? Number(lastMsg.ts) : Date.now();
+        s.lastActivityAt = Math.max(s.lastActivityAt || 0, newestTs, running ? Date.now() : 0);
+        s.updatedAt = Math.max(s.updatedAt || 0, s.lastActivityAt);
+        dshLiveStatusMap.set(s.conversationId, {
+          running,
+          updatedAt: s.lastActivityAt,
+          cursor,
+          title: s.title || '',
+          blank: syncedMsgs.length === 0,
+        });
+        persistSessions();
+        if (so.broadcast && s.sseClients && s.sseClients.size > 0) {
+          const snap = serializeSessionWindow(s, DEFAULT_WINDOW_LIMIT, { compactTools: true });
+          broadcast(s, 'snapshot', snap);
+          broadcast(s, 'status', {
+            status: s.status,
+            processActive: false,
+            assistantMessage: s.currentAssistantMsg,
+            session: serializeSessionSummary(s),
+          });
+        }
+        return true;
+      } catch (e) {
+        return false;
+      } finally {
+        s._dshSyncPromise = null;
+      }
+    })();
+    return s._dshSyncPromise;
+  }
+
+  function stopDshSsePoller(sOrId) {
+    const sid = typeof sOrId === 'string' ? sOrId : (sOrId && sOrId.id);
+    if (!sid) return;
+    const timer = dshSsePollers.get(sid);
+    if (timer) {
+      clearInterval(timer);
+      dshSsePollers.delete(sid);
+    }
+  }
+
+  function ensureDshSsePoller(s) {
+    if (opts.disableDshLiveSync || !shouldUseDshWebRpc()) return;
+    if (!s || s.engine !== 'dsh' || !s.id) return;
+    if (dshSsePollers.has(s.id)) return;
+    const timer = setInterval(() => {
+      if (!sessions.has(s.id) || !s.sseClients || s.sseClients.size === 0) {
+        stopDshSsePoller(s.id);
+        return;
+      }
+      if (!s.proc) {
+        syncDshSessionFromWebRpc(s, { broadcast: true }).catch(() => {});
+      }
+    }, dshSsePollIntervalMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    dshSsePollers.set(s.id, timer);
+  }
+
   function ensureLatestHistoryLoaded(s) {
-    if (!s || !s.conversationId || !UUID_RE.test(s.conversationId) || s.status === 'running') return false;
+    if (!s || !s.conversationId) return false;
+    if (s.engine === 'dsh' && dshHeadless.DSH_SESSION_ID_RE.test(s.conversationId)) {
+      if (s.proc) return false;
+      const fp = dshHeadless.getDshSessionFingerprint(opts, s.conversationId);
+      const convChanged = s._dshLoadedConvId && s._dshLoadedConvId !== s.conversationId;
+      if (!convChanged && fp && s._dshHistoryFingerprint === fp && Array.isArray(s.messages) && s.messages.length > 0) {
+        return false;
+      }
+      const rich = dshHeadless.loadDshSessionHistoryRich(opts, s.conversationId, DEFAULT_HISTORY_LIMIT);
+      if (rich.messages.length > 0 || convChanged) {
+        s.messages = rich.messages;
+        s._dshHistoryFingerprint = rich.fingerprint || fp;
+        s._dshLoadedConvId = s.conversationId;
+        s.historyLoaded = true;
+        if (rich.modifiedMs) {
+          s.lastActivityAt = Math.max(s.lastActivityAt || 0, rich.modifiedMs);
+          s.updatedAt = Math.max(s.updatedAt || 0, rich.modifiedMs);
+        }
+        persistSessions();
+        return true;
+      }
+      return false;
+    }
+    if (!UUID_RE.test(s.conversationId) || s.status === 'running') return false;
     const fp = getTranscriptFingerprint(s.conversationId);
     if (fp && s._transcriptFingerprint === fp && Array.isArray(s.messages) && s.messages.length > 0) {
       return false;
@@ -3654,7 +3833,11 @@ function createAntigravityAdapter(options) {
       const coreRolesRaw = coreBrain ? parseBrainRolesMarkdown(path.join(coreBrain.dir, 'Agent_Inbox', 'README.md')) : [];
       const coreRoles = coreRolesRaw.map((r) => {
         let activeSess = null;
-        for (const s of sessions.values()) {
+        for (const timer of dshSsePollers.values()) {
+      clearInterval(timer);
+    }
+    dshSsePollers.clear();
+    for (const s of sessions.values()) {
           if (s.projectId === r.id) {
             if (!activeSess || s.updatedAt > activeSess.updatedAt) activeSess = s;
           }
@@ -3663,13 +3846,19 @@ function createAntigravityAdapter(options) {
         const coreIsDsh = !coreIsCodex && Boolean((activeSess && activeSess.engine === 'dsh') || isDshRole(r.id, r));
         const matchedDsh = coreIsDsh ? dshHeadless.matchDshSessionForRole(r.id, r.label, dshDiskSessions, '') : null;
         const matchedConv = coreIsDsh ? null : matchConversationForRoleId(r.id, r.label, desktopConvs, cliConvs, r.id);
-        if (activeSess && matchedDsh && matchedDsh.exactRoleMatch && activeSess.status !== 'running' && activeSess.conversationId !== matchedDsh.id) {
+        if (activeSess && matchedDsh && matchedDsh.exactRoleMatch && !activeSess.proc && activeSess.conversationId !== matchedDsh.id) {
           activeSess.conversationId = matchedDsh.id;
           if (matchedDsh.cwd && fs.existsSync(matchedDsh.cwd)) activeSess.cwd = matchedDsh.cwd;
           activeSess.title = matchedDsh.title || activeSess.title;
+          activeSess._dshHistoryFingerprint = '';
+          activeSess._dshSyncedCursor = -1;
+          activeSess._dshLoadedConvId = '';
+          ensureLatestHistoryLoaded(activeSess);
         }
         const coreSummary = activeSess ? serializeSessionSummary(activeSess) : null;
-        const coreRunning = Boolean(activeSess && activeSess.status === 'running');
+        const coreConvId = (activeSess && activeSess.conversationId) || (matchedDsh && matchedDsh.id) || (matchedConv && matchedConv.id) || '';
+        const coreLiveDsh = coreIsDsh && coreConvId ? dshLiveStatusMap.get(coreConvId) : null;
+        const coreRunning = Boolean((activeSess && activeSess.status === 'running') || (coreLiveDsh && coreLiveDsh.running));
         return {
           id: r.id,
           label: r.label,
@@ -3681,7 +3870,7 @@ function createAntigravityAdapter(options) {
           brainName: 'SimpleFileBrain',
           cwd: (activeSess && activeSess.cwd) || (matchedDsh && matchedDsh.cwd) || ws.cwd,
           sessionId: activeSess ? activeSess.id : '',
-          conversationId: (activeSess && activeSess.conversationId) || (matchedDsh && matchedDsh.id) || (matchedConv && matchedConv.id) || '',
+          conversationId: coreConvId,
           source: (activeSess && activeSess.originSource) || (matchedDsh ? 'dsh' : ((matchedConv && matchedConv.source) || 'cli')),
           title: (activeSess && activeSess.title) || (matchedDsh && matchedDsh.title) || (matchedConv && matchedConv.title) || ('_' + r.id + '_ ' + r.label),
           isRunning: coreRunning,
@@ -3692,6 +3881,7 @@ function createAntigravityAdapter(options) {
           lastTurnTs: coreSummary ? (coreSummary.lastTurnTs || 0) : 0,
           lastActivityTs: Math.max(
             coreSummary ? (coreSummary.lastActivityTs || 0) : 0,
+            (coreLiveDsh && Number(coreLiveDsh.updatedAt)) || 0,
             (matchedDsh && Number(matchedDsh.modifiedMs)) || 0,
             (matchedConv && Number(matchedConv.modifiedMs)) || 0
           ),
@@ -3748,7 +3938,11 @@ function createAntigravityAdapter(options) {
         const roleNodes = roles.map((r) => {
           const isDevLegacy = r.id === ('Dev_' + sb.project);
           let activeSess = null;
-          for (const s of sessions.values()) {
+          for (const timer of dshSsePollers.values()) {
+      clearInterval(timer);
+    }
+    dshSsePollers.clear();
+    for (const s of sessions.values()) {
             if (s.projectId === r.id || (isDevLegacy && s.projectId === sb.project)) {
               if (!activeSess || s.updatedAt > activeSess.updatedAt) activeSess = s;
             }
@@ -3757,13 +3951,19 @@ function createAntigravityAdapter(options) {
           const roleIsDsh = !roleIsCodex && Boolean((activeSess && activeSess.engine === 'dsh') || isDshRole(r.id, r));
           const matchedDsh = roleIsDsh ? dshHeadless.matchDshSessionForRole(r.id, r.label, dshDiskSessions, isDevLegacy ? sb.project : '') : null;
           const matchedConv = roleIsDsh ? null : matchConversationForRoleId(r.id, r.label, desktopConvs, cliConvs, isDevLegacy ? sb.project : '');
-          if (activeSess && matchedDsh && matchedDsh.exactRoleMatch && activeSess.status !== 'running' && activeSess.conversationId !== matchedDsh.id) {
+          if (activeSess && matchedDsh && matchedDsh.exactRoleMatch && !activeSess.proc && activeSess.conversationId !== matchedDsh.id) {
             activeSess.conversationId = matchedDsh.id;
             if (matchedDsh.cwd && fs.existsSync(matchedDsh.cwd)) activeSess.cwd = matchedDsh.cwd;
             activeSess.title = matchedDsh.title || activeSess.title;
+            activeSess._dshHistoryFingerprint = '';
+            activeSess._dshSyncedCursor = -1;
+            activeSess._dshLoadedConvId = '';
+            ensureLatestHistoryLoaded(activeSess);
           }
           const sessSummary = activeSess ? serializeSessionSummary(activeSess) : null;
-          const isRunning = Boolean(activeSess && activeSess.status === 'running');
+          const roleConvId = (activeSess && activeSess.conversationId) || (matchedDsh && matchedDsh.id) || (matchedConv && matchedConv.id) || '';
+          const roleLiveDsh = roleIsDsh && roleConvId ? dshLiveStatusMap.get(roleConvId) : null;
+          const isRunning = Boolean((activeSess && activeSess.status === 'running') || (roleLiveDsh && roleLiveDsh.running));
           const hasSession = Boolean(activeSess || (matchedDsh && matchedDsh.id) || (matchedConv && matchedConv.id));
           if (isRunning) runningCount++;
           if (activeSess) activeCount++;
@@ -3780,7 +3980,7 @@ function createAntigravityAdapter(options) {
             isEmbedded,
             cwd: (activeSess && activeSess.cwd) || (matchedDsh && matchedDsh.cwd) || (projDirExists ? projDir : ws.cwd),
             sessionId: activeSess ? activeSess.id : '',
-            conversationId: (activeSess && activeSess.conversationId) || (matchedDsh && matchedDsh.id) || (matchedConv && matchedConv.id) || '',
+            conversationId: roleConvId,
             source: (activeSess && activeSess.originSource) || (matchedDsh ? 'dsh' : ((matchedConv && matchedConv.source) || 'cli')),
             title: (activeSess && activeSess.title) || (matchedDsh && matchedDsh.title) || (matchedConv && matchedConv.title) || ('_' + r.id + '_ ' + r.label),
             isRunning,
@@ -3791,10 +3991,16 @@ function createAntigravityAdapter(options) {
             lastTurnTs: sessSummary ? (sessSummary.lastTurnTs || 0) : 0,
             lastActivityTs: Math.max(
               sessSummary ? (sessSummary.lastActivityTs || 0) : 0,
+              (roleLiveDsh && Number(roleLiveDsh.updatedAt)) || 0,
               (matchedDsh && Number(matchedDsh.modifiedMs)) || 0,
               (matchedConv && Number(matchedConv.modifiedMs)) || 0
             ),
-            updatedAt: activeSess ? (activeSess.updatedAt || 0) : Math.max((matchedDsh && Number(matchedDsh.modifiedMs)) || 0, (matchedConv && Number(matchedConv.modifiedMs)) || 0),
+            updatedAt: Math.max(
+              activeSess ? (activeSess.updatedAt || 0) : 0,
+              (roleLiveDsh && Number(roleLiveDsh.updatedAt)) || 0,
+              (matchedDsh && Number(matchedDsh.modifiedMs)) || 0,
+              (matchedConv && Number(matchedConv.modifiedMs)) || 0
+            ),
             messageCount: activeSess && Array.isArray(activeSess.messages) ? activeSess.messages.length : 0,
             recoveryPrompt: buildMemoryRecoveryPrompt(r, relBrain, sb.project, label),
           };
@@ -4549,6 +4755,10 @@ function createAntigravityAdapter(options) {
     const useCodex = isCodexRole(roleId, targetProj);
     const useDsh = !useCodex && isDshRole(roleId, targetProj);
     let targetSession = null;
+    for (const timer of dshSsePollers.values()) {
+      clearInterval(timer);
+    }
+    dshSsePollers.clear();
     for (const s of sessions.values()) {
       if (s.projectId === roleId) {
         if (!targetSession || s.updatedAt > targetSession.updatedAt) targetSession = s;
@@ -4566,10 +4776,14 @@ function createAntigravityAdapter(options) {
       targetSession.engine = 'codex';
     } else if (targetSession && useDsh) {
       if (targetSession.engine !== 'dsh') targetSession.engine = 'dsh';
-      if (matchedDsh && matchedDsh.exactRoleMatch && targetSession.status !== 'running' && targetSession.conversationId !== matchedDsh.id) {
+      if (matchedDsh && matchedDsh.exactRoleMatch && !targetSession.proc && targetSession.conversationId !== matchedDsh.id) {
         targetSession.conversationId = matchedDsh.id;
         if (matchedDsh.cwd && fs.existsSync(matchedDsh.cwd)) targetSession.cwd = matchedDsh.cwd;
         targetSession.title = matchedDsh.title || targetSession.title;
+        targetSession._dshHistoryFingerprint = '';
+        targetSession._dshSyncedCursor = -1;
+        targetSession._dshLoadedConvId = '';
+        ensureLatestHistoryLoaded(targetSession);
         persistSessions();
       }
     }
@@ -4613,6 +4827,10 @@ function createAntigravityAdapter(options) {
     const projects = getProjects();
     const proj = projects.find((x) => x.id === roleId) || resolveFederatedRoleEntry(roleId);
     if (!proj) return false;
+    for (const timer of dshSsePollers.values()) {
+      clearInterval(timer);
+    }
+    dshSsePollers.clear();
     for (const s of sessions.values()) {
       if (s.projectId === roleId) return true;
     }
@@ -5127,6 +5345,10 @@ function createAntigravityAdapter(options) {
 
   const heartbeatTimer = setInterval(() => {
     const now = Date.now();
+    for (const timer of dshSsePollers.values()) {
+      clearInterval(timer);
+    }
+    dshSsePollers.clear();
     for (const s of sessions.values()) {
       for (const client of s.sseClients) {
         try {
@@ -5153,6 +5375,10 @@ function createAntigravityAdapter(options) {
   function isRoleSessionBusy(roleId) {
     const cleanRole = String(roleId || '').trim().toLowerCase();
     if (!cleanRole) return false;
+    for (const timer of dshSsePollers.values()) {
+      clearInterval(timer);
+    }
+    dshSsePollers.clear();
     for (const s of sessions.values()) {
       if (!s || s.status !== 'running') continue;
       if (String(s.projectId || '').trim().toLowerCase() === cleanRole) return true;
@@ -5251,6 +5477,10 @@ function createAntigravityAdapter(options) {
 
   function getReloadBusyInfo() {
     const runningSessionIds = [];
+    for (const timer of dshSsePollers.values()) {
+      clearInterval(timer);
+    }
+    dshSsePollers.clear();
     for (const s of sessions.values()) {
       if (s && s.status === 'running') {
         runningSessionIds.push(s.id);
@@ -5755,7 +5985,11 @@ function createAntigravityAdapter(options) {
         const projects = getProjects().filter((x) => x.id.toLowerCase() !== 'opengameprj');
         const map = projects.map((proj) => {
           let activeSess = null;
-          for (const s of sessions.values()) {
+          for (const timer of dshSsePollers.values()) {
+      clearInterval(timer);
+    }
+    dshSsePollers.clear();
+    for (const s of sessions.values()) {
             if (s.projectId === proj.id && (!activeSess || s.updatedAt > activeSess.updatedAt)) activeSess = s;
           }
           const matched = findBestConversationForProject(proj.id, desktopConvs, cliConvs);
@@ -6274,7 +6508,11 @@ function createAntigravityAdapter(options) {
         const includeInternal = u.searchParams.get('includeInternal') === '1' || u.searchParams.get('includeInternal') === 'true';
         const desktopConversations = listDesktopConversations({ includeInternal });
         const importedIds = new Set();
-        for (const s of sessions.values()) {
+        for (const timer of dshSsePollers.values()) {
+      clearInterval(timer);
+    }
+    dshSsePollers.clear();
+    for (const s of sessions.values()) {
           if (s && s.conversationId) importedIds.add(s.conversationId);
         }
         try {
@@ -6294,6 +6532,7 @@ function createAntigravityAdapter(options) {
 
       if (p === '/ag/api/conversations' && req.method === 'GET') {
         res.__tag = 'ag-api';
+        await refreshDshLiveStatusMap(false);
         const includeInternal = u.searchParams.get('includeInternal') === '1' || u.searchParams.get('includeInternal') === 'true';
         const includeDesktop = u.searchParams.get('includeDesktop') !== '0' && u.searchParams.get('includeDesktop') !== 'false';
         const metaMap = readCliMetadataCache();
@@ -6602,6 +6841,9 @@ function createAntigravityAdapter(options) {
         if (!action && req.method === 'GET') {
           res.__tag = 'ag-api';
           ensureLatestHistoryLoaded(s);
+          if (s.engine === 'dsh' && !s.proc) {
+            await syncDshSessionFromWebRpc(s, { broadcast: false });
+          }
           const rawLimit = u.searchParams.get('limit');
           const compactTools = u.searchParams.get('compactTools') === '1' || u.searchParams.get('compactTools') === 'true';
           const withOutline = u.searchParams.get('withOutline') === '1' || u.searchParams.get('withOutline') === 'true';
@@ -6667,6 +6909,7 @@ function createAntigravityAdapter(options) {
           const shouldHide = u.searchParams.get('hide') === '1' || u.searchParams.get('hide') === 'true';
           const convIdToHide = shouldHide && s.conversationId ? s.conversationId : '';
           s._userCanceled = true;
+          stopDshSsePoller(s.id);
           cancelPendingAutoRetry(s, true);
           releaseProcess(s, false);
           for (const client of s.sseClients) {
@@ -6697,6 +6940,9 @@ function createAntigravityAdapter(options) {
           res.write('retry: 3000\n\n');
           if (!skipSnapshot) {
             ensureLatestHistoryLoaded(s);
+            if (s.engine === 'dsh' && !s.proc) {
+              await syncDshSessionFromWebRpc(s, { broadcast: false });
+            }
             const rawLimit = u.searchParams.get('limit');
             const snapPayload = u.searchParams.get('full') === '1'
               ? serializeSession(s, { compactTools })
@@ -6704,8 +6950,15 @@ function createAntigravityAdapter(options) {
             res.write('event: snapshot\ndata: ' + JSON.stringify(snapPayload) + '\n\n');
           }
           s.sseClients.add(res);
+          if (s.engine === 'dsh') {
+            ensureDshSsePoller(s);
+            if (skipSnapshot && !s.proc) {
+              syncDshSessionFromWebRpc(s, { broadcast: true }).catch(() => {});
+            }
+          }
           req.on('close', () => {
             s.sseClients.delete(res);
+            if (s.sseClients.size === 0) stopDshSsePoller(s.id);
           });
           return true;
         }
@@ -6830,6 +7083,9 @@ function createAntigravityAdapter(options) {
           }
           const canceledRetry = cancelPendingAutoRetry(s, true);
           releaseProcess(s, true);
+          if (s.engine === 'dsh' && !s.proc && s.conversationId && shouldUseDshWebRpc()) {
+            dshWebClient.cancelSession(s.conversationId).catch(() => {});
+          }
           s.status = 'idle';
           let canceledMsg = null;
           if (s.currentAssistantMsg) {
@@ -7110,6 +7366,10 @@ function createAntigravityAdapter(options) {
     clearInterval(heartbeatTimer);
     if (reloadTimer) clearInterval(reloadTimer);
     if (reloadSettleTimer) clearTimeout(reloadSettleTimer);
+    for (const timer of dshSsePollers.values()) {
+      clearInterval(timer);
+    }
+    dshSsePollers.clear();
     for (const s of sessions.values()) {
       cancelPendingAutoRetry(s, true);
       releaseProcess(s, false);

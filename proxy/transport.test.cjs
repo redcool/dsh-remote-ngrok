@@ -1860,3 +1860,201 @@ test('universal message fold (user/assistant/error-only/system) & archived DSH s
   // 确保严格 ES5 兼容（语法可被 Function 解析）
   assert.doesNotThrow(() => new Function(clientSrc));
 });
+
+test('DSH Web -> Web AG live bidirectional sync: external running status, session history pull, SSE push & remote cancel', async () => {
+  const os = require('os');
+  const http = require('http');
+  const ag = require('./antigravity');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-live-sync-'));
+  const cartDir = path.join(tmpDir, 'FeiTuCart');
+  const inboxDir = path.join(cartDir, 'SimpleFileBrain', 'Agent_Inbox');
+  const dshHome = path.join(tmpDir, 'dsh_home');
+  fs.mkdirSync(inboxDir, { recursive: true });
+  fs.mkdirSync(path.join(dshHome, 'storages'), { recursive: true });
+  fs.writeFileSync(path.join(inboxDir, 'README.md'), [
+    '| Role ID | 角色 | 平台 | 收件箱 |',
+    '|---|---|---|---|',
+    '| Dev_FeiTuCart | 主程 | DSH | inbox-Dev_FeiTuCart.md |',
+  ].join('\n'), 'utf8');
+
+  const VALID_TOKEN = 'sync-tok-456';
+  const VALID_COOKIE = 'dsh-auth-sync=v1.ok.sig';
+  const DEV_SID = 'session-live-dev-999';
+  fs.writeFileSync(path.join(dshHome, 'storages', 'workspace.json'), JSON.stringify({
+    tables: { workspaces: { ws_cart: { path: cartDir, title: 'FeiTuCart', sessionIds: [DEV_SID] } } },
+  }), 'utf8');
+
+  // 模拟外部人类直接在 DSH Web 里开工的实时状态
+  let extRunning = true;
+  let extCursor = 2;
+  let extCanceled = false;
+  let extEvents = [
+    { event: { seq: 1, time: 1797590001000, type: 'user/message', data: { content: [{ type: 'text', text: '在 DSH 里直接发出的测试任务' }] } } },
+    { event: { seq: 2, time: 1797590002000, type: 'assistant/message', data: { turn: 1, message: { role: 'assistant', content: [{ type: 'tool-call', id: 'tc_ext', name: 'read_file', arguments: { path: 'README.md' } }] } } } },
+  ];
+
+  const mockDshServer = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'GET' && u.pathname === '/') {
+      res.writeHead(303, { location: './', 'set-cookie': VALID_COOKIE + '; Path=/' });
+      res.end();
+      return;
+    }
+    if (req.method === 'POST' && u.pathname.startsWith('/api/')) {
+      let raw = '';
+      req.on('data', (c) => { raw += c; });
+      req.on('end', () => {
+        const body = JSON.parse(raw);
+        const replyOk = (value) => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ type: 'server-response', rpcId: body.rpcId, result: { ok: true, value } }));
+        };
+        if (body.method === 'session/list') {
+          return replyOk({
+            items: [{
+              sessionId: DEV_SID,
+              running: extRunning,
+              blank: false,
+              updatedAt: 1797590005000,
+              cwd: cartDir,
+              projections: { kind: 'sequenced', asOfSeq: extCursor, values: { title: 'Dev_FeiTuCart' } },
+            }],
+          });
+        }
+        if (body.method === 'session/state') {
+          return replyOk({ cursor: extCursor, active: true, running: extRunning, queue: [], pendingInput: [] });
+        }
+        if (body.method === 'session/events') {
+          return replyOk({ cursor: extCursor, records: extEvents, hasMore: false });
+        }
+        if (body.method === 'session/cancel') {
+          extCanceled = true;
+          extRunning = false;
+          return replyOk({ accepted: true });
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => mockDshServer.listen(0, '127.0.0.1', r));
+  const dshTarget = 'http://127.0.0.1:' + mockDshServer.address().port;
+
+  const cfgFile = path.join(tmpDir, 'cfg.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      default_cwd: tmpDir,
+      workspaces: [{ id: 'Root', name: 'Root', cwd: tmpDir }],
+      projects: [],
+    },
+  }), 'utf8');
+
+  const adapter = ag.createAntigravityAdapter({
+    cliDataDir: path.join(tmpDir, 'cli'),
+    desktopDataDir: path.join(tmpDir, 'desk'),
+    configFile: cfgFile,
+    sessionsFile: path.join(tmpDir, 'ag_sessions.json'),
+    dshHome,
+    dshTarget,
+    dshToken: VALID_TOKEN,
+    dshLiveStatusTtlMs: 300,
+    dshSsePollIntervalMs: 400,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    deferAutoDriverFirstTick: true,
+    disableIdleInboxWatcher: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+    log: () => {},
+  });
+
+  const devSess = adapter._internal.createSession({
+    projectId: 'Dev_FeiTuCart',
+    cwd: cartDir,
+    conversationId: DEV_SID,
+    engine: 'dsh',
+    source: 'dsh',
+    title: 'Dev_FeiTuCart',
+  });
+
+  const agServer = http.createServer((req, res) => adapter.handleRequest(req, res, { log: () => {} }));
+  await new Promise((r) => agServer.listen(0, '127.0.0.1', r));
+  const agPort = agServer.address().port;
+  const reqJson = (method, urlPath, body) => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: agPort, path: urlPath, method, headers: body ? { 'Content-Type': 'application/json' } : {} }, (res) => {
+      let data = '';
+      res.on('data', (c) => { data += c; });
+      res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(data) }));
+    });
+    req.on('error', reject);
+    if (body) req.write(JSON.stringify(body));
+    req.end();
+  });
+
+  try {
+    // 1) /ag/api/conversations 实时同步 DSH 外部 running 状态到侧边栏角色节点
+    const convs = await reqJson('GET', '/ag/api/conversations?includeDesktop=0');
+    const cartSub = convs.json.studios[0].subprojects.find((sp) => sp.id === 'FeiTuCart');
+    const devRole = cartSub.roles.find((r) => r.id === 'Dev_FeiTuCart');
+    assert.equal(devRole.isRunning, true);
+
+    // 2) GET /ag/api/sessions/:id 实时拉取 DSH Web 正在执行中的消息与工具调用
+    const snap1 = await reqJson('GET', '/ag/api/sessions/' + devSess.id);
+    assert.equal(snap1.json.session.status, 'running');
+    assert.equal(snap1.json.session.messages.length, 2);
+    assert.equal(snap1.json.session.messages[0].text, '在 DSH 里直接发出的测试任务');
+    assert.equal(snap1.json.session.messages[1].status, 'RUNNING');
+    assert.equal(snap1.json.session.messages[1].tools[0].name, 'read_file');
+
+    // 3) 打开 SSE 连接后，DSH 外部推进并收口 -> Web AG 通过 SSE 自动收到最新 snapshot 与 DONE 回复
+    const sseEvents = [];
+    const sseReq = http.get({ host: '127.0.0.1', port: agPort, path: '/ag/api/sessions/' + devSess.id + '/events?skipSnapshot=1' }, (res) => {
+      let buf = '';
+      res.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) >= 0) {
+          const block = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const evMatch = /^event:\s*(\S+)/m.exec(block);
+          const dataMatch = /^data:\s*(.+)$/m.exec(block);
+          if (evMatch && dataMatch) {
+            try { sseEvents.push({ event: evMatch[1], data: JSON.parse(dataMatch[1]) }); } catch (e) {}
+          }
+        }
+      });
+    });
+
+    await new Promise((r) => setTimeout(r, 150));
+    extRunning = false;
+    extCursor = 5;
+    extEvents = extEvents.concat([
+      { event: { seq: 3, time: 1797590003000, type: 'tool/result', data: { message: { toolCallId: 'tc_ext', content: [{ type: 'text', text: '# README' }] } } } },
+      { event: { seq: 4, time: 1797590004000, type: 'assistant/message', data: { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'DSH 外部执行已完成！' }] } } } },
+      { event: { seq: 5, time: 1797590005000, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } },
+    ]);
+
+    await new Promise((r) => setTimeout(r, 650));
+    sseReq.destroy();
+
+    const snapPush = sseEvents.find((e) => e.event === 'snapshot' && e.data && e.data.status === 'idle');
+    assert.ok(snapPush, 'SSE 应主动推送外部 DSH 收口后的 snapshot');
+    assert.ok(snapPush.data.messages.some((m) => m.role === 'assistant' && m.text.includes('DSH 外部执行已完成')));
+
+    // 4) 从 Web AG 点取消也能透传到 DSH Web session/cancel
+    const cancelRes = await reqJson('POST', '/ag/api/sessions/' + devSess.id + '/cancel', {});
+    assert.equal(cancelRes.status, 200);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(extCanceled, true);
+  } finally {
+    agServer.close();
+    mockDshServer.close();
+    adapter.shutdown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

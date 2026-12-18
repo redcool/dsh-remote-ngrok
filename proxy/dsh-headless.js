@@ -17,6 +17,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const zlib = require('zlib');
+const dshWebClientMod = require('./dsh-web-client');
 
 const DSH_SESSION_ID_RE = /^session-[a-zA-Z0-9_-]{6,80}$/;
 const ZSTD_MAGIC = Buffer.from([0x28, 0xB5, 0x2F, 0xFD]);
@@ -372,55 +373,54 @@ function extractDshContentText(content) {
   return parts.join('\n').trim();
 }
 
-function loadDshSessionHistory(opts, sessionId, maxMessages) {
+function getDshSessionFingerprint(opts, sessionId) {
   const sid = String(sessionId || '').trim();
-  if (!sid || !DSH_SESSION_ID_RE.test(sid)) return [];
+  if (!sid || !DSH_SESSION_ID_RE.test(sid)) return '';
   const list = listDshDiskSessions(opts);
   const found = list.find((x) => x && x.id === sid);
-  if (!found || !found.filePath) return [];
+  if (!found || !found.filePath) return '';
+  try {
+    const st = fs.statSync(found.filePath);
+    return sid + ':' + Math.floor(st.mtimeMs) + ':' + st.size;
+  } catch (e) {
+    return sid + ':' + (found.modifiedMs || 0);
+  }
+}
+
+function loadDshSessionHistoryRich(opts, sessionId, maxMessages) {
+  const sid = String(sessionId || '').trim();
+  if (!sid || !DSH_SESSION_ID_RE.test(sid)) return { messages: [], fingerprint: '', modifiedMs: 0 };
+  const list = listDshDiskSessions(opts);
+  const found = list.find((x) => x && x.id === sid);
+  if (!found || !found.filePath) return { messages: [], fingerprint: '', modifiedMs: 0 };
+  let fp = sid + ':' + (found.modifiedMs || 0);
+  let modMs = found.modifiedMs || 0;
+  try {
+    const st = fs.statSync(found.filePath);
+    modMs = Math.floor(st.mtimeMs);
+    fp = sid + ':' + modMs + ':' + st.size;
+  } catch (e) {}
   const txt = readDshSessionFileText(found.filePath);
-  if (!txt) return [];
-  const limit = Math.max(10, Math.min(200, Number(maxMessages) || 80));
-  const msgs = [];
+  if (!txt) return { messages: [], fingerprint: fp, modifiedMs: modMs };
+  const events = [];
   const lines = txt.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const ln = lines[i].trim();
     if (!ln) continue;
-    let o;
-    try { o = JSON.parse(ln); } catch (e) { continue; }
-    if (!o || typeof o !== 'object') continue;
-    const ts = Number(o.time) || Date.now();
-    if (o.type === 'user/message') {
-      const content = o.data && (o.data.content || (o.data.message && o.data.message.content));
-      const text = extractDshContentText(content);
-      if (text) {
-        msgs.push({
-          id: 'dsh_u_' + (o.seq || i),
-          role: 'user',
-          text,
-          ts,
-        });
-      }
-    } else if (o.type === 'assistant/message') {
-      const content = o.data && (o.data.content || (o.data.message && o.data.message.content));
-      const text = extractDshContentText(content);
-      if (text) {
-        msgs.push({
-          id: 'dsh_a_' + (o.seq || i),
-          role: 'assistant',
-          text,
-          tools: [],
-          subagents: [],
-          status: 'DONE',
-          error: '',
-          durationSeconds: 0,
-          usage: null,
-          ts,
-        });
-      }
-    }
+    try {
+      const o = JSON.parse(ln);
+      if (o && typeof o === 'object') events.push(o);
+    } catch (e) {}
   }
-  return msgs.length > limit ? msgs.slice(-limit) : msgs;
+  const messages = dshWebClientMod.convertDshEventsToAgMessages(events, {
+    running: false,
+    maxMessages: Math.max(10, Math.min(200, Number(maxMessages) || 80)),
+  });
+  return { messages, fingerprint: fp, modifiedMs: modMs };
+}
+
+function loadDshSessionHistory(opts, sessionId, maxMessages) {
+  return loadDshSessionHistoryRich(opts, sessionId, maxMessages).messages;
 }
 
 function resolveNodeBinJsFromWrapper(wrapperPath) {
@@ -673,6 +673,8 @@ module.exports = {
   loadDshWorkspaceSessionIdSet,
   listDshDiskSessions,
   matchDshSessionForRole,
+  getDshSessionFingerprint,
+  loadDshSessionHistoryRich,
   loadDshSessionHistory,
   resolveDshLaunchSpec,
   buildDshHeadlessArgs,
