@@ -48,6 +48,7 @@
       editMode: false,
       mdPreview: false,
       readerMode: false,
+      csvTableMode: true,
       readerFontSize: 15.5,
       dirty: false,
       highlightLine: 0,
@@ -5065,6 +5066,7 @@
       }
       if (window.innerWidth < 1200) pushOverlayHistory('files');
     } else {
+      stopActiveMediaPlayback();
       if (state.files.openedFrom === 'chat' && elFileEditorView && elFileEditorView.className.indexOf('open') >= 0) {
         showFileTreeView();
       }
@@ -5542,7 +5544,11 @@
     if (e.isDir) return state.files.expanded[e.relPath] ? '📂' : '📁';
     var ext = e.ext || '';
     if (ext === '.md' || ext === '.txt') return '📝';
-    if (ext === '.png' || ext === '.jpg' || ext === '.jpeg' || ext === '.webp' || ext === '.svg' || ext === '.gif') return '🖼';
+    if (ext === '.mp4' || ext === '.m4v' || ext === '.webm' || ext === '.mov' || ext === '.ogv') return '🎬';
+    if (ext === '.mp3' || ext === '.wav' || ext === '.ogg' || ext === '.m4a' || ext === '.aac' || ext === '.flac' || ext === '.opus' || ext === '.weba') return '🎵';
+    if (ext === '.png' || ext === '.jpg' || ext === '.jpeg' || ext === '.webp' || ext === '.svg' || ext === '.gif' || ext === '.bmp' || ext === '.ico' || ext === '.avif') return '🖼';
+    if (ext === '.pdf') return '📕';
+    if (ext === '.csv' || ext === '.tsv') return '📊';
     if (ext === '.json' || ext === '.yaml' || ext === '.yml' || ext === '.toml') return '⚙';
     return '📄';
   }
@@ -5774,11 +5780,111 @@
     return out.join(eol);
   }
 
+  function isCsvTableFile(f) {
+    if (!f) return false;
+    var ext = String(f.ext || '').toLowerCase();
+    return (f.kind === 'text' || f.kind === 'too_large') && (ext === '.csv' || ext === '.tsv');
+  }
+
+  function parseCsvRows(text, delim, maxRows) {
+    var rows = [];
+    var row = [];
+    var cell = '';
+    var inQuotes = false;
+    var src = String(text || '');
+    var lim = maxRows || 500;
+    for (var i = 0; i < src.length; i++) {
+      var ch = src.charAt(i);
+      if (inQuotes) {
+        if (ch === '"') {
+          if (i + 1 < src.length && src.charAt(i + 1) === '"') {
+            cell += '"';
+            i += 1;
+          } else {
+            inQuotes = false;
+          }
+        } else {
+          cell += ch;
+        }
+      } else {
+        if (ch === '"' && !cell) {
+          inQuotes = true;
+        } else if (ch === delim) {
+          row.push(cell);
+          cell = '';
+        } else if (ch === '\r') {
+          if (i + 1 < src.length && src.charAt(i + 1) === '\n') i += 1;
+          row.push(cell);
+          rows.push(row);
+          row = [];
+          cell = '';
+          if (rows.length >= lim) return { rows: rows, truncated: i < src.length - 1 };
+        } else if (ch === '\n') {
+          row.push(cell);
+          rows.push(row);
+          row = [];
+          cell = '';
+          if (rows.length >= lim) return { rows: rows, truncated: i < src.length - 1 };
+        } else {
+          cell += ch;
+        }
+      }
+    }
+    if (cell.length > 0 || row.length > 0) {
+      row.push(cell);
+      rows.push(row);
+    }
+    return { rows: rows, truncated: false };
+  }
+
+  function renderCsvTableHtml(f) {
+    var delim = String(f.ext || '').toLowerCase() === '.tsv' ? '\t' : ',';
+    var parsed = parseCsvRows(f.content || '', delim, 500);
+    var rows = parsed.rows || [];
+    if (!rows.length) return '<div class="item-sub" style="padding:16px;text-align:center">空表格文件</div>';
+    var colCnt = 0;
+    for (var ci = 0; ci < rows.length; ci++) {
+      if (rows[ci].length > colCnt) colCnt = rows[ci].length;
+    }
+    var headRow = rows[0] || [];
+    var html = '';
+    if (parsed.truncated) {
+      html += '<div class="perm-fix" style="margin-bottom:8px">表格行数较多，当前预览前 500 行（可切「源码」查看全文）</div>';
+    }
+    html += '<div class="file-csv-wrap"><table class="file-csv-tbl"><thead><tr><th class="file-csv-rn">#</th>';
+    for (var h = 0; h < colCnt; h++) {
+      html += '<th>' + escHtml(headRow[h] !== undefined ? headRow[h] : ('列' + (h + 1))) + '</th>';
+    }
+    html += '</tr></thead><tbody>';
+    for (var r = 1; r < rows.length; r++) {
+      html += '<tr><td class="file-csv-rn">' + r + '</td>';
+      for (var c = 0; c < colCnt; c++) {
+        html += '<td>' + escHtml(rows[r][c] !== undefined ? rows[r][c] : '') + '</td>';
+      }
+      html += '</tr>';
+    }
+    html += '</tbody></table></div>';
+    return html;
+  }
+
+  function stopActiveMediaPlayback() {
+    if (!elFileBody) return;
+    var els = elFileBody.querySelectorAll('video, audio');
+    for (var i = 0; i < els.length; i++) {
+      try {
+        els[i].pause();
+        els[i].removeAttribute('src');
+        els[i].load();
+      } catch (e) {}
+    }
+  }
+
   function getFileViewMode(f) {
     if (!f) return 'other';
     if (state.files.editMode) return 'edit';
-    if (f.kind === 'image' || f.kind === 'binary') return 'other';
+    if (f.kind === 'image' || f.kind === 'video' || f.kind === 'audio' || f.kind === 'pdf' || f.kind === 'binary') return 'other';
     if (f.isMarkdown && state.files.mdPreview && !state.files.highlightLine) return 'md';
+    if (isCsvTableFile(f) && state.files.csvTableMode && !state.files.highlightLine) return 'csv';
     if (isProseTextFile(f) && state.files.readerMode && !state.files.highlightLine) return 'reader';
     return 'code';
   }
@@ -6571,6 +6677,7 @@
   }
 
   function showFileTreeView() {
+    stopActiveMediaPlayback();
     saveFileScrollPos(state.files.currentFile, true);
     state.files.editingParaIdx = -1;
     state.files.selectedParaIdx = -1;
@@ -6652,6 +6759,9 @@
     if (f.isMarkdown && !state.files.editMode && !state.files.diffMode) {
       elBtnFileMdToggle.style.display = 'inline-flex';
       elBtnFileMdToggle.textContent = state.files.mdPreview ? '看源码' : '渲染预览';
+    } else if (isCsvTableFile(f) && !state.files.editMode && !state.files.diffMode) {
+      elBtnFileMdToggle.style.display = 'inline-flex';
+      elBtnFileMdToggle.textContent = state.files.csvTableMode ? '看源码' : '表格视图';
     } else if (isProse && !state.files.editMode && !state.files.diffMode) {
       elBtnFileMdToggle.style.display = 'inline-flex';
       elBtnFileMdToggle.textContent = state.files.readerMode ? '源码' : '阅读';
@@ -6659,6 +6769,7 @@
       elBtnFileMdToggle.style.display = 'none';
     }
     updateFilePreviewGitControls();
+    stopActiveMediaPlayback();
 
     if (state.files.diffMode && !state.files.editMode && isTextLike) {
       openFileSearch(false);
@@ -6693,14 +6804,107 @@
     if (f.kind === 'image' && !state.files.editMode) {
       openFileSearch(false);
       clearFileRail();
-      elFileBody.innerHTML = '<div style="text-align:center"><img class="file-img" src="' + escHtml(f.rawUrl) + '" alt="' + escHtml(f.name) + '"></div>';
+      var imgDl = f.rawUrl ? (f.rawUrl + '&download=1') : '';
+      elFileBody.innerHTML =
+        '<div style="text-align:center">' +
+          '<img class="file-img" draggable="false" src="' + escHtml(f.rawUrl) + '" alt="' + escHtml(f.name) + '">' +
+          '<div class="item-sub" style="margin-top:8px;display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap">' +
+            '<span>拖拽可平移浏览 · 点击图片全屏缩放 · ' + escHtml(formatBytesShort(f.size)) + '</span>' +
+            (imgDl ? ('<a class="btn sm" href="' + escHtml(imgDl) + '" download="' + escHtml(f.name) + '" style="text-decoration:none">⬇ 下载原图</a>') : '') +
+          '</div>' +
+        '</div>';
+      updateFileCurMeta();
+      return;
+    }
+    if (f.kind === 'video' && !state.files.editMode) {
+      openFileSearch(false);
+      clearFileRail();
+      var vidDl = f.rawUrl ? (f.rawUrl + '&download=1') : '';
+      elFileBody.innerHTML =
+        '<div class="file-media-card">' +
+          '<video class="file-video" id="activePreviewMedia" controls playsinline webkit-playsinline preload="metadata" src="' + escHtml(f.rawUrl) + '"></video>' +
+          '<div class="file-media-bar">' +
+            '<span class="file-speed-grp">' +
+              '<button class="file-speed-btn" type="button" data-media-rate="0.75">0.75×</button>' +
+              '<button class="file-speed-btn active" type="button" data-media-rate="1">1×</button>' +
+              '<button class="file-speed-btn" type="button" data-media-rate="1.25">1.25×</button>' +
+              '<button class="file-speed-btn" type="button" data-media-rate="1.5">1.5×</button>' +
+              '<button class="file-speed-btn" type="button" data-media-rate="2">2×</button>' +
+              '<button class="file-speed-btn" type="button" data-media-loop="1">循环:关</button>' +
+            '</span>' +
+            '<span class="file-speed-grp">' +
+              '<span class="item-sub">' + escHtml((f.ext || '').toUpperCase().replace(/^\./, '') + ' · ' + formatBytesShort(f.size)) + '</span>' +
+              (vidDl ? ('<a class="btn sm" href="' + escHtml(vidDl) + '" download="' + escHtml(f.name) + '" style="text-decoration:none">⬇ 下载</a>') : '') +
+            '</span>' +
+          '</div>' +
+        '</div>';
+      updateFileCurMeta();
+      return;
+    }
+    if (f.kind === 'audio' && !state.files.editMode) {
+      openFileSearch(false);
+      clearFileRail();
+      var audDl = f.rawUrl ? (f.rawUrl + '&download=1') : '';
+      elFileBody.innerHTML =
+        '<div class="file-media-card">' +
+          '<div class="file-media-head">' +
+            '<div class="file-media-ico">🎵</div>' +
+            '<div class="file-media-meta">' +
+              '<div class="file-media-name">' + escHtml(f.name) + '</div>' +
+              '<div class="file-media-sub">' + escHtml((f.ext || '').toUpperCase().replace(/^\./, '') + ' 音频 · ' + formatBytesShort(f.size)) + '</div>' +
+            '</div>' +
+          '</div>' +
+          '<audio class="file-audio" id="activePreviewMedia" controls preload="metadata" src="' + escHtml(f.rawUrl) + '"></audio>' +
+          '<div class="file-media-bar">' +
+            '<span class="file-speed-grp">' +
+              '<button class="file-speed-btn" type="button" data-media-rate="0.75">0.75×</button>' +
+              '<button class="file-speed-btn active" type="button" data-media-rate="1">1×</button>' +
+              '<button class="file-speed-btn" type="button" data-media-rate="1.25">1.25×</button>' +
+              '<button class="file-speed-btn" type="button" data-media-rate="1.5">1.5×</button>' +
+              '<button class="file-speed-btn" type="button" data-media-rate="2">2×</button>' +
+              '<button class="file-speed-btn" type="button" data-media-loop="1">循环:关</button>' +
+            '</span>' +
+            (audDl ? ('<a class="btn sm" href="' + escHtml(audDl) + '" download="' + escHtml(f.name) + '" style="text-decoration:none">⬇ 下载音频</a>') : '') +
+          '</div>' +
+        '</div>';
+      updateFileCurMeta();
+      return;
+    }
+    if (f.kind === 'pdf' && !state.files.editMode) {
+      openFileSearch(false);
+      clearFileRail();
+      var pdfDl = f.rawUrl ? (f.rawUrl + '&download=1') : '';
+      elFileBody.innerHTML =
+        '<div class="file-pdf-wrap">' +
+          '<div class="file-media-bar">' +
+            '<span class="item-sub">📕 PDF 文档 · ' + escHtml(formatBytesShort(f.size)) + '（移动端若仅显示首页，可点右侧新窗口查看）</span>' +
+            '<span class="file-speed-grp">' +
+              '<a class="btn sm" href="' + escHtml(f.rawUrl) + '" target="_blank" rel="noopener" style="text-decoration:none">↗ 新窗口</a>' +
+              (pdfDl ? ('<a class="btn sm" href="' + escHtml(pdfDl) + '" download="' + escHtml(f.name) + '" style="text-decoration:none">⬇ 下载</a>') : '') +
+            '</span>' +
+          '</div>' +
+          '<iframe class="file-pdf-frame" src="' + escHtml(f.rawUrl) + '" title="' + escHtml(f.name) + '"></iframe>' +
+        '</div>';
       updateFileCurMeta();
       return;
     }
     if (f.kind === 'binary') {
       openFileSearch(false);
       clearFileRail();
-      elFileBody.innerHTML = '<div class="item-sub" style="padding:16px">二进制文件（' + escHtml(formatBytesShort(f.size)) + '），不支持文本编辑。</div>';
+      var binDl = f.rawUrl ? (f.rawUrl + '&download=1') : '';
+      elFileBody.innerHTML =
+        '<div class="file-media-card">' +
+          '<div class="file-media-head">' +
+            '<div class="file-media-ico">📦</div>' +
+            '<div class="file-media-meta">' +
+              '<div class="file-media-name">' + escHtml(f.name) + '</div>' +
+              '<div class="file-media-sub">二进制文件（' + escHtml((f.ext || '未知格式') + ' · ' + formatBytesShort(f.size)) + '），暂不支持内置预览</div>' +
+            '</div>' +
+          '</div>' +
+          '<div class="file-media-bar">' +
+            (binDl ? ('<a class="btn sm primary" href="' + escHtml(binDl) + '" download="' + escHtml(f.name) + '" style="text-decoration:none">⬇ 下载原文件</a>') : '') +
+          '</div>' +
+        '</div>';
       updateFileCurMeta();
       return;
     }
@@ -6735,6 +6939,8 @@
 
     if (viewMode === 'md') {
       elFileBody.innerHTML = bannerHtml + '<div class="md">' + renderMd(f.content || '') + '</div>';
+    } else if (viewMode === 'csv') {
+      elFileBody.innerHTML = bannerHtml + renderCsvTableHtml(f);
     } else if (viewMode === 'reader') {
       elFileBody.innerHTML = bannerHtml + renderReaderParagraphs(f);
     } else {
@@ -7795,6 +8001,8 @@
     state.files.editingParaIdx = -1;
     if (f.isMarkdown) {
       state.files.mdPreview = !state.files.mdPreview;
+    } else if (isCsvTableFile(f)) {
+      state.files.csvTableMode = !state.files.csvTableMode;
     } else if (isProseTextFile(f)) {
       state.files.readerMode = !state.files.readerMode;
     }
@@ -8329,12 +8537,60 @@
       }
     }
   });
-  // ===== 2. 图片全屏灯箱放大预览 =====
-  var lightboxState = { open: false, scale: 1, src: '' };
+  // ===== 2. 图片全屏灯箱放大与拖拽平移预览 =====
+  var lightboxState = {
+    open: false,
+    scale: 1,
+    tx: 0,
+    ty: 0,
+    src: '',
+    dragging: false,
+    moved: false,
+    startX: 0,
+    startY: 0,
+    startTx: 0,
+    startTy: 0,
+    pinchDist: 0,
+    pinchScale: 1
+  };
   var elImgLightboxMask = null;
+  var elImgLightboxStage = null;
   var elImgLightboxImg = null;
   var elImgLightboxTitle = null;
   var elImgLightboxPct = null;
+
+  function clampLightboxPan(tx, ty, scale) {
+    if (scale <= 1.01) return { tx: 0, ty: 0 };
+    var stageW = elImgLightboxStage ? elImgLightboxStage.clientWidth : window.innerWidth;
+    var stageH = elImgLightboxStage ? elImgLightboxStage.clientHeight : window.innerHeight;
+    var imgW = elImgLightboxImg ? (elImgLightboxImg.offsetWidth || stageW * 0.8) : stageW * 0.8;
+    var imgH = elImgLightboxImg ? (elImgLightboxImg.offsetHeight || stageH * 0.8) : stageH * 0.8;
+    var maxX = Math.max(80, Math.round((imgW * scale - stageW) / 2 + 80));
+    var maxY = Math.max(80, Math.round((imgH * scale - stageH) / 2 + 80));
+    return {
+      tx: Math.max(-maxX, Math.min(maxX, tx)),
+      ty: Math.max(-maxY, Math.min(maxY, ty))
+    };
+  }
+
+  function applyLightboxTransform() {
+    var s = lightboxState.scale;
+    var clamped = clampLightboxPan(lightboxState.tx, lightboxState.ty, s);
+    lightboxState.tx = clamped.tx;
+    lightboxState.ty = clamped.ty;
+    if (elImgLightboxImg) {
+      var cls = 'img-lightbox-img';
+      if (s > 1.01) cls += ' zoomed';
+      if (lightboxState.dragging) cls += ' dragging';
+      elImgLightboxImg.className = cls;
+      if (Math.abs(s - 1) < 0.01 && Math.abs(lightboxState.tx) < 0.5 && Math.abs(lightboxState.ty) < 0.5) {
+        elImgLightboxImg.style.transform = '';
+      } else {
+        elImgLightboxImg.style.transform = 'translate3d(' + Math.round(lightboxState.tx) + 'px,' + Math.round(lightboxState.ty) + 'px,0) scale(' + s + ')';
+      }
+    }
+    if (elImgLightboxPct) elImgLightboxPct.textContent = Math.round(s * 100) + '%';
+  }
 
   function ensureImgLightbox() {
     if (elImgLightboxMask) return;
@@ -8347,15 +8603,16 @@
         '<span class="img-lightbox-title" id="imgLightboxTitle">图片预览</span>' +
         '<span class="img-lightbox-acts">' +
           '<button class="btn sm" id="btnLbZoomOut" type="button" title="缩小">−</button>' +
-          '<span id="imgLightboxPct" style="font-size:11.5px;color:#93c5fd;min-width:40px;text-align:center;font-family:ui-monospace,Menlo,monospace">100%</span>' +
+          '<button class="btn sm" id="imgLightboxPct" type="button" title="点击复位 100%" style="min-width:44px;color:#93c5fd;font-family:ui-monospace,Menlo,monospace">100%</button>' +
           '<button class="btn sm" id="btnLbZoomIn" type="button" title="放大">+</button>' +
           '<button class="btn sm" id="btnLbOpenRaw" type="button" title="新窗口打开原图">原图</button>' +
           '<button class="btn sm" id="btnLbClose" type="button" title="关闭">✕</button>' +
         '</span>' +
       '</div>' +
-      '<div class="img-lightbox-stage" id="imgLightboxStage"><img class="img-lightbox-img" id="imgLightboxImg" alt=""></div>';
+      '<div class="img-lightbox-stage" id="imgLightboxStage"><img class="img-lightbox-img" id="imgLightboxImg" draggable="false" alt=""></div>';
     document.body.appendChild(mask);
     elImgLightboxMask = mask;
+    elImgLightboxStage = document.getElementById('imgLightboxStage');
     elImgLightboxImg = document.getElementById('imgLightboxImg');
     elImgLightboxTitle = document.getElementById('imgLightboxTitle');
     elImgLightboxPct = document.getElementById('imgLightboxPct');
@@ -8363,34 +8620,129 @@
     document.getElementById('btnLbClose').addEventListener('click', function() { closeImgLightbox(false); });
     document.getElementById('btnLbZoomOut').addEventListener('click', function() { setLightboxScale(lightboxState.scale - 0.25); });
     document.getElementById('btnLbZoomIn').addEventListener('click', function() { setLightboxScale(lightboxState.scale + 0.25); });
+    elImgLightboxPct.addEventListener('click', function() {
+      lightboxState.tx = 0;
+      lightboxState.ty = 0;
+      setLightboxScale(1);
+    });
     document.getElementById('btnLbOpenRaw').addEventListener('click', function() {
       if (lightboxState.src) window.open(lightboxState.src, '_blank', 'noopener');
     });
-    document.getElementById('imgLightboxStage').addEventListener('click', function(ev) {
+
+    // PC 滚轮缩放
+    elImgLightboxStage.addEventListener('wheel', function(ev) {
+      if (!lightboxState.open) return;
+      ev.preventDefault();
+      var step = ev.deltaY < 0 ? 0.25 : -0.25;
+      setLightboxScale(lightboxState.scale + step);
+    }, { passive: false });
+
+    // PC 鼠标拖拽平移
+    elImgLightboxStage.addEventListener('mousedown', function(ev) {
+      if (ev.button !== 0) return;
+      if (ev.target !== elImgLightboxImg && ev.target !== elImgLightboxStage) return;
+      if (lightboxState.scale <= 1.01) return;
+      ev.preventDefault();
+      lightboxState.dragging = true;
+      lightboxState.moved = false;
+      lightboxState.startX = ev.clientX;
+      lightboxState.startY = ev.clientY;
+      lightboxState.startTx = lightboxState.tx;
+      lightboxState.startTy = lightboxState.ty;
+      applyLightboxTransform();
+    });
+    window.addEventListener('mousemove', function(ev) {
+      if (!lightboxState.open || !lightboxState.dragging) return;
+      var dx = ev.clientX - lightboxState.startX;
+      var dy = ev.clientY - lightboxState.startY;
+      if (Math.abs(dx) > 5 || Math.abs(dy) > 5) lightboxState.moved = true;
+      lightboxState.tx = lightboxState.startTx + dx;
+      lightboxState.ty = lightboxState.startTy + dy;
+      applyLightboxTransform();
+    });
+    window.addEventListener('mouseup', function() {
+      if (!lightboxState.dragging) return;
+      lightboxState.dragging = false;
+      applyLightboxTransform();
+    });
+
+    // 移动端单指拖拽平移 + 双指捏合缩放
+    elImgLightboxStage.addEventListener('touchstart', function(ev) {
+      if (!lightboxState.open) return;
+      var touches = ev.touches;
+      if (touches.length === 2) {
+        var dx2 = touches[0].clientX - touches[1].clientX;
+        var dy2 = touches[0].clientY - touches[1].clientY;
+        lightboxState.pinchDist = Math.sqrt(dx2 * dx2 + dy2 * dy2) || 1;
+        lightboxState.pinchScale = lightboxState.scale;
+        lightboxState.dragging = true;
+        lightboxState.moved = true;
+      } else if (touches.length === 1 && lightboxState.scale > 1.01) {
+        lightboxState.pinchDist = 0;
+        lightboxState.dragging = true;
+        lightboxState.moved = false;
+        lightboxState.startX = touches[0].clientX;
+        lightboxState.startY = touches[0].clientY;
+        lightboxState.startTx = lightboxState.tx;
+        lightboxState.startTy = lightboxState.ty;
+        applyLightboxTransform();
+      }
+    }, { passive: true });
+    elImgLightboxStage.addEventListener('touchmove', function(ev) {
+      if (!lightboxState.open || !lightboxState.dragging) return;
+      var touches = ev.touches;
+      if (touches.length === 2 && lightboxState.pinchDist > 0) {
+        ev.preventDefault();
+        var dx2 = touches[0].clientX - touches[1].clientX;
+        var dy2 = touches[0].clientY - touches[1].clientY;
+        var curDist = Math.sqrt(dx2 * dx2 + dy2 * dy2) || lightboxState.pinchDist;
+        var nextS = Math.max(0.5, Math.min(4, lightboxState.pinchScale * (curDist / lightboxState.pinchDist)));
+        lightboxState.scale = Math.round(nextS * 20) / 20;
+        applyLightboxTransform();
+      } else if (touches.length === 1 && lightboxState.pinchDist === 0) {
+        ev.preventDefault();
+        var dx = touches[0].clientX - lightboxState.startX;
+        var dy = touches[0].clientY - lightboxState.startY;
+        if (Math.abs(dx) > 5 || Math.abs(dy) > 5) lightboxState.moved = true;
+        lightboxState.tx = lightboxState.startTx + dx;
+        lightboxState.ty = lightboxState.startTy + dy;
+        applyLightboxTransform();
+      }
+    }, { passive: false });
+    elImgLightboxStage.addEventListener('touchend', function(ev) {
+      if (!lightboxState.dragging) return;
+      if (!ev.touches || ev.touches.length === 0) {
+        lightboxState.dragging = false;
+        lightboxState.pinchDist = 0;
+        applyLightboxTransform();
+      }
+    });
+
+    elImgLightboxStage.addEventListener('click', function(ev) {
+      if (lightboxState.moved) { lightboxState.moved = false; return; }
       if (ev.target === this) closeImgLightbox(false);
     });
     elImgLightboxImg.addEventListener('click', function(ev) {
       ev.stopPropagation();
-      setLightboxScale(lightboxState.scale > 1.05 ? 1 : 2);
+      if (lightboxState.moved) { lightboxState.moved = false; return; }
+      if (lightboxState.scale > 1.05) {
+        lightboxState.tx = 0;
+        lightboxState.ty = 0;
+        setLightboxScale(1);
+      } else {
+        setLightboxScale(2);
+      }
     });
   }
 
   function setLightboxScale(nextScale) {
-    var s = Math.max(0.5, Math.min(3, Math.round(Number(nextScale || 1) * 4) / 4));
+    var s = Math.max(0.5, Math.min(4, Math.round(Number(nextScale || 1) * 4) / 4));
     lightboxState.scale = s;
-    if (elImgLightboxImg) {
-      if (s > 1.01) {
-        elImgLightboxImg.className = 'img-lightbox-img zoomed';
-        elImgLightboxImg.style.transform = 'scale(' + s + ')';
-      } else if (s < 0.99) {
-        elImgLightboxImg.className = 'img-lightbox-img';
-        elImgLightboxImg.style.transform = 'scale(' + s + ')';
-      } else {
-        elImgLightboxImg.className = 'img-lightbox-img';
-        elImgLightboxImg.style.transform = '';
-      }
+    if (s <= 1.01) {
+      lightboxState.tx = 0;
+      lightboxState.ty = 0;
     }
-    if (elImgLightboxPct) elImgLightboxPct.textContent = Math.round(s * 100) + '%';
+    applyLightboxTransform();
   }
 
   function openImgLightbox(src, alt) {
@@ -8399,11 +8751,15 @@
     var wasOpen = lightboxState.open;
     lightboxState.open = true;
     lightboxState.src = src;
+    lightboxState.tx = 0;
+    lightboxState.ty = 0;
+    lightboxState.dragging = false;
+    lightboxState.moved = false;
     if (elImgLightboxImg) {
       elImgLightboxImg.src = src;
       elImgLightboxImg.alt = alt || '';
     }
-    if (elImgLightboxTitle) elImgLightboxTitle.textContent = alt || '图片预览（点击图片切换 1×/2× 缩放）';
+    if (elImgLightboxTitle) elImgLightboxTitle.textContent = alt || '图片预览（点击 1×/2× 缩放 · 放大后拖拽平移）';
     setLightboxScale(1);
     if (elImgLightboxMask) elImgLightboxMask.className = 'img-lightbox-mask open';
     if (!wasOpen) pushOverlayHistory('lightbox');
@@ -8412,6 +8768,8 @@
   function closeImgLightbox(fromPopstate) {
     var wasOpen = lightboxState.open;
     lightboxState.open = false;
+    lightboxState.dragging = false;
+    lightboxState.moved = false;
     if (elImgLightboxMask) elImgLightboxMask.className = 'img-lightbox-mask';
     if (wasOpen && !fromPopstate) popOverlayHistory('lightbox');
   }
@@ -8438,9 +8796,69 @@
     });
   }
   if (elFileBody) {
+    // 内联大图预览超出视口时支持直接按住拖拽滚动（无需拉细滚动条）
+    var fileImgDrag = { active: false, moved: false, startX: 0, startY: 0, startLeft: 0, startTop: 0 };
+    elFileBody.addEventListener('mousedown', function(e) {
+      if (e.button !== 0) return;
+      if (!e.target || e.target.tagName !== 'IMG') return;
+      var canScroll = (elFileBody.scrollHeight > elFileBody.clientHeight + 2) || (elFileBody.scrollWidth > elFileBody.clientWidth + 2);
+      if (!canScroll) return;
+      e.preventDefault();
+      fileImgDrag.active = true;
+      fileImgDrag.moved = false;
+      fileImgDrag.startX = e.clientX;
+      fileImgDrag.startY = e.clientY;
+      fileImgDrag.startLeft = elFileBody.scrollLeft;
+      fileImgDrag.startTop = elFileBody.scrollTop;
+      if (elFileBody.className.indexOf('img-pan-dragging') < 0) elFileBody.className += ' img-pan-dragging';
+    });
+    window.addEventListener('mousemove', function(e) {
+      if (!fileImgDrag.active) return;
+      var dx = e.clientX - fileImgDrag.startX;
+      var dy = e.clientY - fileImgDrag.startY;
+      if (Math.abs(dx) > 5 || Math.abs(dy) > 5) fileImgDrag.moved = true;
+      elFileBody.scrollLeft = fileImgDrag.startLeft - dx;
+      elFileBody.scrollTop = fileImgDrag.startTop - dy;
+    });
+    window.addEventListener('mouseup', function() {
+      if (!fileImgDrag.active) return;
+      fileImgDrag.active = false;
+      elFileBody.className = elFileBody.className.replace(/\s*\bimg-pan-dragging\b/g, '');
+    });
+
     elFileBody.addEventListener('click', function(e) {
-      if (e.target && e.target.tagName === 'IMG' && e.target.src) {
-        openImgLightbox(e.target.src, e.target.alt || '');
+      var t = e.target;
+      if (t && t.tagName === 'IMG' && t.src) {
+        if (fileImgDrag.moved) { fileImgDrag.moved = false; return; }
+        openImgLightbox(t.src, t.alt || '');
+        return;
+      }
+      while (t && t !== elFileBody) {
+        if (t.getAttribute) {
+          var rateVal = t.getAttribute('data-media-rate');
+          if (rateVal) {
+            var mediaEl = document.getElementById('activePreviewMedia');
+            if (mediaEl) {
+              mediaEl.playbackRate = Number(rateVal) || 1;
+              var btns = elFileBody.querySelectorAll('[data-media-rate]');
+              for (var bi = 0; bi < btns.length; bi++) {
+                btns[bi].className = btns[bi] === t ? 'file-speed-btn active' : 'file-speed-btn';
+              }
+              showToast('倍速 ' + rateVal + '×', 1200);
+            }
+            return;
+          }
+          if (t.getAttribute('data-media-loop') === '1') {
+            var loopEl = document.getElementById('activePreviewMedia');
+            if (loopEl) {
+              loopEl.loop = !loopEl.loop;
+              t.textContent = loopEl.loop ? '循环:开' : '循环:关';
+              t.className = loopEl.loop ? 'file-speed-btn active' : 'file-speed-btn';
+            }
+            return;
+          }
+        }
+        t = t.parentNode;
       }
     });
   }

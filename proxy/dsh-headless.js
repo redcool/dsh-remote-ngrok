@@ -4,8 +4,11 @@
  * DSH Headless 引擎适配器（供 Web AG / 工单总线 / auto-driver 统一驱动 DSH 会话开工）
  *
  * 原则：
- * - 不在 Web AG 里覆写 DSH 模型；自动附带 <DSH_HOME>/profiles/web/cordis.patch.yml，
- *   100% 沿用用户在 DSH 界面中配置好的默认模型与 Provider。
+ * - 不在 Web AG 里覆写 DSH 模型；自动从 <DSH_HOME>/profiles/web/cordis.patch.yml 提取纯模型、
+ *   默认模型（如 litellm-funplus / dashscope/deepseek-v4.1-flash-1214）与有效 MCP 配置，
+ *   剔除依赖 webServer 的前端插件并重新启用 DSH 原生 credentials 服务，生成无冲突的 headless patch。
+ * - 自动扫描 <DSH_HOME>/sessions 下的真实 DSH 会话（解压多帧 session.v4.jsonl.zstd，取最新标题与原始 cwd），
+ *   按角色名（如 Dev_FeiTuCart）优先绑定并接管用户在 DSH 中已配置好的会话；缺失席位按需自动新建。
  * - 使用官方 `dsh --profile headless --json` 协议，经 stdin (`-`) 传入任意长度工单指令，
  *   并将 NDJSON 输出实时映射为 antigravity.js 标准的 init / step_update / result 事件。
  */
@@ -13,8 +16,13 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const zlib = require('zlib');
 
 const DSH_SESSION_ID_RE = /^session-[a-zA-Z0-9_-]{6,80}$/;
+const ZSTD_MAGIC = Buffer.from([0x28, 0xB5, 0x2F, 0xFD]);
+const DEFAULT_HEADLESS_PATCH_OUT = path.resolve(__dirname, '..', 'tmp', 'dsh-headless.patch.yml');
+
+const dshFileMetaCache = new Map(); // filePath -> { mtimeMs, size, meta }
 
 function resolveDshHome(opts) {
   const o = opts || {};
@@ -32,6 +40,347 @@ function resolveDshWebPatchFile(opts) {
   const dshHome = resolveDshHome(o);
   const candidate = path.join(dshHome, 'profiles', 'web', 'cordis.patch.yml');
   return fs.existsSync(candidate) ? candidate : '';
+}
+
+function splitTopLevelYamlArrayBlocks(yamlText) {
+  const lines = String(yamlText || '').split(/\r?\n/);
+  const blocks = [];
+  let cur = [];
+  for (const ln of lines) {
+    if (/^- /.test(ln)) {
+      if (cur.length) blocks.push(cur.join('\n'));
+      cur = [ln];
+    } else if (cur.length) {
+      cur.push(ln);
+    }
+  }
+  if (cur.length) blocks.push(cur.join('\n'));
+  return blocks;
+}
+
+function extractLocalScriptArgFromBlock(block) {
+  const m = /(?:args:\s*\[[^\]]*['"]([^'"]+\.(?:mjs|cjs|js|py))['"]|^\s*-\s*['"]?([^\r\n'"]+\.(?:mjs|cjs|js|py))['"]?\s*$)/im.exec(block);
+  if (!m) return '';
+  return String(m[1] || m[2] || '').trim();
+}
+
+function buildSanitizedHeadlessPatchYaml(webPatchText, globalPatchText, existsFn) {
+  const exists = typeof existsFn === 'function' ? existsFn : fs.existsSync;
+  const webBlocks = splitTopLevelYamlArrayBlocks(webPatchText);
+  if (!webBlocks.length) return '';
+
+  const kept = [
+    '# Auto-generated headless-safe DSH patch (model/provider/MCP inherited from web profile; credentials enabled)',
+    '- id: credentials\n  disabled: false',
+  ];
+
+  if (globalPatchText) {
+    const gBlocks = splitTopLevelYamlArrayBlocks(globalPatchText);
+    for (const gb of gBlocks) {
+      // headless profile 不含 @deepseek-ai/dsh-hooks-claude-code，禁用避免启动告警
+      if (/\bid:\s*hooks-claude-code\b/.test(gb)) {
+        kept.push('- id: hooks-claude-code\n  disabled: true');
+        continue;
+      }
+      // 禁用全局 patch 中本地脚本已缺失的 MCP 插件（如缺失的 rea-mcp），防止 headless 直接退出
+      if (/@deepseek-ai\/dsh-mcp-client/.test(gb)) {
+        const idMatch = /\bid:\s*([A-Za-z0-9_-]+)/.exec(gb);
+        const scriptArg = extractLocalScriptArgFromBlock(gb);
+        if (idMatch && scriptArg && /^[A-Za-z]:[\\/]|\//.test(scriptArg)) {
+          try {
+            if (!exists(scriptArg)) {
+              kept.push('- id: ' + idMatch[1] + '\n  disabled: true');
+            }
+          } catch (e) {}
+        }
+      }
+    }
+  }
+
+  for (const b of webBlocks) {
+    if (/^- id:\s*(?:llm-pi-ai|agent-default-model|llm-deepseek)\b/m.test(b)) {
+      kept.push(b);
+      continue;
+    }
+    if (/^- insert:/m.test(b) && /@deepseek-ai\/dsh-mcp-client/.test(b)) {
+      const scriptArg = extractLocalScriptArgFromBlock(b);
+      if (scriptArg && /^[A-Za-z]:[\\/]|\//.test(scriptArg)) {
+        try {
+          if (!exists(scriptArg)) continue;
+        } catch (e) {}
+      }
+      kept.push(b);
+    }
+  }
+
+  return kept.join('\n\n') + '\n';
+}
+
+function resolveDshHeadlessPatchFile(opts) {
+  const o = opts || {};
+  const webPatch = resolveDshWebPatchFile(o);
+  if (!webPatch) return '';
+  let webText = '';
+  try { webText = fs.readFileSync(webPatch, 'utf8'); } catch (e) { return webPatch; }
+  // 极简测试桩文件（无 YAML 列表项）直接原样透传
+  if (!/^- /m.test(webText)) return webPatch;
+
+  let globalText = '';
+  try {
+    const globalPath = path.join(resolveDshHome(o), 'cordis.patch.yml');
+    if (fs.existsSync(globalPath)) globalText = fs.readFileSync(globalPath, 'utf8');
+  } catch (e) {}
+
+  const sanitized = buildSanitizedHeadlessPatchYaml(webText, globalText);
+  if (!sanitized) return webPatch;
+
+  const outFile = o.headlessPatchOutputFile
+    ? path.resolve(String(o.headlessPatchOutputFile))
+    : DEFAULT_HEADLESS_PATCH_OUT;
+  try {
+    fs.mkdirSync(path.dirname(outFile), { recursive: true });
+    let prev = '';
+    try { if (fs.existsSync(outFile)) prev = fs.readFileSync(outFile, 'utf8'); } catch (e) {}
+    if (prev !== sanitized) {
+      const tmp = outFile + '.tmp.' + process.pid;
+      fs.writeFileSync(tmp, sanitized, 'utf8');
+      fs.renameSync(tmp, outFile);
+    }
+    return outFile;
+  } catch (e) {
+    return webPatch;
+  }
+}
+
+function decompressMultiFrameZstd(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4 || typeof zlib.zstdDecompressSync !== 'function') {
+    return '';
+  }
+  const chunks = [];
+  let pos = 0;
+  while (pos < buf.length) {
+    if (pos + 4 > buf.length) break;
+    const isMagic = buf[pos] === 0x28 && buf[pos + 1] === 0xB5 && buf[pos + 2] === 0x2F && buf[pos + 3] === 0xFD;
+    if (!isMagic) break;
+    const next = buf.indexOf(ZSTD_MAGIC, pos + 4);
+    const slice = next >= 0 ? buf.subarray(pos, next) : buf.subarray(pos);
+    try {
+      chunks.push(zlib.zstdDecompressSync(slice).toString('utf8'));
+    } catch (e) {
+      break;
+    }
+    if (next < 0) break;
+    pos = next;
+  }
+  return chunks.join('');
+}
+
+function readDshSessionFileText(filePath) {
+  try {
+    const raw = fs.readFileSync(filePath);
+    if (filePath.endsWith('.zstd')) {
+      return decompressMultiFrameZstd(raw);
+    }
+    return raw.toString('utf8');
+  } catch (e) {
+    return '';
+  }
+}
+
+function parseDshSessionMeta(filePath, st) {
+  const txt = readDshSessionFileText(filePath);
+  if (!txt) return null;
+  const lines = txt.split(/\r?\n/);
+  let id = '';
+  let cwd = '';
+  let createdAt = 0;
+  let agentPreset = '';
+  let delegationDepth = 0;
+  let title = '';
+  let titleSource = '';
+  let messageCount = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i].trim();
+    if (!ln) continue;
+    let o;
+    try { o = JSON.parse(ln); } catch (e) { continue; }
+    if (!o || typeof o !== 'object') continue;
+    if (o.type === 'session') {
+      if (!id && typeof o.id === 'string') id = o.id.trim();
+      if (!cwd && typeof o.cwd === 'string') cwd = o.cwd.trim();
+      if (!createdAt && Number(o.createdAt)) createdAt = Number(o.createdAt);
+      if (typeof o.agentPreset === 'string') agentPreset = o.agentPreset.trim();
+      if (typeof o.delegationDepth === 'number') delegationDepth = o.delegationDepth;
+    } else if (o.type === 'agent-preset/selected' && o.data && typeof o.data.preset === 'string') {
+      agentPreset = o.data.preset.trim();
+    } else if (o.type === 'session/title') {
+      const t = (o.data && typeof o.data.title === 'string') ? o.data.title.trim() : (typeof o.title === 'string' ? o.title.trim() : '');
+      if (t) {
+        title = t;
+        titleSource = (o.data && o.data.source && o.data.source.kind) ? String(o.data.source.kind) : '';
+      }
+    } else if (o.type === 'user/message' || o.type === 'assistant/message') {
+      messageCount++;
+    }
+  }
+
+  if (!id || !DSH_SESSION_ID_RE.test(id)) return null;
+  const adoptable = Boolean(cwd && delegationDepth === 0 && (!agentPreset || agentPreset === 'standard'));
+  return {
+    id,
+    cwd,
+    title: title || id,
+    titleSource,
+    createdAt: createdAt || Math.floor((st && st.birthtimeMs) || 0),
+    modifiedMs: Math.floor((st && st.mtimeMs) || 0),
+    agentPreset: agentPreset || 'standard',
+    adoptable,
+    messageCount,
+    filePath,
+  };
+}
+
+function listDshDiskSessions(opts) {
+  const o = opts || {};
+  const dshHome = resolveDshHome(o);
+  const sessionsRoot = path.join(dshHome, 'sessions');
+  const results = [];
+  if (!fs.existsSync(sessionsRoot)) return results;
+
+  let wsDirs = [];
+  try { wsDirs = fs.readdirSync(sessionsRoot); } catch (e) { return results; }
+
+  for (const wsName of wsDirs) {
+    const wsPath = path.join(sessionsRoot, wsName);
+    let sessDirs = [];
+    try {
+      if (!fs.statSync(wsPath).isDirectory()) continue;
+      sessDirs = fs.readdirSync(wsPath);
+    } catch (e) { continue; }
+
+    for (const sName of sessDirs) {
+      if (!DSH_SESSION_ID_RE.test(sName)) continue;
+      const sDir = path.join(wsPath, sName);
+      let filePath = path.join(sDir, 'session.v4.jsonl.zstd');
+      if (!fs.existsSync(filePath)) {
+        filePath = path.join(sDir, 'session.v4.jsonl');
+        if (!fs.existsSync(filePath)) continue;
+      }
+      let st;
+      try { st = fs.statSync(filePath); } catch (e) { continue; }
+      const cached = dshFileMetaCache.get(filePath);
+      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        if (cached.meta) results.push(cached.meta);
+        continue;
+      }
+      const meta = parseDshSessionMeta(filePath, st);
+      dshFileMetaCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, meta });
+      if (meta) results.push(meta);
+    }
+  }
+
+  results.sort((a, b) => (b.modifiedMs || 0) - (a.modifiedMs || 0));
+  return results;
+}
+
+function matchDshSessionForRole(roleId, roleLabel, dshSessions, legacyProjectId) {
+  const rid = String(roleId || '').trim().toLowerCase();
+  if (!rid || !Array.isArray(dshSessions) || !dshSessions.length) return null;
+  const labelLow = String(roleLabel || '').trim().toLowerCase();
+  const legacyLow = String(legacyProjectId || '').trim().toLowerCase();
+  const idToken = '_' + rid + '_';
+  const roleTag = 'ft-role:' + rid;
+  const adoptableList = dshSessions.filter((x) => x && x.adoptable);
+
+  // 优先级 1：标题精确等于 roleId（如用户手动重命名为 Dev_FeiTuCart）或 _roleId_
+  for (const s of adoptableList) {
+    const tLow = String(s.title || '').trim().toLowerCase();
+    if (tLow === rid || tLow === idToken) {
+      return Object.assign({}, s, { exactRoleMatch: true });
+    }
+  }
+  // 优先级 2：标题包含 _roleId_ / ft-role:roleId / 精确匹配角色中文标签
+  for (const s of adoptableList) {
+    const tLow = String(s.title || '').trim().toLowerCase();
+    if (tLow.indexOf(idToken) >= 0 || tLow.indexOf(roleTag) >= 0 || (labelLow && tLow === labelLow)) {
+      return Object.assign({}, s, { exactRoleMatch: true });
+    }
+  }
+  // 优先级 3：旧项目名精确匹配（如 Dev_FeiTuCart 兼容标题仅写 FeiTuCart 的旧会话）
+  if (legacyLow) {
+    for (const s of adoptableList) {
+      const tLow = String(s.title || '').trim().toLowerCase();
+      if (tLow === legacyLow) {
+        return Object.assign({}, s, { exactRoleMatch: false });
+      }
+    }
+  }
+  return null;
+}
+
+function extractDshContentText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  const parts = [];
+  for (const block of content) {
+    if (!block || typeof block !== 'object') continue;
+    if (block.type === 'text' && typeof block.text === 'string') {
+      const trimmed = block.text.trim();
+      if (!trimmed || trimmed.startsWith('<system-reminder>')) continue;
+      parts.push(block.text);
+    }
+  }
+  return parts.join('\n').trim();
+}
+
+function loadDshSessionHistory(opts, sessionId, maxMessages) {
+  const sid = String(sessionId || '').trim();
+  if (!sid || !DSH_SESSION_ID_RE.test(sid)) return [];
+  const list = listDshDiskSessions(opts);
+  const found = list.find((x) => x && x.id === sid);
+  if (!found || !found.filePath) return [];
+  const txt = readDshSessionFileText(found.filePath);
+  if (!txt) return [];
+  const limit = Math.max(10, Math.min(200, Number(maxMessages) || 80));
+  const msgs = [];
+  const lines = txt.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i].trim();
+    if (!ln) continue;
+    let o;
+    try { o = JSON.parse(ln); } catch (e) { continue; }
+    if (!o || typeof o !== 'object') continue;
+    const ts = Number(o.time) || Date.now();
+    if (o.type === 'user/message') {
+      const text = extractDshContentText(o.data && o.data.content);
+      if (text) {
+        msgs.push({
+          id: 'dsh_u_' + (o.seq || i),
+          role: 'user',
+          text,
+          ts,
+        });
+      }
+    } else if (o.type === 'assistant/message') {
+      const text = extractDshContentText(o.data && o.data.content);
+      if (text) {
+        msgs.push({
+          id: 'dsh_a_' + (o.seq || i),
+          role: 'assistant',
+          text,
+          tools: [],
+          subagents: [],
+          status: 'DONE',
+          error: '',
+          durationSeconds: 0,
+          usage: null,
+          ts,
+        });
+      }
+    }
+  }
+  return msgs.length > limit ? msgs.slice(-limit) : msgs;
 }
 
 function resolveNodeBinJsFromWrapper(wrapperPath) {
@@ -251,8 +600,13 @@ function mapDshEventToAgEvents(ev, state) {
     if (typeof ev.sessionId === 'string' && ev.sessionId.trim()) {
       st.sessionId = ev.sessionId.trim();
     }
-    const reason = ev.reason ? String(ev.reason) : '';
-    const isError = /^(?:error|failed|aborted)$/i.test(reason);
+    const reasonKind = (ev.reason && typeof ev.reason === 'object')
+      ? String(ev.reason.kind || '')
+      : (ev.reason ? String(ev.reason) : '');
+    const reasonErrMsg = (ev.reason && typeof ev.reason === 'object' && ev.reason.error)
+      ? String(ev.reason.error.message || ev.reason.error.code || '')
+      : '';
+    const isError = /^(?:error|failed|aborted)$/i.test(reasonKind);
     const finalText = typeof ev.text === 'string' ? ev.text : '';
     out.push({
       event: 'result',
@@ -260,7 +614,7 @@ function mapDshEventToAgEvents(ev, state) {
         conversation_id: st.sessionId,
         status: isError ? 'ERROR' : 'SUCCESS',
         response: finalText,
-        error: isError ? (reason || 'DSH 执行失败') : '',
+        error: isError ? (reasonErrMsg || reasonKind || 'DSH 执行失败') : '',
         usage: st.hasUsage ? Object.assign({}, st.usage) : null,
       },
     });
@@ -274,6 +628,11 @@ module.exports = {
   DSH_SESSION_ID_RE,
   resolveDshHome,
   resolveDshWebPatchFile,
+  buildSanitizedHeadlessPatchYaml,
+  resolveDshHeadlessPatchFile,
+  listDshDiskSessions,
+  matchDshSessionForRole,
+  loadDshSessionHistory,
   resolveDshLaunchSpec,
   buildDshHeadlessArgs,
   createDshTurnMapperState,

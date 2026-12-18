@@ -1273,3 +1273,307 @@ test('codex-headless driver: exec/resume args, JSONL event mapping, federated Co
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('dsh-headless: sanitized patch strips webServer plugins & enables credentials, auto-adopts renamed DSH session and creates missing role sessions', async () => {
+  const os = require('os');
+  const http = require('http');
+  const zlib = require('zlib');
+  const { EventEmitter } = require('node:events');
+  const { PassThrough } = require('node:stream');
+  const dshHeadless = require('./dsh-headless');
+  const ag = require('./antigravity');
+
+  // 1) 过滤 web/cordis.patch.yml：启用 credentials、保留模型/默认模型/有效 MCP、剔除 webServer 插件、禁用缺失全局脚本
+  const sampleWebPatch = [
+    '- insert:',
+    '    - id: mcp-simple',
+    '      name: \'@deepseek-ai/dsh-mcp-client\'',
+    '      config:',
+    '        url: http://127.0.0.1:45678/mcp-stream',
+    '- id: ui-theme',
+    '  name: "@deepseek-ai/dsh-client-ui-theme"',
+    '- id: llm-pi-ai',
+    '  name: "@deepseek-ai/dsh-llm-pi-ai"',
+    '  config:',
+    '    providers:',
+    '      litellm-funplus:',
+    '        models:',
+    '          - id: dashscope/deepseek-v4.1-flash-1214',
+    '- id: agent-default-model',
+    '  name: "@deepseek-ai/dsh-agent-default-model"',
+    '  config:',
+    '    provider: litellm-funplus',
+    '    model: dashscope/deepseek-v4.1-flash-1214',
+    '- insert:',
+    '    - id: openmotion-workspace',
+    '      name: H:\\missing\\openmotion\\index.js',
+    '- insert:',
+    '    - id: client-ui-action-cards',
+    '      name: "@deepseek-ai/dsh-client-ui-action-cards"',
+  ].join('\n');
+  const sampleGlobalPatch = [
+    '- insert:',
+    '    - id: rea-mcp',
+    '      name: "@deepseek-ai/dsh-mcp-client"',
+    '      config:',
+    '        args:',
+    '          - F:\\nonexistent\\rea.mjs',
+    '- insert:',
+    '    - id: hooks-claude-code',
+    '      name: "@deepseek-ai/dsh-hooks-claude-code"',
+  ].join('\n');
+  const sanitized = dshHeadless.buildSanitizedHeadlessPatchYaml(sampleWebPatch, sampleGlobalPatch, () => false);
+  assert.ok(sanitized.includes('- id: credentials\n  disabled: false'));
+  assert.ok(sanitized.includes('dashscope/deepseek-v4.1-flash-1214'));
+  assert.ok(sanitized.includes('id: agent-default-model'));
+  assert.ok(sanitized.includes('id: mcp-simple'));
+  assert.ok(sanitized.includes('- id: rea-mcp\n  disabled: true'));
+  assert.ok(sanitized.includes('- id: hooks-claude-code\n  disabled: true'));
+  assert.ok(!sanitized.includes('openmotion-workspace'));
+  assert.ok(!sanitized.includes('client-ui-action-cards'));
+  assert.ok(!sanitized.includes('ui-theme'));
+
+  // 2) final 事件 object reason 错误映射
+  const errEvs = dshHeadless.mapDshEventToAgEvents({
+    type: 'final',
+    sessionId: 'session-err-111111',
+    reason: { kind: 'error', error: { message: 'MISSING_CREDENTIAL' } },
+    text: '',
+  }, dshHeadless.createDshTurnMapperState());
+  assert.equal(errEvs[0].event, 'result');
+  assert.equal(errEvs[0].result.status, 'ERROR');
+  assert.ok(errEvs[0].result.error.includes('MISSING_CREDENTIAL'));
+
+  // 3) 多帧 zstd DSH 会话自动发现、按重命名标题匹配（Dev_FeiTuCart）、历史回灌、及缺失席位（QA_FeiTuCart）自动新建
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-dsh-adopt-'));
+  const studioDir = path.join(tmpDir, 'openGamePrj');
+  const cartDir = path.join(studioDir, 'FeiTuCart');
+  const rootInbox = path.join(studioDir, 'SimpleFileBrain', 'Agent_Inbox');
+  const cartInbox = path.join(cartDir, 'SimpleFileBrain', 'Agent_Inbox');
+  const dshHome = path.join(tmpDir, 'dsh_home');
+  const webPatch = path.join(dshHome, 'profiles', 'web', 'cordis.patch.yml');
+  const headlessPatchOut = path.join(tmpDir, 'dsh-headless.patch.yml');
+  const existingSessId = 'session-610c8167-ef25-449e-b435-0286367f0da2';
+  const existingSessDir = path.join(dshHome, 'sessions', '--openGamePrj--', existingSessId);
+
+  fs.mkdirSync(rootInbox, { recursive: true });
+  fs.mkdirSync(cartInbox, { recursive: true });
+  fs.mkdirSync(path.dirname(webPatch), { recursive: true });
+  fs.mkdirSync(existingSessDir, { recursive: true });
+  fs.writeFileSync(webPatch, sampleWebPatch, 'utf8');
+  fs.writeFileSync(path.join(dshHome, 'cordis.patch.yml'), sampleGlobalPatch, 'utf8');
+  fs.writeFileSync(path.join(rootInbox, 'README.md'), '# Core\n| 角色 ID | 名称 | 平台 | 收件箱 | 同步档案 |\n| --- | --- | --- | --- | --- |\n| `PM` | PM | Antigravity | `inbox-PM.md` | `Agent同步状态-PM.md` |\n', 'utf8');
+  fs.writeFileSync(path.join(cartInbox, 'README.md'), [
+    '# FeiTuCart',
+    '| 角色 ID | 名称 | 平台 | 收件箱 | 同步档案 |',
+    '| --- | --- | --- | --- | --- |',
+    '| `Dev_FeiTuCart` | 废土狂飙·研发 | DSH | `inbox-Dev_FeiTuCart.md` | `Agent同步状态-研发.md` |',
+    '| `QA_FeiTuCart` | 废土狂飙·测试 | DSH | `inbox-QA_FeiTuCart.md` | `Agent同步状态-测试.md` |',
+  ].join('\n'), 'utf8');
+
+  // 写入多帧 zstd DSH 会话（先标题 FeiTuCart，后被用户改名为 Dev_FeiTuCart，cwd 在 studioDir）
+  const frame1 = Buffer.from([
+    JSON.stringify({ type: 'session', version: 4, id: existingSessId, createdAt: 1700000000000, cwd: studioDir, delegationDepth: 0, agentPreset: 'standard' }),
+    JSON.stringify({ type: 'session/title', seq: 1, time: 1700000001000, data: { title: 'FeiTuCart', source: { kind: 'user' } } }),
+    JSON.stringify({ type: 'user/message', seq: 2, time: 1700000002000, data: { content: [{ type: 'text', text: '旧会话历史提问' }] } }),
+    JSON.stringify({ type: 'assistant/message', seq: 3, time: 1700000003000, data: { content: [{ type: 'text', text: '旧会话历史回答' }] } }),
+  ].join('\n') + '\n', 'utf8');
+  const frame2 = Buffer.from(JSON.stringify({ type: 'session/title', seq: 9, time: 1700000009000, data: { title: 'Dev_FeiTuCart', source: { kind: 'user' } } }) + '\n', 'utf8');
+  const multiZstd = Buffer.concat([zlib.zstdCompressSync(frame1), zlib.zstdCompressSync(frame2)]);
+  fs.writeFileSync(path.join(existingSessDir, 'session.v4.jsonl.zstd'), multiZstd);
+
+  const cfgFile = path.join(tmpDir, 'cfg.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      default_cwd: studioDir,
+      inbox_dir: rootInbox,
+      workspaces: [{ id: 'openGamePrj', name: 'openGamePrj', cwd: studioDir }],
+      projects: [],
+    },
+  }), 'utf8');
+
+  const spawnedCalls = [];
+  const fakeDshSpawn = (cmd, args, spawnOpts) => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.killed = false;
+    child.kill = () => { child.killed = true; child.emit('close', 0, 'SIGTERM'); };
+    let stdinData = '';
+    child.stdin.on('data', (c) => { stdinData += c.toString('utf8'); });
+    child.stdin.on('end', () => {
+      spawnedCalls.push({ cmd, args: args.slice(), cwd: spawnOpts.cwd, prompt: stdinData });
+      setTimeout(() => {
+        const sidIdx = args.indexOf('--session-id');
+        const usedSid = sidIdx >= 0 ? args[sidIdx + 1] : 'session-new-qa-999999';
+        child.stdout.write(JSON.stringify({ type: 'session', sessionId: usedSid, cwd: spawnOpts.cwd }) + '\n');
+        child.stdout.write(JSON.stringify({ type: 'text', text: 'OK_DSH' }) + '\n');
+        child.stdout.write(JSON.stringify({ type: 'final', sessionId: usedSid, reason: { kind: 'completed' }, text: 'OK_DSH' }) + '\n');
+        child.stdout.end();
+        child.emit('close', 0, null);
+      }, 20);
+    });
+    return child;
+  };
+
+  const adapter = ag.createAntigravityAdapter({
+    cliDataDir: path.join(tmpDir, 'cli'),
+    desktopDataDir: path.join(tmpDir, 'desk'),
+    configFile: cfgFile,
+    sessionsFile: path.join(tmpDir, 'ag_sessions.json'),
+    dshHome,
+    headlessPatchOutputFile: headlessPatchOut,
+    dshBin: 'mock-dsh',
+    dshSpawnFn: fakeDshSpawn,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    deferAutoDriverFirstTick: true,
+    disableIdleInboxWatcher: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+    log: () => {},
+  });
+
+  const server = http.createServer((req, res) => adapter.handleRequest(req, res, { log: () => {} }));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  const reqJson = (method, urlPath, body) => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: urlPath, method, headers: body ? { 'Content-Type': 'application/json' } : {} }, (res) => {
+      let data = '';
+      res.on('data', (c) => { data += c; });
+      res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(data) }));
+    });
+    req.on('error', reject);
+    if (body) req.write(JSON.stringify(body));
+    req.end();
+  });
+
+  try {
+    // 确认联邦扫描已自动发现 Dev_FeiTuCart 对应的已有 DSH 会话（含原始 cwd），而 QA_FeiTuCart 待自动新建
+    const convRes = await reqJson('GET', '/ag/api/conversations');
+    const cartSub = convRes.json.studios[0].subprojects.find((p) => p.id === 'FeiTuCart');
+    const devRole = cartSub.roles.find((r) => r.id === 'Dev_FeiTuCart');
+    const qaRole = cartSub.roles.find((r) => r.id === 'QA_FeiTuCart');
+    assert.equal(devRole.conversationId, existingSessId);
+    assert.equal(devRole.cwd, studioDir);
+    assert.equal(devRole.hasSession, true);
+    assert.equal(qaRole.conversationId, '');
+    assert.equal(qaRole.cwd, cartDir);
+
+    // 唤醒 Dev_FeiTuCart -> 复用 existingSessId + 原 studioDir cwd + 使用净化后的 headless patch + 回灌旧历史
+    const nDev = await reqJson('POST', '/ag/api/roles/Dev_FeiTuCart/notify', { prompt: '继续开发' });
+    assert.equal(nDev.status, 200);
+    assert.equal(nDev.json.conversationId, existingSessId);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(spawnedCalls[0].cwd, studioDir);
+    assert.ok(spawnedCalls[0].args.includes('--session-id') && spawnedCalls[0].args.includes(existingSessId));
+    assert.ok(spawnedCalls[0].args.includes('--patch') && spawnedCalls[0].args.includes(headlessPatchOut));
+    const devSnap = await reqJson('GET', '/ag/api/sessions/' + nDev.json.sessionId);
+    assert.ok(devSnap.json.session.messages.some((m) => m.text && m.text.includes('旧会话历史提问')));
+
+    // 唤醒不存在的 QA_FeiTuCart -> 自动不带 --session-id 在 cartDir 新建，随后记录新 sessionId
+    const nQa = await reqJson('POST', '/ag/api/roles/QA_FeiTuCart/notify', { prompt: '开始测试' });
+    assert.equal(nQa.status, 200);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(spawnedCalls[1].cwd, cartDir);
+    assert.ok(!spawnedCalls[1].args.includes('--session-id'));
+    const qaSnap = await reqJson('GET', '/ag/api/sessions/' + nQa.json.sessionId);
+    assert.equal(qaSnap.json.session.conversationId, 'session-new-qa-999999');
+  } finally {
+    server.close();
+    adapter.shutdown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('file preview media & document kinds (mp4/mp3/pdf/csv/binary) and HTTP Range 206/416/HEAD/download streaming', async () => {
+  const os = require('os');
+  const http = require('http');
+  const fsExplorer = require('./fs-explorer');
+  const ag = require('./antigravity');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-media-prev-'));
+  const projDir = path.join(tmpDir, 'proj');
+  fs.mkdirSync(projDir, { recursive: true });
+  const mp4Bytes = Buffer.from('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ');
+  fs.writeFileSync(path.join(projDir, 'demo.mp4'), mp4Bytes);
+  fs.writeFileSync(path.join(projDir, 'bgm.mp3'), Buffer.from('ID3_FAKE_AUDIO_BYTES'));
+  fs.writeFileSync(path.join(projDir, 'doc.pdf'), Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\n'));
+  fs.writeFileSync(path.join(projDir, 'items.csv'), 'id,name,damage\n1,"废土机枪",42\n2,"火箭筒",120\n', 'utf8');
+  fs.writeFileSync(path.join(projDir, 'pack.bin'), Buffer.from([0, 1, 2, 3, 255, 0, 9]));
+
+  assert.equal(fsExplorer.readWorkspaceFile(projDir, 'demo.mp4').kind, 'video');
+  assert.equal(fsExplorer.readWorkspaceFile(projDir, 'demo.mp4').mime, 'video/mp4');
+  assert.equal(fsExplorer.readWorkspaceFile(projDir, 'bgm.mp3').kind, 'audio');
+  assert.equal(fsExplorer.readWorkspaceFile(projDir, 'bgm.mp3').mime, 'audio/mpeg');
+  assert.equal(fsExplorer.readWorkspaceFile(projDir, 'doc.pdf').kind, 'pdf');
+  assert.equal(fsExplorer.readWorkspaceFile(projDir, 'doc.pdf').mime, 'application/pdf');
+  assert.equal(fsExplorer.readWorkspaceFile(projDir, 'items.csv').kind, 'text');
+  assert.equal(fsExplorer.readWorkspaceFile(projDir, 'pack.bin').kind, 'binary');
+
+  const cfgFile = path.join(tmpDir, 'cfg.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: { projects: [{ id: 'MediaProj', name: '媒体测试', cwd: projDir }] },
+  }), 'utf8');
+  const adapter = ag.createAntigravityAdapter({
+    cliDataDir: path.join(tmpDir, 'cli'),
+    desktopDataDir: path.join(tmpDir, 'desk'),
+    configFile: cfgFile,
+    disablePersistence: true,
+    disableAutoDriverTimer: true,
+    disableIdleInboxWatcher: true,
+    disableMemoryArchiveTimer: true,
+    log: () => {},
+  });
+  const sess = adapter._internal.createSession({ projectId: 'MediaProj', cwd: projDir, title: '媒体预览' });
+  const server = http.createServer((req, res) => adapter.handleRequest(req, res, { log: () => {} }));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+
+  const rawReq = (method, urlPath, headers) => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: urlPath, method, headers: headers || {} }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+
+  try {
+    // 1) /files/content 均返回 rawUrl
+    const cMp4 = await rawReq('GET', '/ag/api/sessions/' + sess.id + '/files/content?root=0&path=demo.mp4');
+    const mp4Info = JSON.parse(cMp4.body.toString('utf8'));
+    assert.equal(mp4Info.kind, 'video');
+    assert.ok(mp4Info.rawUrl && mp4Info.rawUrl.includes('/files/raw'));
+
+    // 2) HTTP Range 206 Partial Content（移动端 video/audio 拖动进度条核心）
+    const r206 = await rawReq('GET', mp4Info.rawUrl, { Range: 'bytes=10-19' });
+    assert.equal(r206.status, 206);
+    assert.equal(r206.headers['content-type'], 'video/mp4');
+    assert.equal(r206.headers['accept-ranges'], 'bytes');
+    assert.equal(r206.headers['content-range'], 'bytes 10-19/' + mp4Bytes.length);
+    assert.equal(r206.body.toString('utf8'), 'ABCDEFGHIJ');
+
+    // 3) 越界 Range 返回 416
+    const r416 = await rawReq('GET', mp4Info.rawUrl, { Range: 'bytes=999-1000' });
+    assert.equal(r416.status, 416);
+
+    // 4) HEAD 请求返回 200 且空体
+    const rHead = await rawReq('HEAD', mp4Info.rawUrl);
+    assert.equal(rHead.status, 200);
+    assert.equal(rHead.headers['accept-ranges'], 'bytes');
+    assert.equal(rHead.body.length, 0);
+
+    // 5) ?download=1 返回 attachment Content-Disposition
+    const rDl = await rawReq('GET', mp4Info.rawUrl + '&download=1');
+    assert.equal(rDl.status, 200);
+    assert.ok(String(rDl.headers['content-disposition'] || '').includes('attachment'));
+    assert.equal(rDl.body.toString('utf8'), mp4Bytes.toString('utf8'));
+  } finally {
+    server.close();
+    adapter.shutdown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

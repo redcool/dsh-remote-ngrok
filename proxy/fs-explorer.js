@@ -30,7 +30,45 @@ const IMAGE_MIMES = {
   '.svg': 'image/svg+xml',
   '.bmp': 'image/bmp',
   '.ico': 'image/x-icon',
+  '.avif': 'image/avif',
 };
+
+const VIDEO_MIMES = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.ogv': 'video/ogg',
+};
+
+const AUDIO_MIMES = {
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.flac': 'audio/flac',
+  '.opus': 'audio/opus',
+  '.weba': 'audio/webm',
+};
+
+const PDF_MIMES = {
+  '.pdf': 'application/pdf',
+};
+
+function getPreviewMimeByExt(ext) {
+  const e = String(ext || '').toLowerCase();
+  if (IMAGE_MIMES[e]) return IMAGE_MIMES[e];
+  if (VIDEO_MIMES[e]) return VIDEO_MIMES[e];
+  if (AUDIO_MIMES[e]) return AUDIO_MIMES[e];
+  if (PDF_MIMES[e]) return PDF_MIMES[e];
+  if (e === '.html' || e === '.htm') return 'text/html; charset=utf-8';
+  if (e === '.json') return 'application/json; charset=utf-8';
+  if (e === '.csv') return 'text/csv; charset=utf-8';
+  if (e === '.tsv') return 'text/tab-separated-values; charset=utf-8';
+  if (e === '.txt' || e === '.md' || e === '.log') return 'text/plain; charset=utf-8';
+  return 'application/octet-stream';
+}
 
 function isInsideRoot(rootDir, targetPath) {
   const rootResolved = path.resolve(rootDir);
@@ -221,6 +259,30 @@ function readWorkspaceFile(rootDir, relPath) {
       mime: IMAGE_MIMES[ext],
       editable: ext === '.svg' && st.size <= MAX_EDIT_BYTES,
       content: ext === '.svg' && st.size <= MAX_EDIT_BYTES ? fs.readFileSync(target.full, 'utf8') : '',
+    });
+  }
+
+  if (VIDEO_MIMES[ext]) {
+    return Object.assign(base, {
+      kind: 'video',
+      mime: VIDEO_MIMES[ext],
+      editable: false,
+    });
+  }
+
+  if (AUDIO_MIMES[ext]) {
+    return Object.assign(base, {
+      kind: 'audio',
+      mime: AUDIO_MIMES[ext],
+      editable: false,
+    });
+  }
+
+  if (PDF_MIMES[ext]) {
+    return Object.assign(base, {
+      kind: 'pdf',
+      mime: PDF_MIMES[ext],
+      editable: false,
     });
   }
 
@@ -829,6 +891,10 @@ module.exports = {
   MAX_EDIT_BYTES,
   PREVIEW_BYTES,
   IMAGE_MIMES,
+  VIDEO_MIMES,
+  AUDIO_MIMES,
+  PDF_MIMES,
+  getPreviewMimeByExt,
   resolveSafePath,
   browseHostDirectories,
   listTree,

@@ -488,6 +488,26 @@ mark.file-hit.cur{background:#fde047;color:#0f172a;box-shadow:0 0 0 1.5px #f59e0
 .file-pre{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.55;color:#dbe7ff;white-space:pre-wrap;word-break:break-word;tab-size:2}
 .file-editor{width:100%;height:100%;min-height:300px;resize:none;border:0;outline:none;background:#0c1019;color:#eef3ff;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:16px;line-height:1.55;tab-size:2}
 .file-img{max-width:100%;height:auto;border-radius:8px;border:1px solid #263149;background:#151b29}
+.file-media-card{max-width:680px;margin:10px auto;background:#121827;border:1px solid #26334f;border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:10px}
+.file-media-head{display:flex;align-items:center;gap:10px;min-width:0}
+.file-media-ico{flex:0 0 auto;width:40px;height:40px;border-radius:10px;background:#1b2842;border:1px solid #304772;display:flex;align-items:center;justify-content:center;font-size:20px}
+.file-media-meta{flex:1;min-width:0}
+.file-media-name{font-size:13.5px;font-weight:600;color:#eef3ff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.file-media-sub{font-size:11.5px;color:#8aa0c4;margin-top:2px}
+.file-video{width:100%;max-height:66vh;border-radius:9px;background:#000;border:1px solid #26334f;outline:none}
+.file-audio{width:100%;height:42px;outline:none}
+.file-media-bar{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.file-speed-grp{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap}
+.file-speed-btn{border:1px solid #2b3855;background:#182136;color:#b8c8e6;border-radius:6px;padding:3px 7px;font-size:11.5px;cursor:pointer}
+.file-speed-btn.active,.file-speed-btn:hover{border-color:#4b77f5;background:#233763;color:#fff}
+.file-pdf-wrap{display:flex;flex-direction:column;gap:8px;height:100%;min-height:420px}
+.file-pdf-frame{flex:1;width:100%;min-height:400px;border:1px solid #26334f;border-radius:9px;background:#fff}
+.file-csv-wrap{width:100%;overflow:auto;border:1px solid #24314a;border-radius:9px;background:#0d121d}
+.file-csv-tbl{border-collapse:collapse;width:max-content;min-width:100%;font-size:12.5px;color:#dce6fa}
+.file-csv-tbl th,.file-csv-tbl td{border:1px solid #1f2a40;padding:5px 9px;text-align:left;max-width:320px;overflow-wrap:anywhere;vertical-align:top}
+.file-csv-tbl thead th{position:sticky;top:0;background:#172136;color:#93c5fd;font-weight:600;z-index:2}
+.file-csv-tbl tbody tr:nth-child(even){background:rgba(255,255,255,.02)}
+.file-csv-rn{color:#6f83a8;font-family:ui-monospace,Menlo,monospace;font-size:11px;text-align:right;user-select:none}
 .ws-browser{max-height:210px;overflow-y:auto;border:1px solid #26324b;border-radius:9px;background:#0c1019;padding:6px;display:flex;flex-direction:column;gap:4px}
 .ws-dir-row{display:flex;align-items:center;gap:6px;padding:6px 8px;border-radius:7px;cursor:pointer;font-size:13px;color:#d6e1f7}
 .ws-dir-row:hover{background:#1b2438}
@@ -537,16 +557,18 @@ mark.file-hit.cur{background:#fde047;color:#0f172a;box-shadow:0 0 0 1.5px #f59e0
 .diff-line.hunk{background:rgba(59,130,246,.16);color:#93c5fd;font-weight:600;padding-top:2px;padding-bottom:2px}
 .diff-line.meta{color:#7c8fb0}
 
-/* 2. 图片全屏灯箱放大 */
-#chatStream img,.file-img{cursor:zoom-in}
+/* 2. 图片全屏灯箱放大与拖拽平移 */
+#chatStream img,.file-img{cursor:zoom-in;user-select:none;-webkit-user-drag:none}
+.file-body.img-pan-dragging,.file-body.img-pan-dragging .file-img{cursor:grabbing!important;user-select:none}
 .img-lightbox-mask{position:fixed;inset:0;z-index:95;background:rgba(6,9,16,.92);display:none;flex-direction:column;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
 .img-lightbox-mask.open{display:flex}
-.img-lightbox-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:calc(10px + env(safe-area-inset-top)) 14px 10px;border-bottom:1px solid rgba(71,92,130,.35);background:rgba(13,18,29,.88);flex:0 0 auto}
+.img-lightbox-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:calc(10px + env(safe-area-inset-top)) 14px 10px;border-bottom:1px solid rgba(71,92,130,.35);background:rgba(13,18,29,.88);flex:0 0 auto;z-index:2}
 .img-lightbox-title{font-size:12.5px;color:#cbd5e1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
 .img-lightbox-acts{display:flex;align-items:center;gap:6px;flex:0 0 auto}
-.img-lightbox-stage{flex:1;min-height:0;overflow:auto;-webkit-overflow-scrolling:touch;display:flex;align-items:center;justify-content:center;padding:16px}
-.img-lightbox-img{max-width:96%;max-height:92%;object-fit:contain;border-radius:8px;box-shadow:0 14px 40px rgba(0,0,0,.65);transition:transform .16s ease;transform-origin:center center;cursor:zoom-in}
-.img-lightbox-img.zoomed{max-width:none;max-height:none;cursor:zoom-out}
+.img-lightbox-stage{flex:1;min-height:0;overflow:hidden;touch-action:none;user-select:none;display:flex;align-items:center;justify-content:center;padding:16px;position:relative}
+.img-lightbox-img{max-width:96%;max-height:92%;object-fit:contain;border-radius:8px;box-shadow:0 14px 40px rgba(0,0,0,.65);transition:transform .14s ease;transform-origin:center center;cursor:zoom-in;user-select:none;-webkit-user-drag:none;will-change:transform}
+.img-lightbox-img.zoomed{cursor:grab}
+.img-lightbox-img.dragging{transition:none;cursor:grabbing}
 
 /* 3. Slash 与常用审批快捷指令面板 */
 .composer-wrap{position:relative}

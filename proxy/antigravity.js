@@ -3626,6 +3626,9 @@ function createAntigravityAdapter(options) {
     const wsBundle = buildWorkspacesList();
     const desktopConvs = preloadedDesktopConvs || listDesktopConversations();
     const cliConvs = preloadedCliConvs || listCliDiskConversations();
+    const dshDiskSessions = (!opts.disableDshDiskScan && (opts.dshHome || !opts.disablePersistence))
+      ? dshHeadless.listDshDiskSessions(opts)
+      : [];
     const studios = [];
 
     for (const ws of wsBundle.workspaces) {
@@ -3639,11 +3642,17 @@ function createAntigravityAdapter(options) {
             if (!activeSess || s.updatedAt > activeSess.updatedAt) activeSess = s;
           }
         }
-        const matchedConv = matchConversationForRoleId(r.id, r.label, desktopConvs, cliConvs, r.id);
-        const coreSummary = activeSess ? serializeSessionSummary(activeSess) : null;
-        const coreRunning = Boolean(activeSess && activeSess.status === 'running');
         const coreIsCodex = Boolean((activeSess && activeSess.engine === 'codex') || isCodexRole(r.id, r));
         const coreIsDsh = !coreIsCodex && Boolean((activeSess && activeSess.engine === 'dsh') || isDshRole(r.id, r));
+        const matchedDsh = coreIsDsh ? dshHeadless.matchDshSessionForRole(r.id, r.label, dshDiskSessions, '') : null;
+        const matchedConv = coreIsDsh ? null : matchConversationForRoleId(r.id, r.label, desktopConvs, cliConvs, r.id);
+        if (activeSess && matchedDsh && matchedDsh.exactRoleMatch && activeSess.status !== 'running' && activeSess.conversationId !== matchedDsh.id) {
+          activeSess.conversationId = matchedDsh.id;
+          if (matchedDsh.cwd && fs.existsSync(matchedDsh.cwd)) activeSess.cwd = matchedDsh.cwd;
+          activeSess.title = matchedDsh.title || activeSess.title;
+        }
+        const coreSummary = activeSess ? serializeSessionSummary(activeSess) : null;
+        const coreRunning = Boolean(activeSess && activeSess.status === 'running');
         return {
           id: r.id,
           label: r.label,
@@ -3653,22 +3662,23 @@ function createAntigravityAdapter(options) {
           inboxFile: r.inboxFile,
           syncFile: r.syncFile,
           brainName: 'SimpleFileBrain',
-          cwd: ws.cwd,
+          cwd: (activeSess && activeSess.cwd) || (matchedDsh && matchedDsh.cwd) || ws.cwd,
           sessionId: activeSess ? activeSess.id : '',
-          conversationId: (activeSess && activeSess.conversationId) || (matchedConv && matchedConv.id) || '',
-          source: (activeSess && activeSess.originSource) || (matchedConv && matchedConv.source) || 'cli',
-          title: (activeSess && activeSess.title) || (matchedConv && matchedConv.title) || ('_' + r.id + '_ ' + r.label),
+          conversationId: (activeSess && activeSess.conversationId) || (matchedDsh && matchedDsh.id) || (matchedConv && matchedConv.id) || '',
+          source: (activeSess && activeSess.originSource) || (matchedDsh ? 'dsh' : ((matchedConv && matchedConv.source) || 'cli')),
+          title: (activeSess && activeSess.title) || (matchedDsh && matchedDsh.title) || (matchedConv && matchedConv.title) || ('_' + r.id + '_ ' + r.label),
           isRunning: coreRunning,
-          hasSession: Boolean(activeSess || (matchedConv && matchedConv.id)),
+          hasSession: Boolean(activeSess || (matchedDsh && matchedDsh.id) || (matchedConv && matchedConv.id)),
           hasError: Boolean(coreSummary && !coreRunning && coreSummary.hasError),
           lastTurnStatus: coreSummary ? (coreSummary.lastTurnStatus || '') : '',
           lastTurnError: coreSummary ? (coreSummary.lastTurnError || '') : '',
           lastTurnTs: coreSummary ? (coreSummary.lastTurnTs || 0) : 0,
           lastActivityTs: Math.max(
             coreSummary ? (coreSummary.lastActivityTs || 0) : 0,
+            (matchedDsh && Number(matchedDsh.modifiedMs)) || 0,
             (matchedConv && Number(matchedConv.modifiedMs)) || 0
           ),
-          updatedAt: activeSess ? (activeSess.updatedAt || 0) : ((matchedConv && Number(matchedConv.modifiedMs)) || 0),
+          updatedAt: activeSess ? (activeSess.updatedAt || 0) : Math.max((matchedDsh && Number(matchedDsh.modifiedMs)) || 0, (matchedConv && Number(matchedConv.modifiedMs)) || 0),
           messageCount: activeSess && Array.isArray(activeSess.messages) ? activeSess.messages.length : 0,
           recoveryPrompt: buildMemoryRecoveryPrompt(r, 'SimpleFileBrain', '', ''),
         };
@@ -3726,14 +3736,20 @@ function createAntigravityAdapter(options) {
               if (!activeSess || s.updatedAt > activeSess.updatedAt) activeSess = s;
             }
           }
-          const matchedConv = matchConversationForRoleId(r.id, r.label, desktopConvs, cliConvs, isDevLegacy ? sb.project : '');
-          const sessSummary = activeSess ? serializeSessionSummary(activeSess) : null;
-          const isRunning = Boolean(activeSess && activeSess.status === 'running');
-          const hasSession = Boolean(activeSess || (matchedConv && matchedConv.id));
-          if (isRunning) runningCount++;
-          if (activeSess) activeCount++;
           const roleIsCodex = Boolean((activeSess && activeSess.engine === 'codex') || isCodexRole(r.id, r));
           const roleIsDsh = !roleIsCodex && Boolean((activeSess && activeSess.engine === 'dsh') || isDshRole(r.id, r));
+          const matchedDsh = roleIsDsh ? dshHeadless.matchDshSessionForRole(r.id, r.label, dshDiskSessions, isDevLegacy ? sb.project : '') : null;
+          const matchedConv = roleIsDsh ? null : matchConversationForRoleId(r.id, r.label, desktopConvs, cliConvs, isDevLegacy ? sb.project : '');
+          if (activeSess && matchedDsh && matchedDsh.exactRoleMatch && activeSess.status !== 'running' && activeSess.conversationId !== matchedDsh.id) {
+            activeSess.conversationId = matchedDsh.id;
+            if (matchedDsh.cwd && fs.existsSync(matchedDsh.cwd)) activeSess.cwd = matchedDsh.cwd;
+            activeSess.title = matchedDsh.title || activeSess.title;
+          }
+          const sessSummary = activeSess ? serializeSessionSummary(activeSess) : null;
+          const isRunning = Boolean(activeSess && activeSess.status === 'running');
+          const hasSession = Boolean(activeSess || (matchedDsh && matchedDsh.id) || (matchedConv && matchedConv.id));
+          if (isRunning) runningCount++;
+          if (activeSess) activeCount++;
           return {
             id: r.id,
             label: r.label,
@@ -3745,11 +3761,11 @@ function createAntigravityAdapter(options) {
             brainName: relBrain,
             relativeBrainPath: relBrain,
             isEmbedded,
-            cwd: projDirExists ? projDir : ws.cwd,
+            cwd: (activeSess && activeSess.cwd) || (matchedDsh && matchedDsh.cwd) || (projDirExists ? projDir : ws.cwd),
             sessionId: activeSess ? activeSess.id : '',
-            conversationId: (activeSess && activeSess.conversationId) || (matchedConv && matchedConv.id) || '',
-            source: (activeSess && activeSess.originSource) || (matchedConv && matchedConv.source) || 'cli',
-            title: (activeSess && activeSess.title) || (matchedConv && matchedConv.title) || ('_' + r.id + '_ ' + r.label),
+            conversationId: (activeSess && activeSess.conversationId) || (matchedDsh && matchedDsh.id) || (matchedConv && matchedConv.id) || '',
+            source: (activeSess && activeSess.originSource) || (matchedDsh ? 'dsh' : ((matchedConv && matchedConv.source) || 'cli')),
+            title: (activeSess && activeSess.title) || (matchedDsh && matchedDsh.title) || (matchedConv && matchedConv.title) || ('_' + r.id + '_ ' + r.label),
             isRunning,
             hasSession,
             hasError: Boolean(sessSummary && !isRunning && sessSummary.hasError),
@@ -3758,9 +3774,10 @@ function createAntigravityAdapter(options) {
             lastTurnTs: sessSummary ? (sessSummary.lastTurnTs || 0) : 0,
             lastActivityTs: Math.max(
               sessSummary ? (sessSummary.lastActivityTs || 0) : 0,
+              (matchedDsh && Number(matchedDsh.modifiedMs)) || 0,
               (matchedConv && Number(matchedConv.modifiedMs)) || 0
             ),
-            updatedAt: activeSess ? (activeSess.updatedAt || 0) : ((matchedConv && Number(matchedConv.modifiedMs)) || 0),
+            updatedAt: activeSess ? (activeSess.updatedAt || 0) : Math.max((matchedDsh && Number(matchedDsh.modifiedMs)) || 0, (matchedConv && Number(matchedConv.modifiedMs)) || 0),
             messageCount: activeSess && Array.isArray(activeSess.messages) ? activeSess.messages.length : 0,
             recoveryPrompt: buildMemoryRecoveryPrompt(r, relBrain, sb.project, label),
           };
@@ -3820,19 +3837,33 @@ function createAntigravityAdapter(options) {
     if (!launch) {
       throw new Error('本机未找到 dsh 可执行文件，无法唤醒 DSH 会话');
     }
-    const webPatchFile = dshHeadless.resolveDshWebPatchFile(opts);
+    const webPatchFile = dshHeadless.resolveDshHeadlessPatchFile(opts);
+    // 接管已有 DSH 会话时，确保启动 cwd 与该会话原记录的 cwd 一致，满足 DSH assertAdoptable 校验
+    let runCwd = s.cwd;
+    if (s.conversationId && dshHeadless.DSH_SESSION_ID_RE.test(s.conversationId)) {
+      const diskList = (!opts.disableDshDiskScan && (opts.dshHome || !opts.disablePersistence))
+        ? dshHeadless.listDshDiskSessions(opts)
+        : [];
+      const hit = diskList.find((x) => x && x.id === s.conversationId);
+      if (hit && hit.cwd && fs.existsSync(hit.cwd)) {
+        runCwd = hit.cwd;
+        s.cwd = hit.cwd;
+      }
+    }
+    const extraDirs = getExtraDirs().slice();
+    if (s.cwd && extraDirs.indexOf(s.cwd) < 0) extraDirs.push(s.cwd);
     const headlessArgs = dshHeadless.buildDshHeadlessArgs({
       sessionId: s.conversationId || '',
       permissionMode: s.mode === 'plan' ? 'read-only' : 'workspace-write',
       approvalPolicy: 'never',
-      addDirs: getExtraDirs(),
-      cwd: s.cwd,
+      addDirs: extraDirs,
+      cwd: runCwd,
       webPatchFile,
     });
     const fullArgs = launch.prefixArgs.concat(headlessArgs);
-    log('[dsh-turn] spawn ' + launch.command + ' ' + fullArgs.join(' ') + ' cwd=' + s.cwd);
+    log('[dsh-turn] spawn ' + launch.command + ' ' + fullArgs.join(' ') + ' cwd=' + runCwd);
     const proc = dshSpawnFn(launch.command, fullArgs, {
-      cwd: s.cwd,
+      cwd: runCwd,
       env: buildCleanAgyEnv(process.env),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
@@ -4228,14 +4259,36 @@ function createAntigravityAdapter(options) {
     };
 
     if (conversationId) {
-      const hydrated = hydrateSessionFromTranscript(s, syncFromDesktop ? 'app-only' : 'merged');
-      if (!hydrated) {
-        appendMessage(s, {
-          id: 'm_' + crypto.randomBytes(6).toString('hex'),
-          role: 'system',
-          text: '已挂载历史会话 ' + conversationId.slice(0, 8) + '…（发送消息将续接原上下文）',
-          ts: Date.now(),
-        });
+      if (resolvedEngine === 'dsh' && dshHeadless.DSH_SESSION_ID_RE.test(conversationId)) {
+        const dshList = (!opts.disableDshDiskScan && (opts.dshHome || !opts.disablePersistence))
+          ? dshHeadless.listDshDiskSessions(opts)
+          : [];
+        const dshHit = dshList.find((x) => x && x.id === conversationId);
+        if (dshHit && dshHit.cwd && fs.existsSync(dshHit.cwd)) {
+          s.cwd = dshHit.cwd;
+        }
+        const dshMsgs = dshHeadless.loadDshSessionHistory(opts, conversationId, 60);
+        if (dshMsgs.length) {
+          s.messages = dshMsgs;
+          s.historyLoaded = true;
+        } else {
+          appendMessage(s, {
+            id: 'm_' + crypto.randomBytes(6).toString('hex'),
+            role: 'system',
+            text: '已挂载 DSH 会话 ' + conversationId.slice(0, 16) + '…（发送消息将直接续接该 DSH 会话）',
+            ts: Date.now(),
+          });
+        }
+      } else {
+        const hydrated = hydrateSessionFromTranscript(s, syncFromDesktop ? 'app-only' : 'merged');
+        if (!hydrated) {
+          appendMessage(s, {
+            id: 'm_' + crypto.randomBytes(6).toString('hex'),
+            role: 'system',
+            text: '已挂载历史会话 ' + conversationId.slice(0, 8) + '…（发送消息将续接原上下文）',
+            ts: Date.now(),
+          });
+        }
       }
     }
 
@@ -4419,10 +4472,24 @@ function createAntigravityAdapter(options) {
         if (!targetSession || s.updatedAt > targetSession.updatedAt) targetSession = s;
       }
     }
+    const matchedDsh = useDsh
+      ? dshHeadless.matchDshSessionForRole(
+          roleId,
+          targetProj.name,
+          (!opts.disableDshDiskScan && (opts.dshHome || !opts.disablePersistence)) ? dshHeadless.listDshDiskSessions(opts) : [],
+          /^Dev_(.+)$/i.test(roleId) ? roleId.slice(4) : ''
+        )
+      : null;
     if (targetSession && useCodex && targetSession.engine !== 'codex') {
       targetSession.engine = 'codex';
-    } else if (targetSession && useDsh && targetSession.engine !== 'dsh') {
-      targetSession.engine = 'dsh';
+    } else if (targetSession && useDsh) {
+      if (targetSession.engine !== 'dsh') targetSession.engine = 'dsh';
+      if (matchedDsh && matchedDsh.exactRoleMatch && targetSession.status !== 'running' && targetSession.conversationId !== matchedDsh.id) {
+        targetSession.conversationId = matchedDsh.id;
+        if (matchedDsh.cwd && fs.existsSync(matchedDsh.cwd)) targetSession.cwd = matchedDsh.cwd;
+        targetSession.title = matchedDsh.title || targetSession.title;
+        persistSessions();
+      }
     }
     if (!targetSession) {
       if (useCodex) {
@@ -4437,11 +4504,11 @@ function createAntigravityAdapter(options) {
       } else if (useDsh) {
         targetSession = createSession({
           projectId: roleId,
-          cwd: targetProj.cwd,
-          conversationId: targetProj.defaultConversationId || '',
+          cwd: (matchedDsh && matchedDsh.cwd && fs.existsSync(matchedDsh.cwd)) ? matchedDsh.cwd : targetProj.cwd,
+          conversationId: (matchedDsh && matchedDsh.id) || targetProj.defaultConversationId || '',
           engine: 'dsh',
           source: 'dsh',
-          title: '_' + roleId + '_ ' + targetProj.name,
+          title: (matchedDsh && matchedDsh.title) || ('_' + roleId + '_ ' + targetProj.name),
         });
       } else {
         const desktopConvs = listDesktopConversations();
@@ -6277,31 +6344,89 @@ function createAntigravityAdapter(options) {
           const rootObj = resolveSessionFileRoot(s, u.searchParams.get('root'));
           const relPath = u.searchParams.get('path') || '';
           const fileInfo = fsExplorer.readWorkspaceFile(rootObj.path, relPath);
-          if (fileInfo.kind === 'image') {
-            fileInfo.rawUrl = rawBase + '?root=' + rootObj.index + '&path=' + encodeURIComponent(fileInfo.relPath) + '&t=' + Math.floor(fileInfo.mtimeMs);
-          }
+          fileInfo.rawUrl = rawBase + '?root=' + rootObj.index + '&path=' + encodeURIComponent(fileInfo.relPath) + '&t=' + Math.floor(fileInfo.mtimeMs);
           sendJson(res, 200, Object.assign({ rootIndex: rootObj.index }, fileInfo));
           return true;
         }
 
-        if (fAction === 'raw' && req.method === 'GET') {
+        if (fAction === 'raw' && (req.method === 'GET' || req.method === 'HEAD')) {
           res.__tag = 'ag-fs';
           const rootObj = resolveSessionFileRoot(s, u.searchParams.get('root'));
           const relPath = u.searchParams.get('path') || '';
           const target = fsExplorer.resolveSafePath(rootObj.path, relPath);
-          if (!fs.existsSync(target.full) || fs.statSync(target.full).isDirectory()) {
+          if (!fs.existsSync(target.full)) {
+            sendJson(res, 404, { error: '文件不存在' });
+            return true;
+          }
+          const st = fs.statSync(target.full);
+          if (st.isDirectory()) {
             sendJson(res, 404, { error: '文件不存在' });
             return true;
           }
           const ext = path.extname(target.full).toLowerCase();
-          const mime = fsExplorer.IMAGE_MIMES[ext] || 'application/octet-stream';
-          const buf = fs.readFileSync(target.full);
-          res.writeHead(200, {
+          const mime = fsExplorer.getPreviewMimeByExt(ext);
+          const totalSize = st.size;
+          const isDownload = u.searchParams.get('download') === '1';
+          const baseHeaders = {
             'Content-Type': mime,
-            'Content-Length': String(buf.length),
+            'Accept-Ranges': 'bytes',
             'Cache-Control': 'no-store',
-          });
-          res.end(buf);
+          };
+          if (isDownload) {
+            const fname = path.basename(target.full);
+            baseHeaders['Content-Disposition'] = 'attachment; filename="' + fname.replace(/["\\\r\n]/g, '_') + '"; filename*=UTF-8\'\'' + encodeURIComponent(fname);
+          }
+
+          const sendRangeStreamOrBuf = (startPos, endPos) => {
+            if (typeof res.on === 'function' && typeof res.write === 'function') {
+              const stream = startPos !== null
+                ? fs.createReadStream(target.full, { start: startPos, end: endPos })
+                : fs.createReadStream(target.full);
+              stream.on('error', () => { try { res.end(); } catch (e) {} });
+              stream.pipe(res);
+              return;
+            }
+            const fullBuf = fs.readFileSync(target.full);
+            res.end(startPos !== null ? fullBuf.subarray(startPos, endPos + 1) : fullBuf);
+          };
+
+          const rangeHdr = String((req.headers && req.headers.range) || '').trim();
+          if (rangeHdr && totalSize > 0) {
+            const rm = /^bytes=(\d*)-(\d*)$/i.exec(rangeHdr);
+            if (!rm || (!rm[1] && !rm[2])) {
+              res.writeHead(416, Object.assign({}, baseHeaders, { 'Content-Range': 'bytes */' + totalSize }));
+              res.end();
+              return true;
+            }
+            let start = rm[1] ? parseInt(rm[1], 10) : Math.max(0, totalSize - parseInt(rm[2], 10));
+            let end = rm[2] ? (rm[1] ? parseInt(rm[2], 10) : totalSize - 1) : (totalSize - 1);
+            if (isNaN(start) || isNaN(end) || start < 0 || start >= totalSize || end < start) {
+              res.writeHead(416, Object.assign({}, baseHeaders, { 'Content-Range': 'bytes */' + totalSize }));
+              res.end();
+              return true;
+            }
+            if (end >= totalSize) end = totalSize - 1;
+            const chunkLen = end - start + 1;
+            res.writeHead(206, Object.assign({}, baseHeaders, {
+              'Content-Range': 'bytes ' + start + '-' + end + '/' + totalSize,
+              'Content-Length': String(chunkLen),
+            }));
+            if (req.method === 'HEAD') {
+              res.end();
+              return true;
+            }
+            sendRangeStreamOrBuf(start, end);
+            return true;
+          }
+
+          res.writeHead(200, Object.assign({}, baseHeaders, {
+            'Content-Length': String(totalSize),
+          }));
+          if (req.method === 'HEAD' || totalSize === 0) {
+            res.end();
+            return true;
+          }
+          sendRangeStreamOrBuf(null, null);
           return true;
         }
 
