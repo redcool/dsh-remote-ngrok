@@ -10,7 +10,9 @@
  *   node proxy/auto-driver-cli.mjs status [--inbox <dir>]
  *   node proxy/auto-driver-cli.mjs start --mission "..." [--initiator PM|PM_Ops|HUMAN] [--review-role PM_Ops|PM] [--mode auto|day|night]
  *                                        [--priority ALL|P0_ONLY|P0_P1] [--tickets T-1,T-2] [--roles R1,R2]
- *                                        [--max-total 8] [--max-retry 2] [--max-conc 1] [--wait 8]
+ *                                        [--max-total 8] [--max-retry 2] [--max-conc 1] [--enqueue] [--wait 8]
+ *   node proxy/auto-driver-cli.mjs list-queue [--project <prj|core>] [--wait 8]
+ *   node proxy/auto-driver-cli.mjs cancel-queued --queue-id <q_...|*> [--project <prj|core>] [--wait 8]
  *   node proxy/auto-driver-cli.mjs add --run <runId> --tickets T-3,T-4 [--roles QA] [--wait 8]
  *   node proxy/auto-driver-cli.mjs signal --run <runId> --status GOAL_SATISFIED|REDLINE_STOP [--summary "..."] [--wait 8]
  *   node proxy/auto-driver-cli.mjs stop [--reason "..."] [--wait 8]
@@ -51,11 +53,14 @@ function parseArgs(argv) {
     status: '',
     summary: '',
     reason: '',
+    queueId: '',
+    enqueue: false,
     waitSec: 8,
   };
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--inbox' && argv[i + 1]) opts.inbox = argv[++i].trim();
+    if (a === '--enqueue' || a === '--enqueue-if-busy') opts.enqueue = true;
+    else if (a === '--inbox' && argv[i + 1]) opts.inbox = argv[++i].trim();
     else if ((a === '--project' || a === '--scope') && argv[i + 1]) {
       const val = argv[++i].trim();
       opts.project = val.toLowerCase() === 'core' ? '' : val;
@@ -74,7 +79,11 @@ function parseArgs(argv) {
     else if (a === '--status' && argv[i + 1]) opts.status = argv[++i].trim();
     else if (a === '--summary' && argv[i + 1]) opts.summary = argv[++i].trim();
     else if (a === '--reason' && argv[i + 1]) opts.reason = argv[++i].trim();
+    else if ((a === '--queue-id' || a === '--queue' || a === '--id') && argv[i + 1]) opts.queueId = argv[++i].trim();
     else if (a === '--wait' && argv[i + 1]) opts.waitSec = Number(argv[++i]);
+    else if (!a.startsWith('--') && !opts.queueId && (cmd === 'cancel-queued' || cmd === 'cancel-queue')) {
+      opts.queueId = a.trim();
+    }
   }
   return opts;
 }
@@ -197,14 +206,15 @@ async function main() {
     return;
   }
 
-  if (opts.cmd === 'start') {
+  if (opts.cmd === 'start' || opts.cmd === 'enqueue' || opts.cmd === 'enqueue-start') {
     const rawInit = String(opts.initiator || (projectName ? ('PM_Ops_' + projectName) : 'PM')).trim();
     const upInit = rawInit.toUpperCase();
     const normalizedInit = upInit === 'HUMAN'
       ? 'HUMAN'
       : (upInit === 'PM_OPS' ? (projectName ? ('PM_Ops_' + projectName) : 'PM_Ops') : (upInit === 'PM' ? 'PM' : rawInit));
+    const useEnqueue = Boolean(opts.enqueue || opts.cmd === 'enqueue' || opts.cmd === 'enqueue-start');
     const payload = {
-      action: 'START',
+      action: useEnqueue ? 'ENQUEUE_START' : 'START',
       project: projectName,
       initiator: normalizedInit,
       mission: opts.mission,
@@ -219,6 +229,25 @@ async function main() {
     if (opts.maxRetry) payload.maxRetriesPerTicket = Number(opts.maxRetry);
     if (opts.maxConc) payload.maxConcurrency = Number(opts.maxConc);
     const res = await sendCommandAndWait(inboxDir, payload, opts.waitSec);
+    process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+    if (res.consumed && res.command && res.command.result && res.command.result.ok === false) {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  if (opts.cmd === 'list-queue' || opts.cmd === 'queue') {
+    const res = await sendCommandAndWait(inboxDir, { action: 'LIST_QUEUE' }, opts.waitSec);
+    process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+    if (res.consumed && res.command && res.command.result && res.command.result.ok === false) {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  if (opts.cmd === 'cancel-queued' || opts.cmd === 'cancel-queue') {
+    if (!opts.queueId) throw new Error('缺少 --queue-id <queueId|*>');
+    const res = await sendCommandAndWait(inboxDir, { action: 'CANCEL_QUEUED', queueId: opts.queueId }, opts.waitSec);
     process.stdout.write(JSON.stringify(res, null, 2) + '\n');
     if (res.consumed && res.command && res.command.result && res.command.result.ok === false) {
       process.exitCode = 1;
@@ -273,7 +302,7 @@ async function main() {
     return;
   }
 
-  throw new Error('未知子命令：' + opts.cmd + '（支持：status | start | add | signal | stop）');
+  throw new Error('未知子命令：' + opts.cmd + '（支持：status | start [--enqueue] | list-queue | cancel-queued | add | signal | stop）');
 }
 
 main().catch((err) => {

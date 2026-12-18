@@ -21,9 +21,11 @@ const DEFAULT_MAX_RETRIES_PER_TICKET = 4; // 首轮 + 最多 3 次渐进退避�
 const DEFAULT_MAX_TOTAL_DISPATCHES = 10;
 const DEFAULT_MAX_CONCURRENCY = 2;
 const DEFAULT_MAX_CONSECUTIVE_FAILURES = 4;
+const MAX_PENDING_RUNS = 10;
+const DEFAULT_QUEUE_DRAIN_DELAY_MS = 50;
 
 const ACTIVE_STATES = new Set(['RUNNING']);
-const TERMINAL_STATES = new Set(['IDLE', 'GOAL_SATISFIED', 'PAUSED_WAITING_HUMAN', 'STOPPED_BY_HUMAN', 'FUSE_TRIPPED', 'REDLINE_STOP']);
+const TERMINAL_STATES = new Set(['IDLE', 'GOAL_SATISFIED', 'PAUSED_WAITING_HUMAN', 'STOPPED_BY_HUMAN', 'FUSE_TRIPPED', 'REDLINE_STOP', 'LIMIT_REACHED']);
 const VALID_PRIORITY_FILTERS = new Set(['ALL', 'P0_ONLY', 'P0_P1']);
 const DEFAULT_PREFERRED_REVIEW_ROLE = 'PM_Ops';
 const FALLBACK_REVIEW_ROLE = 'PM';
@@ -258,6 +260,11 @@ function createAutoDriver(deps) {
   const rootDir = deps.rootDir || path.resolve(__dirname, '..');
   const defaultLogName = projectName ? ('auto-driver-log-' + projectName + '.jsonl') : 'auto-driver-log.jsonl';
   const logFile = deps.logFile || path.join(rootDir, 'tmp', defaultLogName);
+  const queueDrainDelayMs = deps.queueDrainDelayMs != null
+    ? Math.max(0, Number(deps.queueDrainDelayMs) || 0)
+    : DEFAULT_QUEUE_DRAIN_DELAY_MS;
+  let drainTimer = null;
+  let shuttingDown = false;
   const cmdPollMs = clampInt(deps.cmdPollMs, DEFAULT_CMD_POLL_MS, 500, 15000);
 
   let pollTimer = null;
@@ -378,6 +385,9 @@ function createAutoDriver(deps) {
         ticketRetryMeta: {},
       },
       activeDispatches: [], // [{ sessionId, roleId, ticketId, cwd, startedAt, kind }]
+      pendingRuns: [],      // 槽位级下一波任务排队列表（FIFO，上限 MAX_PENDING_RUNS）
+      queuePaused: false,
+      queuePauseReason: '',
     };
   }
 
@@ -388,16 +398,26 @@ function createAutoDriver(deps) {
     if (!disk || typeof disk !== 'object') return;
     const prevStatus = String(disk.status || 'IDLE');
     const base = makeInitialState();
+    const persistedQueue = Array.isArray(disk.pendingRuns)
+      ? disk.pendingRuns.filter((x) => x && typeof x === 'object' && x.queueId).slice(0, MAX_PENDING_RUNS)
+      : [];
     state = Object.assign(base, disk, {
       scope: Object.assign(base.scope, disk.scope || {}),
       limits: Object.assign(base.limits, disk.limits || {}),
       counters: Object.assign(base.counters, disk.counters || {}),
       activeDispatches: [],
+      pendingRuns: persistedQueue,
+      queuePaused: Boolean(disk.queuePaused),
+      queuePauseReason: String(disk.queuePauseReason || ''),
     });
     if (prevStatus === 'RUNNING') {
       state.status = 'STOPPED_BY_HUMAN';
       state.stopReason = '服务重启，已自动安全暂停，等待 PM 或人类按需重新启动';
       state.stoppedAt = nowFn();
+      if (state.pendingRuns.length > 0) {
+        state.queuePaused = true;
+        state.queuePauseReason = state.stopReason;
+      }
       persistState();
     }
   }
@@ -454,6 +474,21 @@ function createAutoDriver(deps) {
       action = '停机';
       summary = '驱动 ' + (state.runId || '') + ' 结束 ' + (f.status || state.status || '') +
         (f.reason ? ('：' + String(f.reason)) : '');
+    } else if (event === 'QUEUE_ENQUEUED') {
+      action = '排队';
+      summary = '下一波入队 ' + (f.queueId || '') + '（位次 #' + (f.position || 1) +
+        (f.mission ? (' · ' + String(f.mission)) : '') + '）';
+    } else if (event === 'QUEUE_DEQUEUED') {
+      action = '接力';
+      summary = '0ms 自动出队接力 ' + (f.queueId || '') + '（剩余 ' + (f.remainingCount || 0) + ' 条）';
+    } else if (event === 'QUEUE_PAUSED') {
+      action = '暂停';
+      summary = '队列防雪崩暂停（上波=' + (f.stopStatus || '') + ' · 保留 ' + (f.pendingCount || 0) + ' 条）';
+    } else if (event === 'QUEUE_CANCELLED' || event === 'QUEUE_CLEARED') {
+      action = '撤单';
+      summary = event === 'QUEUE_CLEARED'
+        ? ('已清空槽位队列（移除 ' + (f.removedCount || 0) + ' 条）')
+        : ('已取消排队项 ' + (f.queueId || '') + '（剩余 ' + (f.pendingCount || 0) + ' 条）');
     } else {
       return;
     }
@@ -485,6 +520,13 @@ function createAutoDriver(deps) {
     }
   }
 
+  function clearDrainTimer() {
+    if (drainTimer) {
+      clearTimeout(drainTimer);
+      drainTimer = null;
+    }
+  }
+
   function clearTimer() {
     if (pollTimer) {
       clearInterval(pollTimer);
@@ -492,8 +534,87 @@ function createAutoDriver(deps) {
     }
   }
 
+  function normalizeQueuedRun(params) {
+    const p = params || {};
+    const now = nowFn();
+    const rawInit = String(p.initiator || (projectName ? preferredReviewRole : 'PM')).trim();
+    const upInit = rawInit.toUpperCase();
+    const initiator = upInit === 'PM_OPS'
+      ? (projectName ? preferredReviewRole : 'PM_Ops')
+      : (upInit === 'PM' ? 'PM' : (rawInit === preferredReviewRole ? preferredReviewRole : (upInit === 'HUMAN' ? 'HUMAN' : rawInit)));
+    const mode = ['day', 'night', 'auto'].includes(String(p.mode || '').toLowerCase())
+      ? String(p.mode).toLowerCase()
+      : 'auto';
+    return {
+      queueId: 'q_' + now + '_' + crypto.randomBytes(3).toString('hex'),
+      createdAt: now,
+      project: projectName,
+      initiator,
+      reviewRoleId: String(p.reviewRoleId || p.reviewRole || '').trim(),
+      mission: String(p.mission || '').trim().slice(0, 600),
+      mode,
+      priorityFilter: normalizePriorityFilter(p.priorityFilter || p.priority),
+      ticketIds: normalizeStringList(p.ticketIds || p.tickets),
+      roles: normalizeStringList(p.roles),
+      maxConcurrency: clampInt(p.maxConcurrency, DEFAULT_MAX_CONCURRENCY, 1, 4),
+      maxTotalDispatches: clampInt(p.maxTotalDispatches, DEFAULT_MAX_TOTAL_DISPATCHES, 1, 20),
+      maxRetriesPerTicket: clampInt(p.maxRetriesPerTicket, DEFAULT_MAX_RETRIES_PER_TICKET, 1, 6),
+      maxConsecutiveFailures: clampInt(p.maxConsecutiveFailures, DEFAULT_MAX_CONSECUTIVE_FAILURES, 1, 6),
+      pollIntervalMs: clampInt(p.pollIntervalMs, DEFAULT_POLL_MS, 2000, 60000),
+    };
+  }
+
+  function maybeDrainPendingRuns(stopStatus) {
+    clearDrainTimer();
+    if (!Array.isArray(state.pendingRuns) || state.pendingRuns.length === 0) return;
+    // 安全防雪崩护栏：仅 GOAL_SATISFIED 正常收口才允许自动接力；异常/熔断/红线/人工急停一律暂停队列
+    if (stopStatus !== 'GOAL_SATISFIED') {
+      state.queuePaused = true;
+      state.queuePauseReason = '上波停机态为 ' + stopStatus + '，已暂停自动出队以防连锁误跑（剩余 ' + state.pendingRuns.length + ' 条）';
+      persistState();
+      appendAudit('QUEUE_PAUSED', {
+        stopStatus,
+        pendingCount: state.pendingRuns.length,
+        reason: state.queuePauseReason,
+      });
+      log('[auto-driver] queue paused after ' + stopStatus + ' (pending=' + state.pendingRuns.length + ')');
+      return;
+    }
+    if (shuttingDown) return;
+    const executeDrain = () => {
+      drainTimer = null;
+      if (shuttingDown || ACTIVE_STATES.has(state.status) || state.queuePaused) return;
+      if (!Array.isArray(state.pendingRuns) || state.pendingRuns.length === 0) return;
+      const nextRun = state.pendingRuns.shift();
+      persistState();
+      appendAudit('QUEUE_DEQUEUED', {
+        queueId: nextRun.queueId,
+        remainingCount: state.pendingRuns.length,
+        mission: nextRun.mission,
+        ticketIds: nextRun.ticketIds,
+      });
+      try {
+        start(nextRun);
+      } catch (err) {
+        log('[auto-driver] auto-drain start failed (' + nextRun.queueId + '): ' + err.message);
+        state.pendingRuns.unshift(nextRun);
+        state.queuePaused = true;
+        state.queuePauseReason = '自动出队启动失败：' + err.message;
+        persistState();
+        appendAudit('QUEUE_PAUSED', {
+          stopStatus: 'DRAIN_ERROR',
+          pendingCount: state.pendingRuns.length,
+          reason: state.queuePauseReason,
+        });
+      }
+    };
+    drainTimer = setTimeout(executeDrain, queueDrainDelayMs);
+    if (typeof drainTimer.unref === 'function') drainTimer.unref();
+  }
+
   function transitionStop(newStatus, reason, notice, pmSummary) {
     clearTimer();
+    clearDrainTimer();
     state.status = newStatus;
     state.stopReason = reason || '';
     state.stoppedAt = nowFn();
@@ -530,6 +651,7 @@ function createAutoDriver(deps) {
         log('[auto-driver] onStop hook error: ' + e.message);
       }
     }
+    maybeDrainPendingRuns(newStatus);
   }
 
   function buildNightPolicyBlock(effectiveMode, nightLogPath) {
@@ -1172,7 +1294,14 @@ function createAutoDriver(deps) {
             deferredBusyWorkers++;
             continue;
           }
-          break;
+          if (state.counters.consecutiveFailures >= state.limits.maxConsecutiveFailures) {
+            transitionStop(
+              'FUSE_TRIPPED',
+              '连续失败次数达到熔断上限（' + state.counters.consecutiveFailures + '/' + state.limits.maxConsecutiveFailures + '）',
+              '⚠️ 连续派发异常达到熔断上限，已安全停机待人工排查。'
+            );
+          }
+          return state;
         }
       }
       if (dispatchedThisTick > 0 || deferredBusyWorkers > 0) {
@@ -1280,8 +1409,13 @@ function createAutoDriver(deps) {
       ? (projectName ? preferredReviewRole : 'PM_Ops')
       : (upInit === 'PM' ? 'PM' : (rawInit === preferredReviewRole ? preferredReviewRole : 'HUMAN'));
     const reviewRoleId = resolveEffectiveReviewRoleId(p.reviewRoleId || p.reviewRole);
+    clearDrainTimer();
+    const preservedPendingRuns = Array.isArray(state.pendingRuns) ? state.pendingRuns.slice() : [];
 
     state = makeInitialState();
+    state.pendingRuns = preservedPendingRuns;
+    state.queuePaused = false;
+    state.queuePauseReason = '';
     state.runId = 'ad_' + crypto.randomBytes(4).toString('hex');
     state.status = 'RUNNING';
     state.initiator = initiator;
@@ -1334,6 +1468,98 @@ function createAutoDriver(deps) {
       tick();
     }
     return getStatus();
+  }
+
+  function enqueueOrStart(params) {
+    const p = params || {};
+    if (!ACTIVE_STATES.has(state.status)) {
+      const st = start(p);
+      return {
+        ok: true,
+        queued: false,
+        runId: st.state.runId,
+        status: st.state.status,
+        reviewRoleId: st.state.reviewRoleId,
+        scope: st.state.scope,
+        pendingCount: Array.isArray(st.state.pendingRuns) ? st.state.pendingRuns.length : 0,
+      };
+    }
+    if (!Array.isArray(state.pendingRuns)) state.pendingRuns = [];
+    if (state.pendingRuns.length >= MAX_PENDING_RUNS) {
+      const err = new Error('槽位 ' + slotId + ' 排队已达上限（MAX_PENDING_RUNS=' + MAX_PENDING_RUNS + '），请先清理或等待当前波次完成');
+      err.statusCode = 429;
+      throw err;
+    }
+    const entry = normalizeQueuedRun(p);
+    state.pendingRuns.push(entry);
+    persistState();
+    appendAudit('QUEUE_ENQUEUED', {
+      queueId: entry.queueId,
+      position: state.pendingRuns.length,
+      pendingCount: state.pendingRuns.length,
+      mission: entry.mission,
+      ticketIds: entry.ticketIds,
+    });
+    log('[auto-driver] enqueued next run ' + entry.queueId + ' (pos=' + state.pendingRuns.length + ')');
+    return {
+      ok: true,
+      queued: true,
+      queueId: entry.queueId,
+      position: state.pendingRuns.length,
+      pendingCount: state.pendingRuns.length,
+      item: entry,
+    };
+  }
+
+  function cancelQueued(queueId) {
+    const qid = String(queueId || '').trim();
+    if (!qid) {
+      throw new Error('CANCEL_QUEUED 必须提供 queueId（或 "*" 清空该槽队列）');
+    }
+    if (!Array.isArray(state.pendingRuns)) state.pendingRuns = [];
+    if (qid === '*') {
+      const removedCount = state.pendingRuns.length;
+      state.pendingRuns = [];
+      state.queuePaused = false;
+      state.queuePauseReason = '';
+      persistState();
+      appendAudit('QUEUE_CLEARED', { removedCount });
+      return { ok: true, clearedAll: true, removedCount, pendingCount: 0, pendingRuns: [] };
+    }
+    const idx = state.pendingRuns.findIndex((item) => item && item.queueId === qid);
+    if (idx < 0) {
+      const err = new Error('未找到排队项：' + qid);
+      err.statusCode = 404;
+      throw err;
+    }
+    const removed = state.pendingRuns.splice(idx, 1)[0];
+    if (state.pendingRuns.length === 0) {
+      state.queuePaused = false;
+      state.queuePauseReason = '';
+    }
+    persistState();
+    appendAudit('QUEUE_CANCELLED', { queueId: qid, pendingCount: state.pendingRuns.length });
+    return {
+      ok: true,
+      queueId: qid,
+      removed,
+      pendingCount: state.pendingRuns.length,
+      pendingRuns: state.pendingRuns.slice(),
+    };
+  }
+
+  function listQueue() {
+    const list = Array.isArray(state.pendingRuns) ? state.pendingRuns.slice() : [];
+    return {
+      ok: true,
+      slotId,
+      status: state.status,
+      queuePaused: Boolean(state.queuePaused),
+      queuePauseReason: state.queuePauseReason || '',
+      pendingCount: list.length,
+      maxPendingRuns: MAX_PENDING_RUNS,
+      pendingRuns: list,
+    };
   }
 
   function emergencyStop(reason) {
@@ -1393,15 +1619,30 @@ function createAutoDriver(deps) {
       let resultPayload = {};
       try {
         if (action === 'START') {
-          const st = start(cmd);
-          resultPayload = {
-            ok: true,
-            action,
-            runId: st.state.runId,
-            status: st.state.status,
-            reviewRoleId: st.state.reviewRoleId,
-            scope: st.state.scope,
-          };
+          if (cmd.enqueueIfBusy === true) {
+            const res = enqueueOrStart(cmd);
+            resultPayload = Object.assign({ action }, res);
+          } else {
+            const st = start(cmd);
+            resultPayload = {
+              ok: true,
+              action,
+              queued: false,
+              runId: st.state.runId,
+              status: st.state.status,
+              reviewRoleId: st.state.reviewRoleId,
+              scope: st.state.scope,
+            };
+          }
+        } else if (action === 'ENQUEUE_START') {
+          const res = enqueueOrStart(cmd);
+          resultPayload = Object.assign({ action }, res);
+        } else if (action === 'CANCEL_QUEUED') {
+          const res = cancelQueued(cmd.queueId);
+          resultPayload = Object.assign({ action }, res);
+        } else if (action === 'LIST_QUEUE') {
+          const res = listQueue();
+          resultPayload = Object.assign({ action }, res);
         } else if (action === 'ADD_TICKETS') {
           const st = addTicketsToScope(cmd);
           resultPayload = { ok: true, action, runId: st.state.runId, status: st.state.status, scope: st.state.scope };
@@ -1479,7 +1720,9 @@ function createAutoDriver(deps) {
   }
 
   function shutdown() {
+    shuttingDown = true;
     clearTimer();
+    clearDrainTimer();
     if (cmdTimer) {
       clearInterval(cmdTimer);
       cmdTimer = null;
@@ -1491,6 +1734,9 @@ function createAutoDriver(deps) {
 
   return {
     start,
+    enqueueOrStart,
+    cancelQueued,
+    listQueue,
     addTicketsToScope,
     emergencyStop,
     applySignal,
@@ -1510,4 +1756,5 @@ module.exports = {
   ticketMatchesScope,
   formatDateYmd,
   TERMINAL_STATES,
+  MAX_PENDING_RUNS,
 };
