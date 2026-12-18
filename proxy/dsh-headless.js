@@ -241,12 +241,35 @@ function parseDshSessionMeta(filePath, st) {
   };
 }
 
+function loadDshWorkspaceSessionIdSet(opts) {
+  const dshHome = resolveDshHome(opts);
+  const wsFile = path.join(dshHome, 'storages', 'workspace.json');
+  try {
+    if (!fs.existsSync(wsFile)) return null;
+    const raw = JSON.parse(fs.readFileSync(wsFile, 'utf8'));
+    const workspaces = raw && raw.tables && raw.tables.workspaces;
+    if (!workspaces || typeof workspaces !== 'object') return null;
+    const set = new Set();
+    for (const k of Object.keys(workspaces)) {
+      const ws = workspaces[k];
+      if (!ws || !Array.isArray(ws.sessionIds)) continue;
+      for (const sid of ws.sessionIds) {
+        if (typeof sid === 'string' && sid.trim()) set.add(sid.trim());
+      }
+    }
+    return set;
+  } catch (e) {
+    return null;
+  }
+}
+
 function listDshDiskSessions(opts) {
   const o = opts || {};
   const dshHome = resolveDshHome(o);
   const sessionsRoot = path.join(dshHome, 'sessions');
   const results = [];
   if (!fs.existsSync(sessionsRoot)) return results;
+  const wsSessionSet = loadDshWorkspaceSessionIdSet(o);
 
   let wsDirs = [];
   try { wsDirs = fs.readdirSync(sessionsRoot); } catch (e) { return results; }
@@ -271,12 +294,16 @@ function listDshDiskSessions(opts) {
       try { st = fs.statSync(filePath); } catch (e) { continue; }
       const cached = dshFileMetaCache.get(filePath);
       if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-        if (cached.meta) results.push(cached.meta);
+        if (cached.meta) {
+          results.push(Object.assign({}, cached.meta, { inWorkspace: wsSessionSet ? wsSessionSet.has(cached.meta.id) : true }));
+        }
         continue;
       }
       const meta = parseDshSessionMeta(filePath, st);
       dshFileMetaCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, meta });
-      if (meta) results.push(meta);
+      if (meta) {
+        results.push(Object.assign({}, meta, { inWorkspace: wsSessionSet ? wsSessionSet.has(meta.id) : true }));
+      }
     }
   }
 
@@ -291,7 +318,11 @@ function matchDshSessionForRole(roleId, roleLabel, dshSessions, legacyProjectId)
   const legacyLow = String(legacyProjectId || '').trim().toLowerCase();
   const idToken = '_' + rid + '_';
   const roleTag = 'ft-role:' + rid;
-  const adoptableList = dshSessions.filter((x) => x && x.adoptable);
+  // 优先匹配已挂载到 DSH Web 工作区的可见会话，避免被不可见的旧 headless 孤儿会话抢占
+  const adoptableList = dshSessions
+    .filter((x) => x && x.adoptable)
+    .slice()
+    .sort((a, b) => (b.inWorkspace === false ? 0 : 1) - (a.inWorkspace === false ? 0 : 1));
 
   // 优先级 1：标题精确等于 roleId（如用户手动重命名为 Dev_FeiTuCart）或 _roleId_
   for (const s of adoptableList) {
@@ -353,7 +384,8 @@ function loadDshSessionHistory(opts, sessionId, maxMessages) {
     if (!o || typeof o !== 'object') continue;
     const ts = Number(o.time) || Date.now();
     if (o.type === 'user/message') {
-      const text = extractDshContentText(o.data && o.data.content);
+      const content = o.data && (o.data.content || (o.data.message && o.data.message.content));
+      const text = extractDshContentText(content);
       if (text) {
         msgs.push({
           id: 'dsh_u_' + (o.seq || i),
@@ -363,7 +395,8 @@ function loadDshSessionHistory(opts, sessionId, maxMessages) {
         });
       }
     } else if (o.type === 'assistant/message') {
-      const text = extractDshContentText(o.data && o.data.content);
+      const content = o.data && (o.data.content || (o.data.message && o.data.message.content));
+      const text = extractDshContentText(content);
       if (text) {
         msgs.push({
           id: 'dsh_a_' + (o.seq || i),
@@ -630,6 +663,7 @@ module.exports = {
   resolveDshWebPatchFile,
   buildSanitizedHeadlessPatchYaml,
   resolveDshHeadlessPatchFile,
+  loadDshWorkspaceSessionIdSet,
   listDshDiskSessions,
   matchDshSessionForRole,
   loadDshSessionHistory,

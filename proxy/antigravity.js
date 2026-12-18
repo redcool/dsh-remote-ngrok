@@ -15,6 +15,7 @@ const htmlTemplates = require('./templates/html-templates');
 const retryPolicy = require('./retry-policy');
 const atomicStore = require('./atomic-file-store');
 const dshHeadless = require('./dsh-headless');
+const dshWebClientMod = require('./dsh-web-client');
 const codexHeadless = require('./codex-headless');
 const idleWatcherMod = require('./idle-inbox-watcher');
 const flowLoggerMod = require('./flow-logger');
@@ -1107,6 +1108,15 @@ function createAntigravityAdapter(options) {
   const log = typeof opts.log === 'function' ? opts.log : () => {};
   const spawnFn = opts.spawnFn || spawn;
   const dshSpawnFn = opts.dshSpawnFn || spawnFn;
+  const dshWebClient = opts.dshWebClient || dshWebClientMod.createDshWebClient({
+    dshTarget: opts.dshTarget,
+    dshToken: opts.dshToken,
+    dshTokenFile: opts.dshTokenFile,
+    dshTokenProvider: opts.dshTokenProvider,
+    fetchFn: opts.dshFetchFn,
+    waitSliceMs: opts.dshWaitSliceMs,
+    log,
+  });
   const codexSpawnFn = opts.codexSpawnFn || spawnFn;
   const execFileFn = opts.execFileFn || execFile;
 
@@ -1161,8 +1171,15 @@ function createAntigravityAdapter(options) {
     return null;
   }
 
+  function shouldUseDshWebRpc() {
+    if (opts.disableDshWebRpc) return false;
+    if (opts.dshWebClient) return true;
+    if (opts.dshSpawnFn) return false;
+    return Boolean(dshWebClient && dshWebClient.readToken());
+  }
+
   function canLaunchDsh() {
-    return Boolean(opts.dshSpawnFn || dshHeadless.resolveDshLaunchSpec(opts));
+    return Boolean(shouldUseDshWebRpc() || opts.dshSpawnFn || dshHeadless.resolveDshLaunchSpec(opts));
   }
   let cachedHostDesktopName = null;
   function detectWindowsDesktopName() {
@@ -3831,6 +3848,83 @@ function createAntigravityAdapter(options) {
   }
 
   function spawnDshTurn(s, prompt, placeholderMsg) {
+    // 接管已有 DSH 会话时，确保启动 cwd 与该会话原记录的 cwd 一致
+    let runCwd = s.cwd;
+    const diskList = (!opts.disableDshDiskScan && (opts.dshHome || !opts.disablePersistence))
+      ? dshHeadless.listDshDiskSessions(opts)
+      : [];
+    if (s.conversationId && dshHeadless.DSH_SESSION_ID_RE.test(s.conversationId)) {
+      const hit = diskList.find((x) => x && x.id === s.conversationId);
+      if (hit && hit.cwd && fs.existsSync(hit.cwd)) {
+        runCwd = hit.cwd;
+        s.cwd = hit.cwd;
+      }
+    }
+
+    // 优先走本机 dsh web (127.0.0.1:3080) 原生 RPC：
+    // 1) 直接支持 standard preset 会话（如用户在 DSH 中建好的 Dev_FeiTuCart），绕开 headless assertAdoptable 拒绝；
+    // 2) 缺失席位经 workspace/create + session/create + session/rename 创建，用户在 DSH Web 侧边栏立即可见全部会话。
+    if (shouldUseDshWebRpc()) {
+      let targetSid = (s.conversationId && dshHeadless.DSH_SESSION_ID_RE.test(s.conversationId))
+        ? s.conversationId
+        : '';
+      if (targetSid) {
+        const wsSet = (!opts.disableDshDiskScan && (opts.dshHome || !opts.disablePersistence))
+          ? dshHeadless.loadDshWorkspaceSessionIdSet(opts)
+          : null;
+        if (wsSet && wsSet.size > 0 && !wsSet.has(targetSid)) {
+          log('[dsh-web] session ' + targetSid + ' is not attached to any DSH workspace (headless orphan); creating visible DSH Web session');
+          targetSid = '';
+        }
+      }
+      const desiredTitle = (s.projectId && /^[A-Za-z0-9_-]{2,64}$/.test(s.projectId))
+        ? s.projectId
+        : (s.title || '');
+      let rpcFinished = false;
+      const handle = dshWebClient.startDshWebTurn({
+        sessionId: targetSid,
+        cwd: runCwd,
+        title: desiredTitle,
+        prompt,
+        mode: 'queue',
+        onAgEvent: (agEv) => {
+          if (agEv && agEv.event === 'result') rpcFinished = true;
+          handleStreamEvent(s, agEv);
+        },
+        log,
+      });
+      s.proc = handle;
+      s.processActive = true;
+      handle.on('close', (code, signal) => {
+        log('[dsh-web] turn close [' + s.id + '] code=' + code + ' signal=' + signal);
+        if (s.proc === handle) {
+          s.proc = null;
+          s.processActive = false;
+        }
+        if (!rpcFinished) {
+          rpcFinished = true;
+          if (s._userCanceled) {
+            placeholderMsg.status = 'CANCELED';
+            s.currentAssistantMsg = null;
+            s.status = 'idle';
+            broadcast(s, 'status', { status: 'idle', processActive: false, canceled: true, assistantMessage: placeholderMsg, session: serializeSessionSummary(s) });
+            persistSessions();
+          } else {
+            handleStreamEvent(s, {
+              event: 'result',
+              result: {
+                conversation_id: s.conversationId || targetSid || '',
+                status: code === 0 ? 'SUCCESS' : 'ERROR',
+                response: placeholderMsg.text || '',
+                error: code === 0 ? '' : 'DSH Web 会话驱动异常中断',
+              },
+            });
+          }
+        }
+      });
+      return handle;
+    }
+
     const launch = opts.dshSpawnFn
       ? { command: opts.dshBin || 'dsh', prefixArgs: [], resolvedPath: opts.dshBin || 'dsh' }
       : dshHeadless.resolveDshLaunchSpec(opts);
@@ -3838,18 +3932,6 @@ function createAntigravityAdapter(options) {
       throw new Error('本机未找到 dsh 可执行文件，无法唤醒 DSH 会话');
     }
     const webPatchFile = dshHeadless.resolveDshHeadlessPatchFile(opts);
-    // 接管已有 DSH 会话时，确保启动 cwd 与该会话原记录的 cwd 一致，满足 DSH assertAdoptable 校验
-    let runCwd = s.cwd;
-    if (s.conversationId && dshHeadless.DSH_SESSION_ID_RE.test(s.conversationId)) {
-      const diskList = (!opts.disableDshDiskScan && (opts.dshHome || !opts.disablePersistence))
-        ? dshHeadless.listDshDiskSessions(opts)
-        : [];
-      const hit = diskList.find((x) => x && x.id === s.conversationId);
-      if (hit && hit.cwd && fs.existsSync(hit.cwd)) {
-        runCwd = hit.cwd;
-        s.cwd = hit.cwd;
-      }
-    }
     const extraDirs = getExtraDirs().slice();
     if (s.cwd && extraDirs.indexOf(s.cwd) < 0) extraDirs.push(s.cwd);
     const headlessArgs = dshHeadless.buildDshHeadlessArgs({

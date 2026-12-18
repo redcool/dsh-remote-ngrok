@@ -668,7 +668,7 @@ server.on('upgrade', (req, socket, head) => {
 loadSessions();
 // 禁用 Node.js 默认 5 分钟 requestTimeout，防止长连接 SSE (/ag/api/sessions/:id/events) 被静默断连触发频繁重连
 server.requestTimeout = 0;
-const agAdapter = createAntigravityAdapter({ log: logLine });
+const agAdapter = createAntigravityAdapter({ log: logLine, dshTarget: TARGET, dshTokenProvider: loadDshToken });
 process.on('SIGTERM', () => { agAdapter.shutdown(); process.exit(0); });
 process.on('SIGINT', () => { agAdapter.shutdown(); process.exit(0); });
 setInterval(persistSessions, 60000); // 周期性落盘（过期项在 persistSessions 内被裁剪）

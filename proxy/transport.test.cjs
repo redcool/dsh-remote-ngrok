@@ -1577,3 +1577,247 @@ test('file preview media & document kinds (mp4/mp3/pdf/csv/binary) and HTTP Rang
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('dsh-web-client: auth cookie exchange, visible workspace+session creation, adopting standard-preset session & cancel', async () => {
+  const os = require('os');
+  const http = require('http');
+  const dshWebMod = require('./dsh-web-client');
+  const ag = require('./antigravity');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-web-rpc-'));
+  const cartDir = path.join(tmpDir, 'FeiTuCart');
+  const inboxDir = path.join(cartDir, 'SimpleFileBrain', 'Agent_Inbox');
+  const dshHome = path.join(tmpDir, 'dsh_home');
+  fs.mkdirSync(inboxDir, { recursive: true });
+  fs.mkdirSync(path.join(dshHome, 'storages'), { recursive: true });
+  fs.writeFileSync(path.join(inboxDir, 'README.md'), [
+    '| Role ID | 角色 | 平台 | 收件箱 |',
+    '|---|---|---|---|',
+    '| Dev_FeiTuCart | 主程 | DSH | inbox-Dev_FeiTuCart.md |',
+    '| PM_Ops_FeiTuCart | 项目管家 | DSH | inbox-PM_Ops_FeiTuCart.md |',
+  ].join('\n'), 'utf8');
+
+  const VALID_TOKEN = 'test-launch-token-123';
+  const VALID_COOKIE = 'dsh-auth-mock=v1.valid.sig';
+  const workspaces = new Map();
+  const mockSessions = new Map();
+  mockSessions.set('session-existing-dev-001', {
+    id: 'session-existing-dev-001',
+    cwd: tmpDir,
+    title: 'Dev_FeiTuCart',
+    agentPreset: 'standard',
+    cursor: 10,
+    events: [],
+    canceled: false,
+  });
+  fs.writeFileSync(path.join(dshHome, 'storages', 'workspace.json'), JSON.stringify({
+    tables: {
+      workspaces: {
+        ws_existing: { path: tmpDir, title: 'root', sessionIds: ['session-existing-dev-001'] },
+      },
+    },
+  }), 'utf8');
+
+  const rpcCalls = [];
+  let cookieExpireOnce = true;
+
+  const mockDshServer = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'GET' && u.pathname === '/') {
+      if (u.searchParams.get('token') === VALID_TOKEN) {
+        res.writeHead(303, { location: './', 'set-cookie': VALID_COOKIE + '; Path=/; HttpOnly' });
+        res.end();
+        return;
+      }
+      res.writeHead(401);
+      res.end('unauthorized');
+      return;
+    }
+    if (req.method === 'POST' && u.pathname.startsWith('/api/')) {
+      const ck = String(req.headers.cookie || '');
+      if (!ck.includes(VALID_COOKIE)) {
+        res.writeHead(401);
+        res.end('unauthorized');
+        return;
+      }
+      // 测试 401 自动重新换票恢复一次
+      if (cookieExpireOnce && u.pathname === '/api/session/state') {
+        cookieExpireOnce = false;
+        res.writeHead(401);
+        res.end('expired');
+        return;
+      }
+      let raw = '';
+      req.on('data', (c) => { raw += c; });
+      req.on('end', () => {
+        const body = JSON.parse(raw);
+        const method = body.method;
+        const args = (body.payload && body.payload.args) || {};
+        rpcCalls.push({ method, args });
+        const replyOk = (value) => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ type: 'server-response', rpcId: body.rpcId, result: { ok: true, value } }));
+        };
+        if (method === 'workspace/create') {
+          const p = args.request.path;
+          let ws = workspaces.get(p);
+          const created = !ws;
+          if (!ws) {
+            ws = { workspaceId: 'ws_' + (workspaces.size + 1), path: p, title: path.basename(p), sessionIds: [] };
+            workspaces.set(p, ws);
+          }
+          return replyOk({ workspace: ws, created });
+        }
+        if (method === 'session/create') {
+          const wsId = args.request.workspaceId;
+          const sid = 'session-visible-' + (mockSessions.size + 1);
+          const wsObj = Array.from(workspaces.values()).find((w) => w.workspaceId === wsId);
+          if (wsObj) wsObj.sessionIds.push(sid);
+          mockSessions.set(sid, { id: sid, cwd: wsObj ? wsObj.path : cartDir, title: '', agentPreset: 'standard', cursor: 0, events: [], canceled: false });
+          return replyOk({ sessionId: sid, agentPreset: 'standard' });
+        }
+        if (method === 'session/rename') {
+          const s = mockSessions.get(args.request.sessionId);
+          if (s) s.title = args.request.title;
+          return replyOk({ title: args.request.title, seq: 1 });
+        }
+        if (method === 'session/state') {
+          const s = mockSessions.get(args.request.sessionId);
+          return replyOk({ cursor: s.cursor, active: true, running: false, queue: [], pendingInput: [] });
+        }
+        if (method === 'session/prompt') {
+          const s = mockSessions.get(args.request.sessionId);
+          const promptText = args.request.content[0].text;
+          const seq1 = ++s.cursor;
+          const seq2 = ++s.cursor;
+          const seq3 = ++s.cursor;
+          const seq4 = ++s.cursor;
+          s.events.push(
+            { event: { seq: seq1, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'tool-call', id: 'tc_1', name: 'bash', arguments: { cmd: 'echo hi' } }] } } } },
+            { event: { seq: seq2, type: 'tool/result', data: { message: { toolCallId: 'tc_1', content: [{ type: 'text', text: 'hi' }] } } } },
+            { event: { seq: seq3, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '收到指令：' + promptText }] }, usage: { inputTokens: 100, outputTokens: 50, cacheReadTokens: 200, totalTokens: 150 } } } },
+            { event: { seq: seq4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } } },
+          );
+          return replyOk({ accepted: true });
+        }
+        if (method === 'session/wait') {
+          const s = mockSessions.get(args.request.sessionId);
+          return replyOk({ reason: 'idle', state: { cursor: s.cursor, active: true, running: false, queue: [], pendingInput: [] }, output: { records: [], truncated: false } });
+        }
+        if (method === 'session/events') {
+          const s = mockSessions.get(args.request.address.sessionId);
+          return replyOk({ cursor: s.cursor, records: s.events, hasMore: false });
+        }
+        if (method === 'session/cancel') {
+          const s = mockSessions.get(args.request.sessionId);
+          if (s) s.canceled = true;
+          return replyOk({ accepted: true });
+        }
+        res.writeHead(404);
+        res.end('not found');
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => mockDshServer.listen(0, '127.0.0.1', r));
+  const dshPort = mockDshServer.address().port;
+  const dshTarget = 'http://127.0.0.1:' + dshPort;
+
+  const cfgFile = path.join(tmpDir, 'cfg.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    antigravity: {
+      default_cwd: tmpDir,
+      workspaces: [{ id: 'Root', name: 'Root', cwd: tmpDir }],
+      projects: [],
+    },
+  }), 'utf8');
+
+  const adapter = ag.createAntigravityAdapter({
+    cliDataDir: path.join(tmpDir, 'cli'),
+    desktopDataDir: path.join(tmpDir, 'desk'),
+    configFile: cfgFile,
+    sessionsFile: path.join(tmpDir, 'ag_sessions.json'),
+    dshHome,
+    dshTarget,
+    dshToken: VALID_TOKEN,
+    dshWaitSliceMs: 200,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    deferAutoDriverFirstTick: true,
+    disableIdleInboxWatcher: true,
+    disableMemoryArchiveTimer: true,
+    disableMemoryArchiveStartupCheck: true,
+    log: () => {},
+  });
+
+  const agServer = http.createServer((req, res) => adapter.handleRequest(req, res, { log: () => {} }));
+  await new Promise((r) => agServer.listen(0, '127.0.0.1', r));
+  const agPort = agServer.address().port;
+  const reqJson = (method, urlPath, body) => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: agPort, path: urlPath, method, headers: body ? { 'Content-Type': 'application/json' } : {} }, (res) => {
+      let data = '';
+      res.on('data', (c) => { data += c; });
+      res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(data) }));
+    });
+    req.on('error', reject);
+    if (body) req.write(JSON.stringify(body));
+    req.end();
+  });
+
+  try {
+    // 1) 直接驱动已有 standard preset 会话（模拟用户的 Dev_FeiTuCart）
+    const devSess = adapter._internal.createSession({
+      projectId: 'Dev_FeiTuCart',
+      cwd: tmpDir,
+      conversationId: 'session-existing-dev-001',
+      engine: 'dsh',
+      source: 'dsh',
+      title: 'Dev_FeiTuCart',
+    });
+    const send1 = await reqJson('POST', '/ag/api/sessions/' + devSess.id + '/message', { content: '继续' });
+    assert.equal(send1.status, 200);
+    await new Promise((r) => setTimeout(r, 150));
+
+    const snap1 = await reqJson('GET', '/ag/api/sessions/' + devSess.id);
+    assert.equal(snap1.json.session.status, 'idle');
+    assert.equal(snap1.json.session.conversationId, 'session-existing-dev-001');
+    const lastA1 = snap1.json.session.messages[snap1.json.session.messages.length - 1];
+    assert.ok(lastA1.text.includes('收到指令：继续'));
+    assert.equal(lastA1.tools.length, 1);
+    assert.equal(lastA1.tools[0].state, 'DONE');
+    assert.equal(lastA1.usage.total_tokens, 150);
+
+    // 2) 缺失席位 PM_Ops_FeiTuCart 自动经 workspace/create + session/create + session/rename 在 DSH Web 中建立可见会话
+    const notify2 = await reqJson('POST', '/ag/api/roles/PM_Ops_FeiTuCart/notify', { prompt: '请验收本轮产出' });
+    assert.equal(notify2.status, 200);
+    assert.equal(notify2.json.engine, 'dsh');
+    await new Promise((r) => setTimeout(r, 150));
+
+    assert.ok(rpcCalls.some((c) => c.method === 'workspace/create' && c.args.request.path === cartDir));
+    assert.ok(rpcCalls.some((c) => c.method === 'session/create'));
+    assert.ok(rpcCalls.some((c) => c.method === 'session/rename' && c.args.request.title === 'PM_Ops_FeiTuCart'));
+    const wsCreated = workspaces.get(cartDir);
+    assert.ok(wsCreated && wsCreated.sessionIds.length === 1);
+    const createdSid = wsCreated.sessionIds[0];
+    assert.equal(mockSessions.get(createdSid).title, 'PM_Ops_FeiTuCart');
+
+    const snap2 = await reqJson('GET', '/ag/api/sessions/' + notify2.json.sessionId);
+    assert.equal(snap2.json.session.conversationId, createdSid);
+    assert.equal(snap2.json.session.status, 'idle');
+    assert.ok(snap2.json.session.messages[snap2.json.session.messages.length - 1].text.includes('收到指令：请验收本轮产出'));
+
+    // 3) cancelSession 直接透传至 DSH Web session/cancel
+    const directClient = dshWebMod.createDshWebClient({ dshTarget, dshToken: VALID_TOKEN });
+    const cancelRes = await directClient.cancelSession('session-existing-dev-001');
+    assert.equal(cancelRes.accepted, true);
+    assert.equal(mockSessions.get('session-existing-dev-001').canceled, true);
+  } finally {
+    agServer.close();
+    mockDshServer.close();
+    adapter.shutdown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
