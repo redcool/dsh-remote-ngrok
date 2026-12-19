@@ -1,0 +1,655 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { EventEmitter } = require('node:events');
+const { PassThrough } = require('node:stream');
+const { createAntigravityAdapter } = require('./antigravity');
+const harnessesMod = require('./harnesses');
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function makeFakeReqRes(method, urlPath, bodyObj) {
+  const req = new EventEmitter();
+  req.method = method;
+  req.url = urlPath;
+  req.headers = {};
+  req.socket = { remoteAddress: '127.0.0.1', setTimeout() {} };
+
+  let statusCode = 0;
+  let headers = {};
+  const chunks = [];
+  let resolveEnd;
+  const done = new Promise((r) => { resolveEnd = r; });
+  const res = {
+    writeHead(code, h) {
+      statusCode = code;
+      headers = Object.assign({}, h || {});
+    },
+    write(chunk) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8'));
+    },
+    end(chunk) {
+      if (chunk !== undefined) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8'));
+      }
+      resolveEnd({
+        status: statusCode,
+        headers,
+        text: Buffer.concat(chunks).toString('utf8'),
+        json() {
+          return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        },
+      });
+    },
+  };
+
+  setImmediate(() => {
+    if (bodyObj !== undefined) {
+      req.emit('data', Buffer.from(JSON.stringify(bodyObj), 'utf8'));
+    }
+    req.emit('end');
+  });
+
+  return { req, res, done };
+}
+
+async function callApi(adapter, method, urlPath, bodyObj) {
+  const { req, res, done } = makeFakeReqRes(method, urlPath, bodyObj);
+  const handled = await adapter.handleRequest(req, res);
+  assert.equal(handled, true, 'expected adapter to handle ' + method + ' ' + urlPath);
+  return await done;
+}
+
+function createMockAgyProcess(replyText, convId, capturedInputs) {
+  const proc = new EventEmitter();
+  proc.stdin = new PassThrough();
+  proc.stdout = new PassThrough();
+  proc.stderr = new PassThrough();
+  proc.killed = false;
+  proc.kill = () => {
+    proc.killed = true;
+    proc.emit('close', 0, 'SIGTERM');
+  };
+  let buf = '';
+  proc.stdin.on('data', (c) => {
+    buf += c.toString('utf8');
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const obj = JSON.parse(line);
+      const content = obj && obj.message ? String(obj.message.content || '') : '';
+      capturedInputs.push({ engine: 'agy', content });
+      setImmediate(() => {
+        proc.stdout.write(JSON.stringify({
+          event: 'init',
+          conversation_id: convId,
+          init: { cwd: process.cwd(), model: 'gemini-neon', permission_mode: 'bypass', tools: [] },
+        }) + '\n');
+        proc.stdout.write(JSON.stringify({
+          event: 'result',
+          result: { conversation_id: convId, status: 'SUCCESS', response: replyText },
+        }) + '\n');
+      });
+    }
+  });
+  return proc;
+}
+
+function createMockCodexProcess(replyText, threadId, capturedInputs, capturedArgs) {
+  const proc = new EventEmitter();
+  proc.stdin = new PassThrough();
+  proc.stdout = new PassThrough();
+  proc.stderr = new PassThrough();
+  proc.killed = false;
+  proc.kill = () => {
+    proc.killed = true;
+    proc.emit('close', 0, 'SIGTERM');
+  };
+  let stdinText = '';
+  proc.stdin.on('data', (c) => { stdinText += c.toString('utf8'); });
+  proc.stdin.on('end', () => {
+    capturedInputs.push({ engine: 'codex', content: stdinText, args: capturedArgs });
+    setImmediate(() => {
+      proc.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: threadId }) + '\n');
+      proc.stdout.write(JSON.stringify({
+        type: 'item.completed',
+        item: { id: 'msg_1', type: 'agent_message', text: replyText },
+      }) + '\n');
+      proc.stdout.write(JSON.stringify({
+        type: 'turn.completed',
+        usage: { input_tokens: 42, output_tokens: 18 },
+      }) + '\n');
+      proc.stdout.end();
+      proc.emit('close', 0, null);
+    });
+  });
+  return proc;
+}
+
+test('harnesses module: normalizeHarnessId, non-secret codex config summary & handoff summary', () => {
+  assert.equal(harnessesMod.normalizeHarnessId('AGY'), 'agy');
+  assert.equal(harnessesMod.normalizeHarnessId('deepseek'), 'dsh');
+  assert.equal(harnessesMod.normalizeHarnessId('openai-codex'), 'codex');
+  assert.equal(harnessesMod.normalizeHarnessId('unknown', ''), '');
+
+  const tmp = makeTempDir('codex-cfg-');
+  try {
+    fs.writeFileSync(path.join(tmp, 'config.toml'), [
+      'model = "gpt-5.4"',
+      'model_provider = "custom-proxy"',
+      'api_key = "SHOULD_NEVER_BE_READ"',
+      '[profiles.other]',
+      'model = "ignored-section-model"',
+    ].join('\n'), 'utf8');
+    const summary = harnessesMod.readCodexConfigSummary(tmp);
+    assert.equal(summary.model, 'gpt-5.4');
+    assert.equal(summary.provider, 'custom-proxy');
+    assert.equal('api_key' in summary, false);
+
+    const handoff = harnessesMod.buildHarnessHandoffSummary({
+      cwd: 'H:\\demo',
+      messages: [
+        { role: 'system', text: 'sys' },
+        { role: 'user', text: '帮我检查物理模块' },
+        { role: 'assistant', text: '已确认物理模块碰撞框偏移了 2px。' },
+      ],
+    }, 'agy', 'codex');
+    assert.match(handoff, /Antigravity \(AGY\)/);
+    assert.match(handoff, /OpenAI Codex/);
+    assert.match(handoff, /帮我检查物理模块/);
+    assert.match(handoff, /碰撞框偏移/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Multi-Harness API: default harness isolation, per-engine models & mid-session handoff bounce (AGY -> Codex -> AGY)', async () => {
+  const tmp = makeTempDir('multi-harness-');
+  const projDir = path.join(tmp, 'demo-proj');
+  const codexHome = path.join(tmp, 'codex-home');
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.mkdirSync(codexHome, { recursive: true });
+  fs.writeFileSync(path.join(codexHome, 'config.toml'), 'model = "gpt-5.4"\n', 'utf8');
+
+  const cfgPath = path.join(tmp, 'config.json');
+  const origCfg = {
+    proxy_user: 'keep-me',
+    antigravity: {
+      default_mode: 'bypass',
+      projects: [{ id: 'demo', name: 'DemoProj', cwd: projDir }],
+    },
+  };
+  fs.writeFileSync(cfgPath, JSON.stringify(origCfg, null, 2), 'utf8');
+
+  const capturedInputs = [];
+  const agyConvId = '11111111-1111-4111-8111-111111111111';
+  const codexThreadId = '22222222-2222-4222-8222-222222222222';
+  const prefsFile = path.join(tmp, 'exp-3201', 'harness_prefs.json');
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgPath,
+    sessionsFile: path.join(tmp, 'exp-3201', 'ag_sessions.json'),
+    harnessPrefsFile: prefsFile,
+    codexHome,
+    experimentMode: true,
+    experimentLabel: 'Multi-Harness 实验服 :3201',
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    disableIdleInboxWatcher: true,
+    disableMemoryArchiveTimer: true,
+    disableReloadWatcher: true,
+    disableDshDiskScan: true,
+    execFileFn: (bin, args, _opts, cb) => {
+      if (Array.isArray(args) && args.includes('--version')) return cb(null, '0.9.9\n', '');
+      if (Array.isArray(args) && args.includes('models')) return cb(null, 'gemini-neon  Gemini 4 Neon\n', '');
+      return cb(null, '', '');
+    },
+    spawnFn: () => createMockAgyProcess('AGY 收到并处理完毕。', agyConvId, capturedInputs),
+    codexSpawnFn: (_cmd, args) => createMockCodexProcess('Codex 已接力完成检查。', codexThreadId, capturedInputs, args),
+    dshWebClient: {
+      readToken: () => 'fake-dsh-token',
+      listSessions: async () => [],
+      startDshWebTurn: () => {
+        const h = new EventEmitter();
+        h.kill = () => {};
+        return h;
+      },
+      cancelSession: async () => {},
+    },
+  });
+
+  try {
+    // 1. /ag/api/harnesses & /ag/api/status report all 3 harnesses + experimentMode
+    const hRes = await callApi(adapter, 'GET', '/ag/api/harnesses');
+    assert.equal(hRes.status, 200);
+    const hBody = hRes.json();
+    assert.equal(hBody.experimentMode, true);
+    assert.equal(hBody.experimentLabel, 'Multi-Harness 实验服 :3201');
+    assert.equal(hBody.defaultHarness, 'agy');
+    assert.deepEqual(hBody.harnesses.map((x) => x.id), ['agy', 'dsh', 'codex']);
+    assert.equal(hBody.harnesses.every((x) => x.available === true), true);
+
+    // 2. Setting default harness in experiment mode persists to isolated harnessPrefsFile and NEVER mutates config.json
+    const defRes = await callApi(adapter, 'POST', '/ag/api/harnesses/default', { engine: 'codex' });
+    assert.equal(defRes.status, 200);
+    assert.equal(defRes.json().defaultHarness, 'codex');
+    assert.equal(fs.existsSync(prefsFile), true);
+    const cfgDisk = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    assert.equal(cfgDisk.default_harness, undefined);
+
+    // 3. Per-engine models endpoint
+    const codexModels = (await callApi(adapter, 'GET', '/ag/api/models?engine=codex')).json();
+    assert.equal(codexModels.engine, 'codex');
+    assert.equal(codexModels.defaultModel, 'gpt-5.4');
+    assert.ok(codexModels.models.some((m) => m.id === 'gpt-5.4'));
+
+    // 4. Create session explicitly on AGY (overrides defaultHarness=codex)
+    const createRes = await callApi(adapter, 'POST', '/ag/api/sessions', {
+      projectId: 'demo',
+      title: '跨引擎实验对话',
+      engine: 'agy',
+      mode: 'bypass',
+    });
+    assert.equal(createRes.status, 201);
+    const sess = createRes.json().session;
+    assert.equal(sess.engine, 'agy');
+
+    // 5. Turn 1 on AGY
+    const m1 = await callApi(adapter, 'POST', '/ag/api/sessions/' + sess.id + '/message', { content: '第一轮请 AGY 分析目录结构' });
+    assert.equal(m1.status, 200);
+    await new Promise((r) => setTimeout(r, 80));
+
+    // 6. Switch mid-session AGY -> Codex
+    const sw1 = await callApi(adapter, 'POST', '/ag/api/sessions/' + sess.id + '/harness', { engine: 'codex' });
+    assert.equal(sw1.status, 200);
+    const sw1Body = sw1.json();
+    assert.equal(sw1Body.changed, true);
+    assert.equal(sw1Body.session.engine, 'codex');
+    assert.equal(sw1Body.session.conversationId, '');
+    assert.equal(sw1Body.session.harnessThreads.agy, agyConvId);
+    assert.match(sw1Body.message.text, /AGY → ⚡ Codex/);
+
+    // 7. Turn 2 on Codex should silently receive AGY handoff context while keeping user bubble clean
+    const m2 = await callApi(adapter, 'POST', '/ag/api/sessions/' + sess.id + '/message', { content: '第二轮请 Codex 继续补单测' });
+    assert.equal(m2.status, 200);
+    assert.equal(m2.json().message.text, '第二轮请 Codex 继续补单测');
+    await new Promise((r) => setTimeout(r, 80));
+
+    const codexTurnInput = capturedInputs.find((x) => x.engine === 'codex');
+    assert.ok(codexTurnInput, 'expected codex turn to run');
+    assert.match(codexTurnInput.content, /跨引擎接力上下文/);
+    assert.match(codexTurnInput.content, /第一轮请 AGY 分析目录结构/);
+    assert.match(codexTurnInput.content, /第二轮请 Codex 继续补单测/);
+
+    // 8. Switch back Codex -> AGY restores original AGY conversationId thread!
+    const sw2 = await callApi(adapter, 'POST', '/ag/api/sessions/' + sess.id + '/harness', { engine: 'agy' });
+    assert.equal(sw2.status, 200);
+    const sw2Body = sw2.json();
+    assert.equal(sw2Body.session.engine, 'agy');
+    assert.equal(sw2Body.session.conversationId, agyConvId);
+    assert.equal(sw2Body.session.harnessThreads.codex, codexThreadId);
+    assert.match(sw2Body.message.text, /已恢复该引擎原线程/);
+  } finally {
+    adapter.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Web AG Multi-Harness UI gates: HTML < 350 lines and client ES5-clean', () => {
+  const html = fs.readFileSync(path.join(__dirname, 'antigravity.html'), 'utf8');
+  const htmlLines = html.split(/\r?\n/).length;
+  assert.ok(htmlLines < 350, 'antigravity.html must stay < 350 lines, got ' + htmlLines);
+  assert.match(html, /id="btnHarnessPicker"/);
+
+  const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+  assert.match(clientJs, /switchActiveSessionHarness/);
+  assert.match(clientJs, /openNewSessionModal/);
+  assert.match(clientJs, /renderExperimentBanner/);
+  assert.match(clientJs, /切换 DSH 模型/);
+  // Strict ES5 check: no const/let/arrow declarations in client JS
+  assert.equal(/^\s*(?:const|let)\s+/m.test(clientJs), false, 'antigravity-client.js must remain strict ES5');
+
+  const hubHtml = fs.readFileSync(path.join(__dirname, 'templates', 'hub.html'), 'utf8');
+  assert.match(hubHtml, /id="adTargetModel"/);
+  const serverJs = fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8');
+  assert.match(serverJs, /SESSION_COOKIE_NAME/);
+  assert.match(serverJs, /dsh_session_/);
+});
+
+test('DSH modelCatalog + auto-driver target model & roleModels dispatch override', async () => {
+  const { createAutoDriver } = require('./auto-driver');
+  const tmp = makeTempDir('ad-model-');
+  const inboxDir = path.join(tmp, 'SimpleFileBrain', 'Agent_Inbox');
+  fs.mkdirSync(inboxDir, { recursive: true });
+  fs.writeFileSync(path.join(inboxDir, 'inbox-ToolsDev.md'), [
+    '# 收件箱 — ToolsDev',
+    '',
+    '### [DISPATCHED] T-20261219-901 | 验证目标模型派发',
+    '- **from**: PM',
+    '- **to**: ToolsDev',
+    '- **priority**: P0',
+    '- **created**: 2026-12-19 12:00',
+    '- **detail**: 测试 auto-driver model 参数透传',
+    '- **reply**: （待处理）',
+  ].join('\n'), 'utf8');
+  fs.writeFileSync(path.join(inboxDir, 'inbox-PM_Ops.md'), '# 收件箱 — PM_Ops\n', 'utf8');
+
+  const dispatched = [];
+  const fakeSessions = new Map();
+  const driver = createAutoDriver({
+    getInboxDir: () => inboxDir,
+    getProjects: () => [{ id: 'ToolsDev', name: 'ToolsDev', cwd: tmp }],
+    hasRoleSession: () => true,
+    dispatchRolePrompt: ({ roleId, prompt, ticketId, model, effort }) => {
+      dispatched.push({ roleId, ticketId, model, effort });
+      const sid = 'sess_' + dispatched.length;
+      fakeSessions.set(sid, { id: sid, status: 'running', messages: [] });
+      return { sessionId: sid, cwd: tmp };
+    },
+    getSessionById: (sid) => fakeSessions.get(sid) || null,
+    cancelSession: () => {},
+    rootDir: tmp,
+    disableTimer: true,
+    disableCommandWatcher: true,
+    deferFirstTick: true,
+  });
+
+  try {
+    const started = driver.start({
+      initiator: 'PM',
+      mission: '验证目标模型指定',
+      mode: 'night',
+      model: 'gemini-neon',
+      effort: 'high',
+      roleModels: 'ToolsDev=litellm-funplus::dashscope/deepseek-v4.1-flash-1214',
+    });
+    assert.equal(started.state.targetModel, 'gemini-neon');
+    assert.equal(started.state.targetEffort, 'high');
+    assert.equal(started.state.roleModels.ToolsDev, 'litellm-funplus::dashscope/deepseek-v4.1-flash-1214');
+
+    driver.tick();
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0].roleId, 'ToolsDev');
+    assert.equal(dispatched[0].model, 'litellm-funplus::dashscope/deepseek-v4.1-flash-1214');
+    assert.equal(dispatched[0].effort, 'high');
+
+    // Finish ToolsDev ticket -> review role should receive global fallback targetModel 'gemini-neon'
+    fs.writeFileSync(path.join(inboxDir, 'inbox-ToolsDev.md'), [
+      '# 收件箱 — ToolsDev',
+      '',
+      '### [DONE] T-20261219-901 | 验证目标模型派发',
+      '- **from**: PM',
+      '- **to**: ToolsDev',
+      '- **priority**: P0',
+      '- **created**: 2026-12-19 12:00',
+      '- **detail**: 测试 auto-driver model 参数透传',
+      '- **reply**: 已完成',
+    ].join('\n'), 'utf8');
+    fakeSessions.get('sess_1').status = 'idle';
+    driver.tick();
+    assert.equal(dispatched.length, 2);
+    assert.equal(dispatched[1].model, 'gemini-neon');
+    assert.equal(dispatched[1].effort, 'high');
+
+    // Enqueued run also preserves model/effort/roleModels
+    const enq = driver.enqueueOrStart({
+      initiator: 'PM',
+      mission: '第二波任务',
+      model: 'gpt-6-astra',
+      effort: 'medium',
+    });
+    assert.equal(enq.queued, true);
+    const qList = driver.listQueue().pendingRuns;
+    assert.equal(qList.length, 1);
+    assert.equal(qList[0].model, 'gpt-6-astra');
+    assert.equal(qList[0].effort, 'medium');
+  } finally {
+    driver.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // Verify DSH modelCatalog flattening via harnessRegistry
+  const reg = harnessesMod.createHarnessRegistry({
+    shouldUseDshWebRpc: () => true,
+    canLaunchDsh: () => true,
+    getDshModelCatalog: async () => ({
+      default: { provider: 'litellm-funplus', model: 'dashscope/deepseek-v4.1-flash-1214' },
+      groups: [
+        {
+          id: 'litellm-funplus',
+          name: 'LiteLLM FunPlus',
+          models: [{ id: 'dashscope/deepseek-v4.1-flash-1214', name: 'DeepSeek v4.1 Flash', reasoning: { efforts: [{ id: 'medium' }] } }],
+        },
+      ],
+    }),
+  });
+  const dshModels = await reg.listModelsForHarness('dsh', true);
+  assert.equal(dshModels.engine, 'dsh');
+  assert.equal(dshModels.defaultModel, 'litellm-funplus::dashscope/deepseek-v4.1-flash-1214');
+  assert.equal(dshModels.models.length, 1);
+  assert.equal(dshModels.models[0].id, 'litellm-funplus::dashscope/deepseek-v4.1-flash-1214');
+  assert.equal(dshModels.models[0].group, 'LiteLLM FunPlus');
+});
+
+test('dsh-web-client: permissionMode sync via commands/execute & streaming continues after input-required approval', async () => {
+  const dshWebClientMod = require('./dsh-web-client');
+  const rpcLog = [];
+  let waitCalls = 0;
+
+  const client = dshWebClientMod.createDshWebClient({
+    dshTarget: 'http://127.0.0.1:3080',
+    dshToken: 'test-token',
+    waitSliceMs: 120,
+    fetchFn: async (url, init) => {
+      const u = String(url);
+      if (u.includes('/?token=')) {
+        return {
+          status: 302,
+          ok: true,
+          headers: { get: (k) => (k.toLowerCase() === 'set-cookie' ? 'dsh_auth=ok; Path=/' : '') },
+          text: async () => '',
+        };
+      }
+      const m = /\/api\/(.+)$/.exec(u);
+      const method = m ? m[1] : '';
+      const rawBody = init && init.body ? JSON.parse(init.body) : {};
+      const body = (rawBody && rawBody.payload && rawBody.payload.args) ? rawBody.payload.args : rawBody;
+      rpcLog.push({ method, body });
+
+      let value = {};
+      if (method === 'session/state') {
+        value = { cursor: 1, running: false, queue: [] };
+      } else if (method === 'commands/execute') {
+        value = { result: { kind: 'ok' } };
+      } else if (method === 'session/prompt') {
+        value = { accepted: true };
+      } else if (method === 'session/wait') {
+        waitCalls++;
+        if (waitCalls === 1) {
+          value = { reason: 'input-required', state: { cursor: 2, running: true, pendingInput: ['approval'], queue: [] } };
+        } else {
+          value = { reason: 'idle', state: { cursor: 4, running: false, pendingInput: [], queue: [] } };
+        }
+      } else if (method === 'session/events') {
+        if (waitCalls === 1) {
+          value = {
+            cursor: 2,
+            records: [
+              { event: { seq: 2, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '正在请求执行命令...' }] } } } },
+            ],
+          };
+        } else {
+          value = {
+            cursor: 4,
+            records: [
+              { event: { seq: 2, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '正在请求执行命令...' }] } } } },
+              { event: { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '授权通过，任务已全部完成！' }] } } } },
+              { event: { seq: 4, type: 'turn/end', data: { reason: { kind: 'completed' } } } },
+            ],
+          };
+        }
+      }
+      return {
+        status: 200,
+        ok: true,
+        headers: { get: () => 'application/json' },
+        text: async () => JSON.stringify({ result: { ok: true, value } }),
+      };
+    },
+  });
+
+  assert.equal(client.mapAgModeToDshPermissionPreset('bypass'), 'danger-full-access');
+  assert.equal(client.mapAgModeToDshPermissionPreset('plan'), 'read-only');
+  assert.equal(client.mapAgModeToDshPermissionPreset('auto'), 'workspace-write');
+
+  const events = [];
+  const inputStates = [];
+  await new Promise((resolve, reject) => {
+    const h = client.startDshWebTurn({
+      sessionId: 'session-12345678',
+      cwd: process.cwd(),
+      prompt: '请执行检查',
+      permissionMode: 'bypass',
+      onInputRequired: (info) => inputStates.push(Boolean(info && info.active)),
+      onAgEvent: (ev) => events.push(ev),
+    });
+    h.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error('unexpected close code ' + code));
+    });
+  });
+
+  const permCall = rpcLog.find((x) => x.method === 'commands/execute');
+  assert.ok(permCall, 'expected commands/execute to sync permission preset');
+  assert.equal(permCall.body.line, '/permission danger-full-access');
+  assert.equal(permCall.body.agentId, 'session-12345678');
+
+  // Verify input-required toggled true -> false WITHOUT aborting turn, and final reply arrived!
+  assert.deepEqual(inputStates, [true, false]);
+  const resEv = events.find((e) => e && e.event === 'result');
+  assert.ok(resEv, 'expected final result event');
+  assert.equal(resEv.result.status, 'SUCCESS');
+  assert.match(resEv.result.response, /授权通过，任务已全部完成/);
+});
+
+test('external harness discovery: DSH workspaces (excluding archived) + Codex projects & rollout history replay', () => {
+  const discovery = require('./harnesses/discovery');
+  const tmp = makeTempDir('ext-disc-');
+  const projA = path.join(tmp, 'ProjA');
+  const projB = path.join(tmp, 'ProjB');
+  fs.mkdirSync(projA, { recursive: true });
+  fs.mkdirSync(projB, { recursive: true });
+
+  // Fake DSH home
+  const dshHome = path.join(tmp, 'dsh-home');
+  fs.mkdirSync(path.join(dshHome, 'storages'), { recursive: true });
+  fs.writeFileSync(path.join(dshHome, 'storages', 'workspace.json'), JSON.stringify({
+    global: { archivedSessionIds: ['session-archived01'] },
+    tables: {
+      workspaces: {
+        ws_1: { cwd: projA, sessionIds: ['session-active0001', 'session-archived01'] },
+      },
+    },
+  }), 'utf8');
+
+  // Fake Codex home
+  const codexHome = path.join(tmp, 'codex-home');
+  const sessDir = path.join(codexHome, 'sessions', '2026', '12', '19');
+  fs.mkdirSync(sessDir, { recursive: true });
+  const tid = '33333333-3333-4333-8333-333333333333';
+  fs.writeFileSync(path.join(codexHome, '.codex-global-state.json'), JSON.stringify({
+    'local-projects': {
+      p1: { id: 'p1', name: 'MyCodexProject', rootPaths: [projB], updatedAt: 1790000000000 },
+    },
+    'thread-project-assignments': {
+      [tid]: { projectKind: 'local', projectId: 'p1' },
+    },
+  }), 'utf8');
+  fs.writeFileSync(path.join(codexHome, 'session_index.jsonl'), JSON.stringify({
+    id: tid,
+    thread_name: 'Refactor Codex Pipeline',
+    updated_at: '2026-12-19T08:00:00Z',
+  }) + '\n', 'utf8');
+  fs.writeFileSync(path.join(sessDir, 'rollout-2026-12-19-' + tid + '.jsonl'), [
+    JSON.stringify({ type: 'session_meta', payload: { id: tid, cwd: projB } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '# AGENTS.md instructions skipped' }] } }),
+    JSON.stringify({ type: 'event_msg', timestamp: '2026-12-19T08:00:01Z', payload: { type: 'user_message', message: '帮我重构管线' } }),
+    JSON.stringify({ type: 'event_msg', timestamp: '2026-12-19T08:00:05Z', payload: { type: 'agent_message', message: '已完成管线重构并跑通单测。' } }),
+  ].join('\n') + '\n', 'utf8');
+
+  try {
+    const liveMap = new Map([['session-active0001', { running: true, title: 'Live DSH Session', updatedAt: 1790000005000 }]]);
+    const groups = discovery.discoverExternalHarnessGroups({ dshHome, codexHome, disableDshDiskScan: true }, liveMap);
+    assert.equal(groups.length, 2);
+    const dshGrp = groups.find((g) => g.id === 'dsh');
+    assert.equal(dshGrp.projectCount, 1);
+    assert.equal(dshGrp.projects[0].sessions.length, 1); // archived excluded
+    assert.equal(dshGrp.projects[0].sessions[0].title, 'Live DSH Session');
+    assert.equal(dshGrp.projects[0].sessions[0].running, true);
+
+    const codexGrp = groups.find((g) => g.id === 'codex');
+    assert.equal(codexGrp.projectCount, 1);
+    assert.equal(codexGrp.projects[0].name, 'MyCodexProject');
+    assert.equal(codexGrp.projects[0].sessions[0].conversationId, tid);
+    assert.equal(codexGrp.projects[0].sessions[0].title, 'Refactor Codex Pipeline');
+
+    const hist = discovery.loadCodexSessionHistory({ codexHome }, tid, 20);
+    assert.equal(hist.length, 2);
+    assert.equal(hist[0].role, 'user');
+    assert.equal(hist[0].text, '帮我重构管线');
+    assert.equal(hist[1].role, 'assistant');
+    assert.match(hist[1].text, /已完成管线重构/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('win-hidden-spawn: wraps worker CLI into FT_HiddenWorkers and preserves stdio/exitCode on Windows', async () => {
+  const winHiddenSpawn = require('./win-hidden-spawn');
+  const cp = require('node:child_process');
+  if (process.platform !== 'win32') return;
+
+  const statusOn = winHiddenSpawn.getHiddenDesktopStatus({ hiddenWorkerDesktop: true }, {});
+  assert.equal(statusOn.launcherReady, true);
+  assert.equal(statusOn.enabled, true);
+  assert.equal(statusOn.desktopName, 'FT_HiddenWorkers');
+
+  const wrapped = winHiddenSpawn.wrapHiddenDesktopCommand(process.execPath, ['-v'], { hiddenWorkerDesktop: true }, {});
+  assert.equal(wrapped.wrapped, true);
+  assert.equal(wrapped.args[0], 'FT_HiddenWorkers');
+  assert.equal(wrapped.args[1], process.execPath);
+  assert.equal(wrapped.args[2], '-v');
+
+  const unwrapped = winHiddenSpawn.wrapHiddenDesktopCommand(process.execPath, ['-v'], { hiddenWorkerDesktop: false }, {});
+  assert.equal(unwrapped.wrapped, false);
+  assert.equal(unwrapped.command, process.execPath);
+
+  // Live pipe + exit code test through real win-hidden-exec.exe
+  const out = await new Promise((resolve, reject) => {
+    const child = cp.spawn(
+      wrapped.command,
+      [
+        'FT_HiddenWorkers',
+        process.execPath,
+        '-e',
+        'process.stdin.setEncoding("utf8");let s="";process.stdin.on("data",c=>s+=c);process.stdin.on("end",()=>{process.stdout.write("HID:"+s.trim());process.exit(0);});',
+      ],
+      { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }
+    );
+    let buf = '';
+    child.stdout.on('data', (c) => { buf += c.toString('utf8'); });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, buf }));
+    child.stdin.end('ping-hidden\n');
+  });
+  assert.equal(out.code, 0);
+  assert.equal(out.buf, 'HID:ping-hidden');
+});

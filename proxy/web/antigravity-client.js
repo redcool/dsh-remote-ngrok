@@ -12,6 +12,14 @@
     wsExpanded: {},
     wsShowAll: {},
     models: [],
+    modelsByEngine: {},
+    harnesses: [],
+    harnessGroups: [],
+    extGroupExpanded: {},
+    extProjExpanded: {},
+    defaultHarness: 'agy',
+    experimentMode: false,
+    experimentLabel: '',
     sessions: [],
     desktopConversations: [],
     cliConversations: [],
@@ -240,6 +248,7 @@
   var elHandoffDocPreview = document.getElementById('handoffDocPreview');
   var elSelModel = document.getElementById('selModel');
   var elSelMode = document.getElementById('selMode');
+  var elBtnHarnessPicker = document.getElementById('btnHarnessPicker');
   var elBtnModelPicker = document.getElementById('btnModelPicker');
   var elBtnModeToggle = document.getElementById('btnModeToggle');
   var elTabProjects = document.getElementById('tabProjects');
@@ -573,8 +582,9 @@
     elHdrTitle.textContent = s.title || s.projectName || 'Antigravity';
     var parts = [];
     if (s.projectName) parts.push(s.projectName);
-    if (s.engine === 'dsh') parts.push('DSH');
-    else if (s.engine === 'codex') parts.push('Codex');
+    if (s.engine === 'dsh') parts.push('🌊 DSH');
+    else if (s.engine === 'codex') parts.push('⚡ Codex');
+    else parts.push('✦ AGY');
     if (s.status === 'running') parts.push('执行中...');
     else if (s.processActive) parts.push('常驻就绪');
     else parts.push('待机');
@@ -596,6 +606,7 @@
     elSelModel.value = s.model || '';
     elSelMode.value = s.mode || 'bypass';
     if (typeof updateComposerMetaBar === 'function') updateComposerMetaBar();
+    if (typeof renderDshApprovalBar === 'function') renderDshApprovalBar();
     elBtnSyncDesktop.style.display = s.hasDesktopOrigin ? 'inline-flex' : 'none';
     elBtnHandoff.style.display = s.syncFile ? 'inline-flex' : 'none';
     elSyncBanner.className = (s.hasDesktopOrigin && s.desktopNewer) ? 'sync-banner show' : 'sync-banner';
@@ -3358,7 +3369,98 @@
           '</div>';
       }
       if (elCntProj) elCntProj.textContent = String(visibleWsCnt);
-      elWsTree.innerHTML = projHtml || '<div class="item-sub" style="padding:10px">暂无项目，点上方「+ 添加项目」挂载目录</div>';
+      var extHtml = '';
+      var hGroups = Array.isArray(state.harnessGroups) ? state.harnessGroups : [];
+      if (hGroups.length > 0) {
+        var grpBlocks = '';
+        for (var hgi = 0; hgi < hGroups.length; hgi++) {
+          var hg = hGroups[hgi];
+          if (!hg || !Array.isArray(hg.projects) || !hg.projects.length) continue;
+          var grpMatches = matchesFilter((hg.name || '') + ' ' + (hg.engine || ''));
+          var matchedProjs = [];
+          for (var hpi = 0; hpi < hg.projects.length; hpi++) {
+            var hp = hg.projects[hpi];
+            if (!hp) continue;
+            var pMatch = grpMatches || matchesFilter((hp.name || '') + ' ' + (hp.cwd || ''));
+            var rawPSess = Array.isArray(hp.sessions) ? hp.sessions : [];
+            var pSess = [];
+            for (var hsi = 0; hsi < rawPSess.length; hsi++) {
+              var hs = rawPSess[hsi];
+              if (!hs) continue;
+              if (pMatch || matchesFilter((hs.title || '') + ' ' + (hs.conversationId || ''))) {
+                pSess.push(hs);
+              }
+            }
+            if (pMatch || pSess.length > 0) {
+              matchedProjs.push({ proj: hp, sessions: pSess });
+            }
+          }
+          if (hasQuery && matchedProjs.length === 0) continue;
+          var grpOpen = hasQuery ? true : Boolean(state.extGroupExpanded[hg.id]);
+          var grpBody = '';
+          if (grpOpen) {
+            grpBody += '<div class="ext-grp-body">';
+            for (var mpi = 0; mpi < matchedProjs.length; mpi++) {
+              var mp = matchedProjs[mpi].proj;
+              var mpSess = matchedProjs[mpi].sessions;
+              var projOpen = hasQuery ? true : Boolean(state.extProjExpanded[mp.id]);
+              var pSessHtml = '';
+              if (projOpen) {
+                pSessHtml += '<div class="ext-proj-sessions">';
+                if (mpSess.length === 0) {
+                  pSessHtml += '<div class="item-sub" style="padding:3px 4px">暂无历史会话，点右侧 + 新建</div>';
+                } else {
+                  for (var msi = 0; msi < mpSess.length; msi++) {
+                    var ms = mpSess[msi];
+                    var isActExt = Boolean(state.activeSession && state.activeSession.conversationId && state.activeSession.conversationId === ms.conversationId);
+                    var runDot = ms.running ? '<span class="dot run" style="flex:0 0 auto"></span>' : '';
+                    pSessHtml += '<button class="ext-sess-row' + (isActExt ? ' active' : '') + '" type="button" ' +
+                      'data-ext-open-sess="' + escHtml(ms.conversationId) + '" ' +
+                      'data-ext-engine="' + escHtml(hg.engine) + '" ' +
+                      'data-ext-cwd="' + escHtml(ms.cwd || mp.cwd || '') + '" ' +
+                      'data-ext-title="' + escHtml(ms.title || mp.name || '') + '" ' +
+                      'title="' + escHtml((ms.title || '') + '\n' + (ms.cwd || mp.cwd || '')) + '">' +
+                      runDot +
+                      '<span class="ext-sess-title">' + escHtml(ms.title || ms.conversationId.slice(0, 14)) + '</span>' +
+                    '</button>';
+                  }
+                }
+                pSessHtml += '</div>';
+              }
+              grpBody += '<div class="ext-proj-node">' +
+                '<div class="ext-proj-head" data-ext-proj-toggle="' + escHtml(mp.id) + '" title="' + escHtml(mp.cwd || '') + '">' +
+                  '<span class="ext-proj-left">' +
+                    '<span class="ws-caret">' + (projOpen ? '▾' : '▸') + '</span>' +
+                    '<span class="ext-proj-name">' + escHtml(mp.name || mp.cwd) + '</span>' +
+                    '<span class="ext-grp-cnt">(' + mpSess.length + ')</span>' +
+                  '</span>' +
+                  '<button class="ws-icon-btn" type="button" data-ext-new-sess="' + escHtml(mp.cwd || '') + '" data-ext-engine="' + escHtml(hg.engine) + '" data-ext-name="' + escHtml(mp.name || '') + '" title="在此外部项目目录新建 ' + escHtml(hg.engine.toUpperCase()) + ' 会话">＋</button>' +
+                '</div>' +
+                pSessHtml +
+              '</div>';
+            }
+            grpBody += '</div>';
+          }
+          grpBlocks += '<div class="ext-grp-node">' +
+            '<div class="ext-grp-head" data-ext-grp-toggle="' + escHtml(hg.id) + '">' +
+              '<span class="ext-grp-left">' +
+                '<span class="ws-caret">' + (grpOpen ? '▾' : '▸') + '</span>' +
+                '<span>' + escHtml(hg.icon || '🔌') + '</span>' +
+                '<span>' + escHtml(hg.name || hg.id) + '</span>' +
+              '</span>' +
+              '<span class="ext-grp-cnt">' + matchedProjs.length + ' 项目 · ' + (hg.sessionCount || 0) + ' 会话</span>' +
+            '</div>' +
+            grpBody +
+          '</div>';
+        }
+        if (grpBlocks) {
+          extHtml = '<div class="ext-harness-sec">' +
+            '<div class="ext-harness-sec-lbl"><span>🔌 其他 Harness 已有项目群（只读发现）</span></div>' +
+            grpBlocks +
+          '</div>';
+        }
+      }
+      elWsTree.innerHTML = (projHtml || '<div class="item-sub" style="padding:10px">暂无项目，点上方「+ 添加项目」挂载目录</div>') + extHtml;
     }
 
     // 2. 🏢 工作室视图（FT 联邦工作室流程：只展示含 SimpleFileBrain/ 的工作室 -> 中台 / 项目 5 席，状态灯 100% 统一）
@@ -4168,6 +4270,7 @@
           state.activeSession.processActive = d.session.processActive;
           state.activeSession.model = d.session.model;
           state.activeSession.mode = d.session.mode;
+          state.activeSession.dshWaitingApproval = d.session.dshWaitingApproval || null;
           state.activeSession.hasDesktopOrigin = d.session.hasDesktopOrigin;
           state.activeSession.desktopNewer = d.session.desktopNewer;
         } else {
@@ -4226,6 +4329,15 @@
         }
         renderPendingQueue();
         putCachedSessionEntry(sid, state.activeSession, undefined);
+      } catch (err) {}
+    });
+
+    es.addEventListener('input_required', function(e) {
+      try {
+        var d = JSON.parse(e.data);
+        if (!state.activeSession || sid !== state.activeId) return;
+        state.activeSession.dshWaitingApproval = (d && d.active) ? (d.dshWaitingApproval || { active: true, pendingKinds: ['approval'] }) : null;
+        renderDshApprovalBar();
       } catch (err) {}
     });
 
@@ -4616,6 +4728,7 @@
       if (Array.isArray(data.workspaces)) state.workspaces = data.workspaces;
       if (data.defaultWorkspaceId) state.defaultWorkspaceId = data.defaultWorkspaceId;
       if (Array.isArray(data.studios)) state.studios = data.studios;
+      if (Array.isArray(data.harnessGroups)) state.harnessGroups = data.harnessGroups;
       renderDrawerLists();
     }).catch(function(){});
   }
@@ -4813,19 +4926,37 @@
     positionMenuPop(anchorEl);
   }
 
-  function loadModels() {
-    api('GET', '/ag/api/models').then(function(data) {
-      state.models = data.models || [];
-      var cur = state.activeSession ? (state.activeSession.model || '') : '';
-      var html = '<option value="">CLI 默认</option>';
-      for (var i = 0; i < state.models.length; i++) {
-        var m = state.models[i];
-        html += '<option value="' + escHtml(m.id) + '">' + escHtml(m.label + ' (' + m.id + ')') + '</option>';
+  function loadModelsForEngine(engineId, cb) {
+    var eng = engineId === 'dsh' ? 'dsh' : (engineId === 'codex' ? 'codex' : 'agy');
+    api('GET', '/ag/api/models?engine=' + encodeURIComponent(eng)).then(function(data) {
+      var list = (data && Array.isArray(data.models)) ? data.models : [];
+      state.modelsByEngine[eng] = {
+        models: list,
+        defaultModel: (data && data.defaultModel) ? String(data.defaultModel) : '',
+        note: (data && data.note) ? String(data.note) : ''
+      };
+      if (eng === 'agy') {
+        state.models = list;
+        var cur = state.activeSession ? (state.activeSession.model || '') : '';
+        var html = '<option value="">CLI 默认</option>';
+        for (var i = 0; i < state.models.length; i++) {
+          var m = state.models[i];
+          html += '<option value="' + escHtml(m.id) + '">' + escHtml(m.label + ' (' + m.id + ')') + '</option>';
+        }
+        elSelModel.innerHTML = html;
+        elSelModel.value = cur;
       }
-      elSelModel.innerHTML = html;
-      elSelModel.value = cur;
       if (typeof updateComposerMetaBar === 'function') updateComposerMetaBar();
-    }).catch(function(){});
+      if (typeof cb === 'function') cb(state.modelsByEngine[eng]);
+    }).catch(function(){
+      if (typeof cb === 'function') cb(null);
+    });
+  }
+
+  function loadModels() {
+    loadModelsForEngine('agy');
+    loadModelsForEngine('dsh');
+    loadModelsForEngine('codex');
   }
 
   function autoResize() {
@@ -9116,20 +9247,127 @@
     return null;
   }
 
+  var DEFAULT_HARNESS_FALLBACK = [
+    { id: 'agy', label: 'Antigravity (AGY)', shortLabel: 'AGY', icon: '✦', available: true, detail: 'Antigravity CLI', defaultModel: '' },
+    { id: 'dsh', label: 'DeepSeek (DSH)', shortLabel: 'DSH', icon: '🌊', available: true, detail: 'DSH Web 原生 RPC', defaultModel: '' },
+    { id: 'codex', label: 'OpenAI Codex', shortLabel: 'Codex', icon: '⚡', available: true, detail: 'OpenAI Codex CLI', defaultModel: '' }
+  ];
+  var harnessPopState = { open: false };
+  var elHarnessPop = null;
+  var elExpBanner = null;
+  var elDshApprovalBar = null;
+  var elNewSessMask = null;
+  var newSessModalState = { wsId: '', projId: '', wsName: '', engine: 'agy' };
+
+  function getHarnessesList() {
+    return (Array.isArray(state.harnesses) && state.harnesses.length) ? state.harnesses : DEFAULT_HARNESS_FALLBACK;
+  }
+
+  function getHarnessMeta(engineId) {
+    var norm = engineId === 'dsh' ? 'dsh' : (engineId === 'codex' ? 'codex' : 'agy');
+    var list = getHarnessesList();
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].id === norm) return list[i];
+    }
+    return DEFAULT_HARNESS_FALLBACK[0];
+  }
+
+  function renderExperimentBanner() {
+    if (!state.experimentMode) {
+      if (elExpBanner) elExpBanner.className = 'exp-banner';
+      return;
+    }
+    if (!elExpBanner) {
+      var topbar = document.querySelector('.topbar');
+      if (!topbar || !topbar.parentNode) return;
+      elExpBanner = document.createElement('div');
+      elExpBanner.className = 'exp-banner';
+      elExpBanner.id = 'expModeBanner';
+      topbar.parentNode.insertBefore(elExpBanner, topbar.nextSibling);
+    }
+    var lbl = state.experimentLabel || 'Multi-Harness 实验服';
+    var defMeta = getHarnessMeta(state.defaultHarness);
+    elExpBanner.innerHTML = '<div class="exp-banner-meta"><span class="exp-banner-pill">🧪 实验沙箱</span><span>' + escHtml(lbl) + ' · 独立状态目录，不影响 3200/3080 生产工作室</span></div>' +
+      '<span style="font-size:11px;color:#c9b8ff;flex:0 0 auto">默认：' + escHtml(defMeta.icon + ' ' + defMeta.shortLabel) + '</span>';
+    elExpBanner.className = 'exp-banner show';
+  }
+
+  function renderDshApprovalBar() {
+    var s = state.activeSession;
+    var wait = (s && s.engine === 'dsh' && s.dshWaitingApproval && s.dshWaitingApproval.active) ? s.dshWaitingApproval : null;
+    if (!wait) {
+      if (elDshApprovalBar) elDshApprovalBar.className = 'dsh-approval-bar';
+      return;
+    }
+    if (!elDshApprovalBar) {
+      var cw = document.querySelector('.composer-wrap');
+      if (!cw || !cw.parentNode) return;
+      elDshApprovalBar = document.createElement('div');
+      elDshApprovalBar.className = 'dsh-approval-bar';
+      elDshApprovalBar.id = 'dshApprovalBar';
+      cw.insertBefore(elDshApprovalBar, cw.firstChild);
+      elDshApprovalBar.addEventListener('click', function(e) {
+        var t = e.target;
+        while (t && t !== elDshApprovalBar) {
+          if (t.id === 'btnDshGrantBypass') {
+            if (!state.activeId) return;
+            t.disabled = true;
+            api('POST', '/ag/api/sessions/' + encodeURIComponent(state.activeId) + '/dsh-permission', { mode: 'bypass' }).then(function(d) {
+              if (d && d.session && state.activeSession) {
+                state.activeSession.mode = d.session.mode || 'bypass';
+              }
+              updateHeader();
+              showToast('已切为 DSH 全放行（danger-full-access）；若当前仍挂着一次旧审批弹窗，在 DSH 确认后本页会自动续接全部输出', 4200);
+            }).catch(function(err) {
+              showToast('切换 DSH 权限失败：' + ((err && err.message) || '未知错误'), 3500);
+            }).finally(function() {
+              t.disabled = false;
+            });
+            return;
+          }
+          t = t.parentNode;
+        }
+      });
+    }
+    var kinds = (Array.isArray(wait.pendingKinds) && wait.pendingKinds.length) ? wait.pendingKinds.join('/') : 'approval';
+    elDshApprovalBar.innerHTML =
+      '<div class="dsh-approval-msg"><span>⏳</span><span>DSH 正在等待确认（' + escHtml(kinds) + '）——流监听保持在线，确认后本页将自动续接全部输出</span></div>' +
+      '<div class="dsh-approval-acts">' +
+        '<button class="btn sm warn" id="btnDshGrantBypass" type="button" title="调用 DSH /permission danger-full-access，后续不再弹窗">⚡ 切为本会话全放行</button>' +
+        '<a class="btn sm" href="/" target="_blank" rel="noopener noreferrer">↗ 打开 DSH 确认</a>' +
+      '</div>';
+    elDshApprovalBar.className = 'dsh-approval-bar show';
+  }
+
   function updateComposerMetaBar() {
     var s = state.activeSession;
-    var isDsh = Boolean(s && s.engine === 'dsh');
-    var isCodex = Boolean(s && s.engine === 'codex');
+    var curEngine = (s && s.engine) ? s.engine : (state.defaultHarness || 'agy');
+    var isDsh = curEngine === 'dsh';
+    var isCodex = curEngine === 'codex';
+    var hMeta = getHarnessMeta(curEngine);
     var curModel = (s && typeof s.model === 'string') ? s.model : (elSelModel ? elSelModel.value : '');
     var curEffort = (s && typeof s.effort === 'string') ? s.effort : '';
     var curMode = (s && typeof s.mode === 'string') ? s.mode : (elSelMode ? elSelMode.value : 'bypass');
+    if (elBtnHarnessPicker) {
+      elBtnHarnessPicker.textContent = hMeta.icon + ' ' + hMeta.shortLabel + ' ▾';
+      elBtnHarnessPicker.className = 'composer-pill harness-pill is-' + hMeta.id;
+      elBtnHarnessPicker.title = '当前后端 Harness：' + hMeta.label + '（点击自由切换 AGY / DSH / Codex）';
+    }
     if (elBtnModelPicker) {
       if (isCodex) {
-        elBtnModelPicker.textContent = '⚡ Codex 默认模型';
-        elBtnModelPicker.title = '当前为 Codex CLI 引擎会话，默认沿用 ~/.codex/config.toml 模型配置';
+        var codexInfo = state.modelsByEngine.codex || null;
+        var codexDef = (codexInfo && codexInfo.defaultModel) ? codexInfo.defaultModel : (hMeta.defaultModel || '');
+        var codexLbl = curModel ? curModel : (codexDef ? (codexDef + ' (默认)') : 'Codex 默认');
+        elBtnModelPicker.textContent = '⚡ ' + codexLbl + ' ▾';
+        elBtnModelPicker.title = '当前 Codex 模型：' + codexLbl + '（点击切换或沿用 ~/.codex/config.toml）';
       } else if (isDsh) {
-        elBtnModelPicker.textContent = '⚡ DSH 默认模型';
-        elBtnModelPicker.title = '当前为 DSH 引擎会话，模型请在 DSH (/) 界面中控制';
+        var dshInfo = state.modelsByEngine.dsh || null;
+        var dshDef = (dshInfo && dshInfo.defaultModel) ? dshInfo.defaultModel : (hMeta.defaultModel || '');
+        var rawDshM = curModel || dshDef;
+        var dshShort = rawDshM ? (rawDshM.indexOf('::') >= 0 ? rawDshM.split('::')[1] : rawDshM) : 'DSH 默认';
+        if (dshShort.length > 26) dshShort = dshShort.slice(0, 24) + '…';
+        elBtnModelPicker.textContent = '🌊 ' + dshShort + (curEffort ? (' · ' + curEffort) : '') + ' ▾';
+        elBtnModelPicker.title = '当前 DSH 模型：' + (rawDshM || 'DSH 默认') + '（点击切换 DSH 模型与思考深度）';
       } else {
         elBtnModelPicker.textContent = '✦ ' + formatShortModelLabel(curModel, curEffort) + ' ▾';
         elBtnModelPicker.title = '当前模型：' + (curModel || 'CLI 默认') + (curEffort ? (' · 深度 ' + curEffort) : '') + '（点击切换）';
@@ -9140,6 +9378,231 @@
       elBtnModeToggle.textContent = isPlan ? '📋 规划' : '⚡ 执行';
       elBtnModeToggle.className = isPlan ? 'composer-pill is-plan' : 'composer-pill';
       elBtnModeToggle.title = isPlan ? '当前为只读规划模式（点击切回执行）' : '当前为执行模式（点击切入只读规划）';
+    }
+  }
+
+  function closeHarnessPicker() {
+    harnessPopState.open = false;
+    if (elHarnessPop) elHarnessPop.className = 'harness-pop';
+  }
+
+  function switchActiveSessionHarness(engineId) {
+    closeHarnessPicker();
+    if (!state.activeId) {
+      setDefaultHarnessEngine(engineId);
+      return;
+    }
+    if (state.activeSession && state.activeSession.engine === engineId) {
+      return;
+    }
+    var targetMeta = getHarnessMeta(engineId);
+    api('POST', '/ag/api/sessions/' + encodeURIComponent(state.activeId) + '/harness', { engine: engineId }).then(function(data) {
+      if (data && data.session && state.activeSession) {
+        state.activeSession.engine = data.session.engine;
+        state.activeSession.conversationId = data.session.conversationId;
+        state.activeSession.model = data.session.model || '';
+        state.activeSession.effort = data.session.effort || '';
+        state.activeSession.harnessThreads = data.session.harnessThreads || {};
+      }
+      if (data && data.message && !findMsg(data.message.id)) {
+        pushLiveMessage(data.message, true);
+      }
+      updateHeader();
+      updateComposerMetaBar();
+      syncActiveSessionIntoList();
+      showToast('已切换后端 Harness：' + targetMeta.icon + ' ' + targetMeta.label, 2600);
+    }).catch(function(err) {
+      var msg = (err && err.message) ? err.message : '切换失败';
+      if (msg.indexOf('未知接口') >= 0) {
+        showToast('当前服务进程尚未加载 Multi-Harness 接口，请在实验端口 :3201 体验或重载服务', 3600);
+      } else {
+        showToast('切换后端失败：' + msg, 3500);
+      }
+    });
+  }
+
+  function setDefaultHarnessEngine(engineId) {
+    api('POST', '/ag/api/harnesses/default', { engine: engineId }).then(function(data) {
+      if (data && data.defaultHarness) state.defaultHarness = data.defaultHarness;
+      if (data && Array.isArray(data.harnesses)) state.harnesses = data.harnesses;
+      renderExperimentBanner();
+      updateComposerMetaBar();
+      if (harnessPopState.open) renderHarnessPicker();
+      var meta = getHarnessMeta(state.defaultHarness);
+      showToast('默认新建会话引擎已设为：' + meta.icon + ' ' + meta.shortLabel, 2400);
+    }).catch(function(err) {
+      showToast('设置默认引擎失败：' + ((err && err.message) || '接口未就绪'), 3000);
+    });
+  }
+
+  function ensureHarnessPop() {
+    if (elHarnessPop) return elHarnessPop;
+    var cw = document.querySelector('.composer-wrap');
+    if (!cw) return null;
+    var pop = document.createElement('div');
+    pop.className = 'harness-pop';
+    pop.id = 'harnessPop';
+    cw.appendChild(pop);
+    elHarnessPop = pop;
+    pop.addEventListener('click', function(e) {
+      var t = e.target;
+      while (t && t !== pop) {
+        if (t.getAttribute) {
+          var pickH = t.getAttribute('data-pick-harness');
+          if (pickH) {
+            switchActiveSessionHarness(pickH);
+            return;
+          }
+          var pickDef = t.getAttribute('data-pick-default-harness');
+          if (pickDef) {
+            setDefaultHarnessEngine(pickDef);
+            return;
+          }
+        }
+        t = t.parentNode;
+      }
+    });
+    return elHarnessPop;
+  }
+
+  function renderHarnessPicker() {
+    var pop = ensureHarnessPop();
+    if (!pop) return;
+    var s = state.activeSession;
+    var curEngine = (s && s.engine) ? s.engine : (state.defaultHarness || 'agy');
+    var list = getHarnessesList();
+    var html = '<div class="model-pop-head"><span>🔀 切换后端 Harness</span><span style="font-size:11px;color:#8a9ab8">' + (s ? '保留时间线 · 自动接力上下文' : '选择默认后端引擎') + '</span></div>';
+    for (var i = 0; i < list.length; i++) {
+      var h = list[i];
+      if (!h) continue;
+      var isAct = curEngine === h.id;
+      var avail = h.available !== false;
+      var threadTip = (s && s.harnessThreads && s.harnessThreads[h.id]) ? (' · 已存线程 ' + String(s.harnessThreads[h.id]).slice(0, 8)) : '';
+      html += '<button class="harness-opt' + (isAct ? ' active' : '') + '" type="button" data-pick-harness="' + escHtml(h.id) + '">' +
+        '<div class="harness-opt-main">' +
+          '<div class="harness-opt-title"><span>' + escHtml((h.icon || '') + ' ' + (h.label || h.id)) + '</span>' + (isAct ? '<span style="font-size:11px;color:#7aa2ff">✓ 当前</span>' : '') + '</div>' +
+          '<div class="harness-opt-desc">' + escHtml((h.detail || h.description || '') + threadTip) + '</div>' +
+        '</div>' +
+        '<span class="harness-status' + (avail ? '' : ' off') + '">' + (avail ? '就绪' : '不可用') + '</span>' +
+      '</button>';
+    }
+    html += '<div class="harness-def-bar"><span class="harness-def-lbl">默认新建引擎</span><div class="harness-def-chips">';
+    for (var j = 0; j < list.length; j++) {
+      var hj = list[j];
+      if (!hj) continue;
+      var isDef = (state.defaultHarness || 'agy') === hj.id;
+      html += '<button class="effort-chip' + (isDef ? ' active' : '') + '" type="button" data-pick-default-harness="' + escHtml(hj.id) + '">' + escHtml((hj.icon || '') + ' ' + (hj.shortLabel || hj.id)) + '</button>';
+    }
+    html += '</div></div>';
+    pop.innerHTML = html;
+  }
+
+  function openHarnessPicker() {
+    closeSlashPalette();
+    closeMentionPalette();
+    closeModelPicker();
+    renderHarnessPicker();
+    if (elHarnessPop) {
+      elHarnessPop.className = 'harness-pop open';
+      harnessPopState.open = true;
+    }
+    api('GET', '/ag/api/harnesses?refresh=1').then(function(data) {
+      if (data && Array.isArray(data.harnesses)) state.harnesses = data.harnesses;
+      if (data && data.defaultHarness) state.defaultHarness = data.defaultHarness;
+      if (harnessPopState.open) renderHarnessPicker();
+      renderExperimentBanner();
+    }).catch(function(){});
+  }
+
+  function ensureNewSessionModal() {
+    if (elNewSessMask) return elNewSessMask;
+    var root = document.querySelector('.workbench') || document.body;
+    var mask = document.createElement('div');
+    mask.className = 'modal-mask center-modal';
+    mask.id = 'newSessModalMask';
+    mask.innerHTML =
+      '<div class="modal">' +
+        '<div class="modal-head"><strong id="newSessModalTitle">✨ 新建会话</strong><button class="btn sm" id="btnCloseNewSessModal" type="button">关闭</button></div>' +
+        '<div class="modal-body">' +
+          '<div class="item-sub" id="newSessModalWs">工作区</div>' +
+          '<input class="modal-input" id="newSessTitleInput" type="text" placeholder="会话标题（留空则按首条消息自动命名）">' +
+          '<div style="font-size:12px;color:#9fb0cf;font-weight:600;margin-top:2px">选择后端 Harness 引擎</div>' +
+          '<div class="new-sess-harness-grid" id="newSessHarnessGrid"></div>' +
+          '<button class="btn primary" id="btnSubmitNewSess" type="button" style="padding:10px;margin-top:4px">创建并进入会话</button>' +
+        '</div>' +
+      '</div>';
+    root.appendChild(mask);
+    elNewSessMask = mask;
+    mask.addEventListener('click', function(e) {
+      if (e.target === mask) {
+        mask.className = 'modal-mask center-modal';
+        return;
+      }
+      var t = e.target;
+      while (t && t !== mask) {
+        if (t.id === 'btnCloseNewSessModal') {
+          mask.className = 'modal-mask center-modal';
+          return;
+        }
+        if (t.getAttribute && t.getAttribute('data-ns-engine')) {
+          newSessModalState.engine = t.getAttribute('data-ns-engine');
+          renderNewSessHarnessGrid();
+          return;
+        }
+        if (t.id === 'btnSubmitNewSess') {
+          var titleInput = document.getElementById('newSessTitleInput');
+          var titleVal = titleInput ? titleInput.value.trim() : '';
+          var chosenEngine = newSessModalState.engine || state.defaultHarness || 'agy';
+          mask.className = 'modal-mask center-modal';
+          state.wsExpanded[newSessModalState.wsId] = true;
+          saveWsExpanded();
+          createAndOpenSession({
+            projectId: newSessModalState.projId,
+            title: titleVal,
+            engine: chosenEngine,
+            model: chosenEngine === 'agy' ? (elSelModel ? elSelModel.value : '') : '',
+            mode: elSelMode ? elSelMode.value : 'bypass'
+          });
+          return;
+        }
+        t = t.parentNode;
+      }
+    });
+    return elNewSessMask;
+  }
+
+  function renderNewSessHarnessGrid() {
+    var grid = document.getElementById('newSessHarnessGrid');
+    if (!grid) return;
+    var list = getHarnessesList();
+    var html = '';
+    for (var i = 0; i < list.length; i++) {
+      var h = list[i];
+      if (!h) continue;
+      var act = newSessModalState.engine === h.id;
+      var avail = h.available !== false;
+      html += '<button class="new-sess-harness-card' + (act ? ' active' : '') + '" type="button" data-ns-engine="' + escHtml(h.id) + '">' +
+        '<div class="nh-top"><span>' + escHtml((h.icon || '') + ' ' + (h.shortLabel || h.id)) + '</span><span class="harness-status' + (avail ? '' : ' off') + '">' + (avail ? '就绪' : '未就绪') + '</span></div>' +
+        '<div class="nh-sub">' + escHtml(h.detail || h.description || '') + '</div>' +
+      '</button>';
+    }
+    grid.innerHTML = html;
+  }
+
+  function openNewSessionModal(wsId, projId, wsName) {
+    var mask = ensureNewSessionModal();
+    newSessModalState.wsId = wsId;
+    newSessModalState.projId = projId || wsId;
+    newSessModalState.wsName = wsName || projId || wsId;
+    newSessModalState.engine = state.defaultHarness || 'agy';
+    var wsEl = document.getElementById('newSessModalWs');
+    if (wsEl) wsEl.textContent = '目标工作区：' + newSessModalState.wsName;
+    var titleEl = document.getElementById('newSessTitleInput');
+    if (titleEl) titleEl.value = '';
+    renderNewSessHarnessGrid();
+    mask.className = 'modal-mask center-modal open';
+    if (titleEl) {
+      setTimeout(function() { try { titleEl.focus(); } catch (e) {} }, 30);
     }
   }
 
@@ -9186,8 +9649,75 @@
     var pop = ensureModelPop();
     if (!pop) return;
     var s = state.activeSession;
+    var curEngine = (s && s.engine) ? s.engine : (state.defaultHarness || 'agy');
     var curModel = (s && typeof s.model === 'string') ? s.model : (elSelModel ? elSelModel.value : '');
     var curEffort = (s && typeof s.effort === 'string') ? s.effort : '';
+
+    if (curEngine === 'dsh') {
+      var dBundle = state.modelsByEngine.dsh || { models: [], defaultModel: '', note: '' };
+      var dList = Array.isArray(dBundle.models) ? dBundle.models : [];
+      var dDefShort = dBundle.defaultModel ? (dBundle.defaultModel.indexOf('::') >= 0 ? dBundle.defaultModel.split('::')[1] : dBundle.defaultModel) : '';
+      var dDefLabel = dDefShort ? ('DSH 默认 (' + dDefShort + ')') : 'DSH Web 默认模型';
+      var dHtml = '<div class="model-pop-head"><span>🌊 切换 DSH 模型</span><span style="font-size:11px;color:#8a9ab8">实时同步 DSH Web 目录</span></div>';
+      dHtml += '<button class="model-opt' + (!curModel ? ' active' : '') + '" type="button" data-pick-model=""><span>' + escHtml(dDefLabel) + '</span><span class="model-opt-id">' + (!curModel ? '✓' : 'default') + '</span></button>';
+      var dGroups = {};
+      var dGroupOrder = [];
+      for (var di = 0; di < dList.length; di++) {
+        var dm = dList[di];
+        if (!dm || !dm.id) continue;
+        var dg = dm.group || dm.provider || 'DSH';
+        if (!dGroups[dg]) {
+          dGroups[dg] = [];
+          dGroupOrder.push(dg);
+        }
+        dGroups[dg].push(dm);
+      }
+      for (var dgi = 0; dgi < dGroupOrder.length; dgi++) {
+        var dgName = dGroupOrder[dgi];
+        var dItems = dGroups[dgName];
+        dHtml += '<div class="model-grp-hdr"><span>' + escHtml(dgName) + '</span></div>';
+        for (var dmi = 0; dmi < dItems.length; dmi++) {
+          var dit = dItems[dmi];
+          var dAct = curModel === dit.id;
+          dHtml += '<button class="model-opt' + (dAct ? ' active' : '') + '" type="button" data-pick-model="' + escHtml(dit.id) + '">' +
+            '<span>' + escHtml(dit.label || dit.model || dit.id) + '</span>' +
+            '<span class="model-opt-id">' + (dAct ? '✓' : escHtml(dit.model || dit.id)) + '</span>' +
+          '</button>';
+        }
+      }
+      if (!dList.length) {
+        dHtml += '<div style="padding:8px;font-size:12px;color:#8a9ab8">正在加载 DSH 模型目录（请确认 DSH Web 3080 在线）...</div>';
+      }
+      dHtml += '<div class="model-effort-bar"><span class="model-effort-lbl">思考深度</span>';
+      for (var dei = 0; dei < EFFORT_OPTIONS.length; dei++) {
+        var defOpt = EFFORT_OPTIONS[dei];
+        var defAct = curEffort === defOpt.id;
+        dHtml += '<button class="effort-chip' + (defAct ? ' active' : '') + '" type="button" data-pick-effort="' + escHtml(defOpt.id) + '">' + escHtml(defOpt.label) + '</button>';
+      }
+      dHtml += '</div>';
+      pop.innerHTML = dHtml;
+      return;
+    }
+
+    if (curEngine === 'codex') {
+      var cBundle = state.modelsByEngine.codex || { models: [], defaultModel: '', note: '' };
+      var cList = Array.isArray(cBundle.models) ? cBundle.models : [];
+      var cDefLabel = cBundle.defaultModel ? ('~/.codex/config.toml 默认 (' + cBundle.defaultModel + ')') : '~/.codex/config.toml 默认模型';
+      var cHtml = '<div class="model-pop-head"><span>⚡ 切换 Codex 模型</span><span style="font-size:11px;color:#8a9ab8">下轮对话生效</span></div>';
+      cHtml += '<button class="model-opt' + (!curModel ? ' active' : '') + '" type="button" data-pick-model=""><span>' + escHtml(cDefLabel) + '</span><span class="model-opt-id">' + (!curModel ? '✓' : 'default') + '</span></button>';
+      for (var ci = 0; ci < cList.length; ci++) {
+        var cm = cList[ci];
+        if (!cm || !cm.id) continue;
+        var cAct = curModel === cm.id;
+        cHtml += '<button class="model-opt' + (cAct ? ' active' : '') + '" type="button" data-pick-model="' + escHtml(cm.id) + '">' +
+          '<span>' + escHtml(cm.label || cm.id) + '</span>' +
+          '<span class="model-opt-id">' + (cAct ? '✓' : escHtml(cm.id)) + '</span>' +
+        '</button>';
+      }
+      pop.innerHTML = cHtml;
+      return;
+    }
+
     var list = Array.isArray(state.models) ? state.models : [];
 
     var groupOrder = ['Gemini 4 Neon', 'Gemini 4 Carbon', 'Gemini 4 Hydrogen', 'Orchestrator', 'Claude 5.5', '其他模型'];
@@ -9235,6 +9765,7 @@
   function openModelPicker() {
     closeSlashPalette();
     closeMentionPalette();
+    closeHarnessPicker();
     renderModelPicker();
     if (elModelPop) {
       elModelPop.className = 'model-pop open';
@@ -9247,16 +9778,26 @@
     if (elModelPop) elModelPop.className = 'model-pop';
   }
 
+  if (elBtnHarnessPicker) {
+    elBtnHarnessPicker.addEventListener('click', function(e) {
+      e.stopPropagation();
+      if (harnessPopState.open) closeHarnessPicker();
+      else openHarnessPicker();
+    });
+  }
   if (elBtnModelPicker) {
     elBtnModelPicker.addEventListener('click', function(e) {
       e.stopPropagation();
-      if (state.activeSession && state.activeSession.engine === 'codex') {
-        showToast('当前为 Codex CLI 会话，模型由 ~/.codex/config.toml 配置控制', 2600);
-        return;
+      var curEngine = (state.activeSession && state.activeSession.engine) ? state.activeSession.engine : (state.defaultHarness || 'agy');
+      if (curEngine === 'dsh' && (!state.modelsByEngine.dsh || !state.modelsByEngine.dsh.models.length)) {
+        loadModelsForEngine('dsh', function() {
+          if (modelPopState.open) renderModelPicker();
+        });
       }
-      if (state.activeSession && state.activeSession.engine === 'dsh') {
-        showToast('当前为 DSH 引擎会话，模型由 DSH (/) 配置控制', 2600);
-        return;
+      if (curEngine === 'codex' && !state.modelsByEngine.codex) {
+        loadModelsForEngine('codex', function() {
+          if (modelPopState.open) renderModelPicker();
+        });
       }
       if (modelPopState.open) closeModelPicker();
       else openModelPicker();
@@ -9418,12 +9959,24 @@
       while (p3) { if (p3 === elModelPop || p3 === elBtnModelPicker) { inModel = true; break; } p3 = p3.parentNode; }
       if (!inModel) closeModelPicker();
     }
+    if (harnessPopState.open) {
+      var p4 = t;
+      var inHarness = false;
+      while (p4) { if (p4 === elHarnessPop || p4 === elBtnHarnessPicker) { inHarness = true; break; } p4 = p4.parentNode; }
+      if (!inHarness) closeHarnessPicker();
+    }
   });
   document.addEventListener('keydown', function(e) {
     if (e.key === 'Escape') {
       if (lightboxState.open) { e.preventDefault(); closeImgLightbox(); return; }
+      if (harnessPopState.open) { e.preventDefault(); closeHarnessPicker(); return; }
       if (modelPopState.open) { e.preventDefault(); closeModelPicker(); return; }
       if (mentionState.open) { e.preventDefault(); closeMentionPalette(); return; }
+      if (elNewSessMask && elNewSessMask.className.indexOf('open') >= 0) {
+        e.preventDefault();
+        elNewSessMask.className = 'modal-mask center-modal';
+        return;
+      }
     }
   });
 
@@ -9560,11 +10113,8 @@
         if (wsNewSess) {
           e.stopPropagation();
           var targetProj = t.getAttribute('data-ws-proj') || wsNewSess;
-          var customTitle = prompt('新建会话标题（留空则自动按首条消息命名）：', '');
-          if (customTitle === null) return;
-          state.wsExpanded[wsNewSess] = true;
-          saveWsExpanded();
-          createAndOpenSession({ projectId: targetProj, title: customTitle.trim(), model: elSelModel.value, mode: elSelMode.value });
+          var targetWsName = t.getAttribute('data-ws-name') || targetProj;
+          openNewSessionModal(wsNewSess, targetProj, targetWsName);
           return;
         }
         var wsOpenDir = t.getAttribute('data-ws-open-dir');
@@ -9593,6 +10143,48 @@
           e.stopPropagation();
           state.wsShowAll[wsMore] = !state.wsShowAll[wsMore];
           renderDrawerLists();
+          return;
+        }
+        var extGrpToggle = t.getAttribute('data-ext-grp-toggle');
+        if (extGrpToggle) {
+          e.stopPropagation();
+          state.extGroupExpanded[extGrpToggle] = !state.extGroupExpanded[extGrpToggle];
+          renderDrawerLists();
+          return;
+        }
+        var extProjToggle = t.getAttribute('data-ext-proj-toggle');
+        if (extProjToggle) {
+          e.stopPropagation();
+          state.extProjExpanded[extProjToggle] = !state.extProjExpanded[extProjToggle];
+          renderDrawerLists();
+          return;
+        }
+        var extNewSessCwd = t.getAttribute('data-ext-new-sess');
+        if (extNewSessCwd) {
+          e.stopPropagation();
+          var extEngNew = t.getAttribute('data-ext-engine') || 'dsh';
+          var extProjName = t.getAttribute('data-ext-name') || '';
+          createAndOpenSession({
+            cwd: extNewSessCwd,
+            engine: extEngNew,
+            title: extProjName ? (extProjName + ' (' + extEngNew.toUpperCase() + ')') : '',
+            mode: elSelMode ? elSelMode.value : 'bypass'
+          });
+          return;
+        }
+        var extOpenSess = t.getAttribute('data-ext-open-sess');
+        if (extOpenSess) {
+          e.stopPropagation();
+          var extEngOpen = t.getAttribute('data-ext-engine') || 'dsh';
+          var extCwdOpen = t.getAttribute('data-ext-cwd') || '';
+          var extTitleOpen = t.getAttribute('data-ext-title') || '';
+          createAndOpenSession({
+            cwd: extCwdOpen,
+            conversationId: extOpenSess,
+            engine: extEngOpen,
+            title: extTitleOpen,
+            mode: elSelMode ? elSelMode.value : 'bypass'
+          });
           return;
         }
         var wsToggle = t.getAttribute('data-ws-toggle');
@@ -10299,6 +10891,11 @@
   }, 5 * 60 * 1000);
   api('GET', '/ag/api/status?includeDesktop=0').then(function(st) {
     state.status = st;
+    if (Array.isArray(st.harnesses)) state.harnesses = st.harnesses;
+    if (st.defaultHarness) state.defaultHarness = st.defaultHarness;
+    state.experimentMode = Boolean(st.experimentMode);
+    state.experimentLabel = st.experimentLabel || '';
+    renderExperimentBanner();
     if (st.readState) mergeServerReadState(st.readState);
     if (st.pendingReload) renderPendingReloadBanner(st.pendingReload);
     state.projects = st.projects || [];

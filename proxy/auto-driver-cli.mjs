@@ -9,6 +9,7 @@
  * 用法：
  *   node proxy/auto-driver-cli.mjs status [--inbox <dir>]
  *   node proxy/auto-driver-cli.mjs start --mission "..." [--initiator PM|PM_Ops|HUMAN] [--review-role PM_Ops|PM] [--mode auto|day|night]
+ *                                        [--model <modelId>] [--effort <low|medium|high|xhigh>] [--role-models R1=m1,R2=m2]
  *                                        [--priority ALL|P0_ONLY|P0_P1] [--tickets T-1,T-2] [--roles R1,R2]
  *                                        [--max-total 8] [--max-retry 2] [--max-conc 1] [--enqueue] [--wait 8]
  *   node proxy/auto-driver-cli.mjs list-queue [--project <prj|core>] [--wait 8]
@@ -42,6 +43,9 @@ function parseArgs(argv) {
     initiator: 'PM',
     reviewRole: '',
     mission: '',
+    model: '',
+    effort: '',
+    roleModels: '',
     mode: 'auto',
     priority: 'ALL',
     tickets: '',
@@ -68,6 +72,9 @@ function parseArgs(argv) {
     else if (a === '--initiator' && argv[i + 1]) opts.initiator = argv[++i].trim();
     else if ((a === '--review-role' || a === '--review-role-id') && argv[i + 1]) opts.reviewRole = argv[++i].trim();
     else if (a === '--mission' && argv[i + 1]) opts.mission = argv[++i].trim();
+    else if ((a === '--model' || a === '--target-model') && argv[i + 1]) opts.model = argv[++i].trim();
+    else if ((a === '--effort' || a === '--target-effort') && argv[i + 1]) opts.effort = argv[++i].trim();
+    else if (a === '--role-models' && argv[i + 1]) opts.roleModels = argv[++i].trim();
     else if (a === '--mode' && argv[i + 1]) opts.mode = argv[++i].trim();
     else if ((a === '--priority' || a === '--priority-filter') && argv[i + 1]) opts.priority = argv[++i].trim();
     else if ((a === '--tickets' || a === '--ticket-ids') && argv[i + 1]) opts.tickets = argv[++i].trim();
@@ -225,6 +232,9 @@ async function main() {
     };
     if (opts.reviewRole) payload.reviewRoleId = opts.reviewRole;
     else if (projectName) payload.reviewRoleId = 'PM_Ops_' + projectName;
+    if (opts.model) payload.model = opts.model;
+    if (opts.effort) payload.effort = opts.effort;
+    if (opts.roleModels) payload.roleModels = opts.roleModels;
     if (opts.maxTotal) payload.maxTotalDispatches = Number(opts.maxTotal);
     if (opts.maxRetry) payload.maxRetriesPerTicket = Number(opts.maxRetry);
     if (opts.maxConc) payload.maxConcurrency = Number(opts.maxConc);

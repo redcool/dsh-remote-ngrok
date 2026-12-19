@@ -343,6 +343,42 @@ function createAutoDriver(deps) {
     return path.join(inboxDir, 'auto-driver-command.json');
   }
 
+  function normalizeRoleModels(raw) {
+    const out = {};
+    if (!raw) return out;
+    if (typeof raw === 'string') {
+      for (const part of raw.split(/[,;]+/)) {
+        const idx = part.indexOf('=');
+        if (idx <= 0) continue;
+        const k = part.slice(0, idx).trim();
+        const v = part.slice(idx + 1).trim();
+        if (k && v) out[k] = v;
+      }
+      return out;
+    }
+    if (typeof raw === 'object' && !Array.isArray(raw)) {
+      for (const [k, v] of Object.entries(raw)) {
+        const kk = String(k || '').trim();
+        const vv = String(v || '').trim();
+        if (kk && vv) out[kk] = vv;
+      }
+    }
+    return out;
+  }
+
+  function resolveTargetModelForRole(roleId) {
+    const rm = state.roleModels && typeof state.roleModels === 'object' ? state.roleModels : {};
+    const rid = String(roleId || '').trim();
+    if (rid) {
+      if (rm[rid]) return String(rm[rid]).trim();
+      const low = rid.toLowerCase();
+      for (const [k, v] of Object.entries(rm)) {
+        if (String(k).toLowerCase() === low && v) return String(v).trim();
+      }
+    }
+    return String(state.targetModel || '').trim();
+  }
+
   function makeInitialState() {
     const now = nowFn();
     const inboxDir = getInboxDir();
@@ -354,6 +390,9 @@ function createAutoDriver(deps) {
       initiator: 'HUMAN',
       reviewRoleId: resolveEffectiveReviewRoleId(''),
       mission: '',
+      targetModel: '',
+      targetEffort: '',
+      roleModels: {},
       mode: 'auto',
       effectiveMode: resolveEffectiveMode('auto', now),
       scope: {
@@ -552,6 +591,9 @@ function createAutoDriver(deps) {
       initiator,
       reviewRoleId: String(p.reviewRoleId || p.reviewRole || '').trim(),
       mission: String(p.mission || '').trim().slice(0, 600),
+      model: String(p.model || p.targetModel || '').trim(),
+      effort: String(p.effort || p.targetEffort || '').trim(),
+      roleModels: normalizeRoleModels(p.roleModels),
       mode,
       priorityFilter: normalizePriorityFilter(p.priorityFilter || p.priority),
       ticketIds: normalizeStringList(p.ticketIds || p.tickets),
@@ -1061,7 +1103,15 @@ function createAutoDriver(deps) {
 
   function dispatchNow(roleId, prompt, kind, ticketId, ticketObj) {
     if (roleId) delete busyWaitMeta[String(roleId)];
-    const res = dispatchRolePrompt({ roleId, prompt, ticketId: ticketId || '' });
+    const targetModel = resolveTargetModelForRole(roleId);
+    const targetEffort = String(state.targetEffort || '').trim();
+    const res = dispatchRolePrompt({
+      roleId,
+      prompt,
+      ticketId: ticketId || '',
+      model: targetModel,
+      effort: targetEffort,
+    });
     state.counters.totalDispatches = (state.counters.totalDispatches || 0) + 1;
     state.counters.round = (state.counters.round || 0) + 1;
     lastDispatchKind = kind;
@@ -1080,6 +1130,7 @@ function createAutoDriver(deps) {
       ticketId: ticketId || '',
       cwd: res.cwd || '',
       writeDomain,
+      model: targetModel || '',
       startedAt: nowFn(),
       kind,
     });
@@ -1088,6 +1139,7 @@ function createAutoDriver(deps) {
       ticketId: ticketId || '',
       kind,
       writeDomain,
+      model: targetModel || '',
       status: 'RUNNING',
     });
     persistState();
@@ -1421,6 +1473,9 @@ function createAutoDriver(deps) {
     state.initiator = initiator;
     state.reviewRoleId = reviewRoleId;
     state.mission = String(p.mission || '').trim().slice(0, 600);
+    state.targetModel = String(p.model || p.targetModel || '').trim();
+    state.targetEffort = String(p.effort || p.targetEffort || '').trim();
+    state.roleModels = normalizeRoleModels(p.roleModels);
     state.mode = mode;
     state.effectiveMode = resolveEffectiveMode(mode, now);
     state.scope = {
@@ -1450,6 +1505,9 @@ function createAutoDriver(deps) {
       initiator: state.initiator,
       reviewRoleId: state.reviewRoleId,
       mission: state.mission,
+      targetModel: state.targetModel,
+      targetEffort: state.targetEffort,
+      roleModels: state.roleModels,
       mode: state.mode,
       effectiveMode: state.effectiveMode,
       scope: state.scope,

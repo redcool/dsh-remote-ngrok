@@ -754,3 +754,56 @@ mark.file-hit.cur{background:#fde047;color:#0f172a;box-shadow:0 0 0 1.5px #f59e0
 .plan-approve-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:10px;padding:8px 10px;border-radius:9px;background:#1a2234;border:1px solid #355084}
 .plan-approve-txt{font-size:12px;color:#cbd8f2}
 .plan-approve-acts{display:flex;align-items:center;gap:6px;flex:0 0 auto}
+
+/* ===== Multi-Harness 切换、实验服横幅与新建会话弹窗 ===== */
+.exp-banner{display:none;align-items:center;justify-content:space-between;gap:8px;padding:6px 12px;background:linear-gradient(90deg,#251d47,#1b264a);border-bottom:1px solid #483b84;color:#e5d9ff;font-size:12px;line-height:1.35}
+.exp-banner.show{display:flex}
+.exp-banner-meta{display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.exp-banner-pill{font-size:10.5px;padding:1px 7px;border-radius:99px;background:#3a2c70;border:1px solid #6b56c4;color:#f3ebff;font-weight:600;flex:0 0 auto}
+.harness-pill.is-agy{border-color:#3556a3;color:#c7ddff}
+.harness-pill.is-dsh{border-color:#26697d;color:#a5f3fc;background:#102531}
+.harness-pill.is-codex{border-color:#7c5b1e;color:#fde68a;background:#2a2110}
+.harness-pop{display:none;position:absolute;left:12px;right:12px;bottom:calc(100% + 6px);max-width:420px;max-height:360px;overflow-y:auto;background:#141a28;border:1px solid #2f4062;border-radius:12px;box-shadow:0 12px 30px rgba(0,0,0,.55);padding:6px;z-index:49}
+.harness-pop.open{display:block}
+.harness-opt{width:100%;display:flex;align-items:flex-start;justify-content:space-between;gap:8px;padding:8px 9px;border:1px solid transparent;border-radius:9px;background:transparent;color:#dce6f8;text-align:left;cursor:pointer;margin-bottom:3px}
+.harness-opt:hover{background:#1b263d;border-color:#2c3f66}
+.harness-opt.active{background:#1d2f52;border-color:#4b77f5;color:#fff}
+.harness-opt-main{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.harness-opt-title{font-size:12.5px;font-weight:600;display:flex;align-items:center;gap:6px}
+.harness-opt-desc{font-size:11px;color:#8fa1c0;line-height:1.35;word-break:break-word}
+.harness-status{font-size:10.5px;padding:1px 7px;border-radius:99px;flex:0 0 auto;background:#122b22;color:#5ce0a0;border:1px solid #1f5440}
+.harness-status.off{background:#33181e;color:#fca5a5;border-color:#7f2936}
+.harness-def-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;padding:7px 6px 3px;margin-top:4px;border-top:1px solid #222d44}
+.harness-def-lbl{font-size:11px;color:#8a9ab8}
+.harness-def-chips{display:flex;align-items:center;gap:5px}
+.new-sess-harness-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.new-sess-harness-card{display:flex;flex-direction:column;gap:4px;padding:9px 8px;border-radius:10px;border:1px solid #2a3754;background:#101624;color:#d6e2f8;text-align:left;cursor:pointer}
+.new-sess-harness-card:hover{border-color:#4a6bb5;background:#162038}
+.new-sess-harness-card.active{border-color:#5b88ff;background:#1c2e54;color:#fff}
+.new-sess-harness-card .nh-top{display:flex;align-items:center;justify-content:space-between;gap:4px;font-size:12.5px;font-weight:600}
+.new-sess-harness-card .nh-sub{font-size:10.5px;color:#8a9ab8;line-height:1.3;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+@media (max-width:520px){.new-sess-harness-grid{grid-template-columns:1fr}}
+
+/* ===== DSH 审批接管提示条 & 侧边栏外部 Harness 项目群 ===== */
+.dsh-approval-bar{display:none;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:8px 12px;margin:0 10px 6px;border-radius:10px;background:linear-gradient(90deg,#33240d,#291e12);border:1px solid #9a6717;color:#fde68a;font-size:12px;line-height:1.4}
+.dsh-approval-bar.show{display:flex}
+.dsh-approval-msg{display:flex;align-items:center;gap:6px;flex:1;min-width:180px}
+.dsh-approval-acts{display:flex;align-items:center;gap:6px;flex:0 0 auto}
+.ext-harness-sec{margin-top:12px;padding-top:10px;border-top:1px dashed #243049}
+.ext-harness-sec-lbl{font-size:11px;font-weight:600;color:#7f93b8;padding:0 4px 6px;display:flex;align-items:center;justify-content:space-between}
+.ext-grp-node{margin-bottom:6px;border:1px solid #222d44;border-radius:10px;background:#101522;overflow:hidden}
+.ext-grp-head{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:7px 9px;cursor:pointer;font-size:12.5px;font-weight:600;color:#d6e3fa;user-select:none}
+.ext-grp-head:hover{background:#172034}
+.ext-grp-left{display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ext-grp-cnt{font-size:11px;font-weight:500;color:#7f92b4}
+.ext-grp-body{padding:4px 6px 6px;border-top:1px solid #1b2438;display:flex;flex-direction:column;gap:4px}
+.ext-proj-node{border-radius:8px;background:#131a2a;border:1px solid #1d2840}
+.ext-proj-head{display:flex;align-items:center;justify-content:space-between;gap:5px;padding:5px 7px;cursor:pointer;font-size:12px;color:#cddbf5}
+.ext-proj-head:hover{background:#1a243b}
+.ext-proj-left{display:flex;align-items:center;gap:5px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.ext-proj-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ext-proj-sessions{padding:2px 6px 5px 14px;display:flex;flex-direction:column;gap:2px}
+.ext-sess-row{display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;padding:4px 7px;border:0;border-radius:7px;background:transparent;color:#bccbe6;font-size:11.5px;text-align:left;cursor:pointer}
+.ext-sess-row:hover{background:#1d2a45;color:#fff}
+.ext-sess-row.active{background:#21345c;color:#fff;font-weight:600}
+.ext-sess-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

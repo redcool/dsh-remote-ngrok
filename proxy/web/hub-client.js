@@ -8,6 +8,7 @@
   var elLogs = document.getElementById('adLogs');
   var elMission = document.getElementById('adMission');
   var elReviewRole = document.getElementById('adReviewRole');
+  var elTargetModel = document.getElementById('adTargetModel');
   var elMode = document.getElementById('adMode');
   var elPriorityFilter = document.getElementById('adPriorityFilter');
   var elTicketIds = document.getElementById('adTicketIds');
@@ -57,9 +58,23 @@
     var sc = st.scope || {};
     var reviewRole = st.reviewRoleId || 'PM_Ops';
     if (elReviewRole && s === 'RUNNING' && st.reviewRoleId) elReviewRole.value = st.reviewRoleId;
+    if (elTargetModel && s === 'RUNNING' && st.targetModel) {
+      var hasOpt = false;
+      for (var oi = 0; oi < elTargetModel.options.length; oi++) {
+        if (elTargetModel.options[oi].value === st.targetModel) { hasOpt = true; break; }
+      }
+      if (!hasOpt) {
+        var extraOpt = document.createElement('option');
+        extraOpt.value = st.targetModel;
+        extraOpt.textContent = st.targetModel;
+        elTargetModel.appendChild(extraOpt);
+      }
+      elTargetModel.value = st.targetModel;
+    }
     var scopeDesc = (sc.ticketIds && sc.ticketIds.length) ? ('白名单[' + sc.ticketIds.join(',') + ']') : ('范围=' + (sc.priorityFilter || 'ALL'));
     elMeta.textContent = (st.runId ? ('[' + st.runId + ' · ' + (st.initiator || 'HUMAN') + '] ') : '') +
       '验收=' + reviewRole + ' · ' +
+      (st.targetModel ? ('模型=' + st.targetModel + ' · ') : '') +
       scopeDesc + ' · 唤醒 ' + (cnt.totalDispatches || 0) + '/' + (lim.maxTotalDispatches || 8) +
       ' · 连续异常 ' + (cnt.consecutiveFailures || 0) + '/' + (lim.maxConsecutiveFailures || 2) +
       (activeNames ? (' · 运行中: ' + activeNames) : '') +
@@ -94,6 +109,7 @@
     api('POST','/ag/api/auto-driver/start',{
       initiator: 'HUMAN',
       reviewRoleId: (elReviewRole && elReviewRole.value) || 'PM_Ops',
+      model: (elTargetModel && elTargetModel.value) || '',
       mission: elMission.value.trim(),
       mode: elMode.value,
       priorityFilter: elPriorityFilter.value || 'ALL',
@@ -108,6 +124,36 @@
     api('POST','/ag/api/auto-driver/stop',{reason:'人类在 /hub 触发一键急停'}).then(render).catch(function(e){alert('急停失败：'+e.message);});
   });
   elRefresh.addEventListener('click',refresh);
+  function loadTargetModelOptions(){
+    if (!elTargetModel) return;
+    var engines = [
+      { id: 'agy', label: 'Antigravity (AGY)' },
+      { id: 'dsh', label: 'DeepSeek (DSH)' },
+      { id: 'codex', label: 'OpenAI Codex' }
+    ];
+    Promise.all(engines.map(function(eng){
+      return api('GET', '/ag/api/models?engine=' + encodeURIComponent(eng.id))
+        .then(function(d){ return { eng: eng, models: (d && Array.isArray(d.models)) ? d.models : [] }; })
+        .catch(function(){ return { eng: eng, models: [] }; });
+    })).then(function(groups){
+      var prev = elTargetModel.value || '';
+      var html = '<option value="">沿用各角色会话默认模型</option>';
+      for (var gi = 0; gi < groups.length; gi++) {
+        var g = groups[gi];
+        if (!g.models.length) continue;
+        html += '<optgroup label="' + esc(g.eng.label) + '">';
+        for (var mi = 0; mi < g.models.length; mi++) {
+          var m = g.models[mi];
+          if (!m || !m.id) continue;
+          html += '<option value="' + esc(m.id) + '">' + esc((m.label || m.id) + (m.group ? (' [' + m.group + ']') : '')) + '</option>';
+        }
+        html += '</optgroup>';
+      }
+      elTargetModel.innerHTML = html;
+      if (prev) elTargetModel.value = prev;
+    });
+  }
+  loadTargetModelOptions();
   var elMemPill = document.getElementById('memStatusPill');
   var elMemMeta = document.getElementById('memMetaLine');
   var elMemNotice = document.getElementById('memNotice');

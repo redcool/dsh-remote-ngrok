@@ -574,9 +574,81 @@ function createDshWebClient(options) {
     }
   }
 
+  async function getModelCatalog(signal) {
+    const val = await callRpc('session/modelCatalog', {}, signal);
+    return val && typeof val === 'object' ? val : { default: null, groups: [] };
+  }
+
+  function parseDshModelRef(raw) {
+    const s = String(raw || '').trim();
+    if (!s || s === 'dsh-default' || s === 'dsh-web') return null;
+    const idx = s.indexOf('::');
+    if (idx > 0) {
+      return { provider: s.slice(0, idx).trim(), model: s.slice(idx + 2).trim() };
+    }
+    return { provider: '', model: s };
+  }
+
+  async function resolveDshModelSelection(raw, signal) {
+    const parsed = parseDshModelRef(raw);
+    if (!parsed || !parsed.model) return null;
+    if (parsed.provider) return parsed;
+    const cat = await getModelCatalog(signal);
+    const groups = Array.isArray(cat && cat.groups) ? cat.groups : [];
+    for (const g of groups) {
+      if (!g || !g.id || !Array.isArray(g.models)) continue;
+      for (const m of g.models) {
+        if (m && (m.id === parsed.model || m.name === parsed.model)) {
+          return { provider: String(g.id), model: String(m.id) };
+        }
+      }
+    }
+    if (cat && cat.default && cat.default.provider) {
+      return { provider: String(cat.default.provider), model: parsed.model };
+    }
+    return null;
+  }
+
+  async function selectModel(sessionId, modelRef, reasoningEffort, signal) {
+    if (!sessionId) return null;
+    const sel = (typeof modelRef === 'object' && modelRef && modelRef.provider && modelRef.model)
+      ? modelRef
+      : await resolveDshModelSelection(modelRef, signal);
+    if (!sel || !sel.provider || !sel.model) return null;
+    const reqObj = {
+      sessionId: String(sessionId),
+      provider: String(sel.provider),
+      model: String(sel.model),
+    };
+    const eff = String(reasoningEffort || '').trim();
+    if (eff) reqObj.reasoningEffort = eff;
+    return callRpc('session/selectModel', { request: reqObj }, signal);
+  }
+
+  function mapAgModeToDshPermissionPreset(mode) {
+    const m = String(mode || '').trim().toLowerCase();
+    if (!m) return '';
+    if (m === 'bypass' || m === 'danger-full-access' || m === 'full-access') return 'danger-full-access';
+    if (m === 'plan' || m === 'read-only' || m === 'readonly') return 'read-only';
+    if (m === 'auto' || m === 'accept-edits' || m === 'workspace-write') return 'workspace-write';
+    return '';
+  }
+
+  async function setPermissionPreset(sessionId, modeOrPreset, signal) {
+    if (!sessionId) return null;
+    const preset = mapAgModeToDshPermissionPreset(modeOrPreset);
+    if (!preset) return null;
+    return callRpc('commands/execute', {
+      agentId: String(sessionId),
+      line: '/permission ' + preset,
+      submittedAttachments: [],
+    }, signal);
+  }
+
   function startDshWebTurn(params) {
     const p = params || {};
     const onAgEvent = typeof p.onAgEvent === 'function' ? p.onAgEvent : () => {};
+    const onInputRequired = typeof p.onInputRequired === 'function' ? p.onInputRequired : () => {};
     const handle = new EventEmitter();
     const ac = new AbortController();
     let activeSessionId = String(p.sessionId || '').trim();
@@ -642,6 +714,28 @@ function createDshWebClient(options) {
           }
         }
 
+        // 2.4 同步 Web AG 权限模式到 DSH 会话（例如 bypass -> /permission danger-full-access，免阻塞审批弹窗）
+        const desiredPreset = mapAgModeToDshPermissionPreset(p.permissionMode);
+        if (desiredPreset) {
+          try {
+            await setPermissionPreset(activeSessionId, desiredPreset, ac.signal);
+            log('[dsh-web] applied permission preset ' + desiredPreset + ' for session ' + activeSessionId);
+          } catch (permErr) {
+            log('[dsh-web] setPermissionPreset non-fatal error [' + activeSessionId + ']: ' + (permErr && permErr.message));
+          }
+        }
+
+        // 2.5 若指定了目标模型，在发送 prompt 前经 session/selectModel 生效
+        let appliedModelLabel = 'dsh-web';
+        if (p.model && String(p.model).trim()) {
+          const sel = await resolveDshModelSelection(p.model, ac.signal);
+          if (sel) {
+            await selectModel(activeSessionId, sel, p.reasoningEffort || '', ac.signal);
+            appliedModelLabel = sel.provider + '::' + sel.model;
+            log('[dsh-web] selected model ' + appliedModelLabel + ' for session ' + activeSessionId);
+          }
+        }
+
         const mapperState = createDshWebMapperState(activeSessionId);
         onAgEvent({
           event: 'init',
@@ -649,7 +743,7 @@ function createDshWebClient(options) {
           init: {
             cwd: sessionCwd,
             permission_mode: 'dsh-web',
-            model: 'dsh-web',
+            model: appliedModelLabel,
             tools: [],
           },
         });
@@ -669,7 +763,21 @@ function createDshWebClient(options) {
         // 4. 轮询 session/wait + session/events，近实时推送中间工具与文本并感知完成
         let lastSeq = startCursor;
         const promptSentAt = Date.now();
-        let inputRequiredNotice = '';
+        let waitingInputNotified = false;
+        const inputWaitPollMs = Math.min(1200, Math.max(120, Math.floor(waitSliceMs / 2)));
+
+        const sleepAbortable = (ms) => new Promise((resolve) => {
+          if (ac.signal.aborted) return resolve();
+          const t = setTimeout(() => {
+            ac.signal.removeEventListener('abort', onAbort);
+            resolve();
+          }, ms);
+          const onAbort = () => {
+            clearTimeout(t);
+            resolve();
+          };
+          ac.signal.addEventListener('abort', onAbort, { once: true });
+        });
 
         const drainNewEvents = async () => {
           const page = await getSessionEvents(activeSessionId, 40, ac.signal);
@@ -716,10 +824,24 @@ function createDshWebClient(options) {
           const stNow = waitRes && waitRes.state ? waitRes.state : null;
           if (reason === 'input-required') {
             const pendingKinds = (stNow && Array.isArray(stNow.pendingInput) && stNow.pendingInput.length)
-              ? stNow.pendingInput.join('/')
-              : 'approval';
-            inputRequiredNotice = 'DSH 会话正在等待人工交互（' + pendingKinds + '），请切换到 DSH 界面确认后继续。';
-            break;
+              ? stNow.pendingInput.map(String)
+              : ['approval'];
+            if (!waitingInputNotified) {
+              waitingInputNotified = true;
+              log('[dsh-web] session ' + activeSessionId + ' waiting input-required (' + pendingKinds.join('/') + '), keeping stream alive');
+              try {
+                onInputRequired({ active: true, sessionId: activeSessionId, pendingKinds });
+              } catch (e) {}
+            }
+            // 不再提前 break 断流！继续轮询等待用户在 DSH 确认或切为全放行后自动接续输出
+            await sleepAbortable(inputWaitPollMs);
+            continue;
+          }
+          if (waitingInputNotified) {
+            waitingInputNotified = false;
+            try {
+              onInputRequired({ active: false, sessionId: activeSessionId, pendingKinds: [] });
+            } catch (e) {}
           }
           if (reason === 'idle') {
             const cursorAdvanced = stNow && typeof stNow.cursor === 'number' && stNow.cursor > startCursor;
@@ -728,11 +850,18 @@ function createDshWebClient(options) {
               continue;
             }
             if (!mapperState.sawTurnEnd && !cursorAdvanced && (Date.now() - promptSentAt) < 1500) {
-              await new Promise((r) => setTimeout(r, 150));
+              await sleepAbortable(150);
               continue;
             }
             break;
           }
+        }
+
+        if (waitingInputNotified) {
+          waitingInputNotified = false;
+          try {
+            onInputRequired({ active: false, sessionId: activeSessionId, pendingKinds: [] });
+          } catch (e) {}
         }
 
         if (canceled || ac.signal.aborted) {
@@ -747,9 +876,7 @@ function createDshWebClient(options) {
           ? String(mapperState.turnEndReason.error.message || mapperState.turnEndReason.error.code || '')
           : '';
         const isErr = /^(?:error|failed|aborted)$/i.test(reasonKind);
-        const finalText = inputRequiredNotice
-          ? (mapperState.lastAssistantText ? (mapperState.lastAssistantText + '\n\n' + inputRequiredNotice) : inputRequiredNotice)
-          : mapperState.lastAssistantText;
+        const finalText = mapperState.lastAssistantText;
 
         onAgEvent({
           event: 'result',
@@ -796,6 +923,12 @@ function createDshWebClient(options) {
     getSessionState,
     getSessionEvents,
     cancelSession,
+    getModelCatalog,
+    parseDshModelRef,
+    resolveDshModelSelection,
+    selectModel,
+    mapAgModeToDshPermissionPreset,
+    setPermissionPreset,
     startDshWebTurn,
   };
 }

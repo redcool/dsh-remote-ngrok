@@ -46,6 +46,19 @@ const { createAntigravityAdapter } = require('./antigravity');
 
 const PORT = Number(process.env.DSH_PROXY_PORT || 3200);
 const TARGET = process.env.DSH_PROXY_TARGET || 'http://127.0.0.1:3080';
+const EXPERIMENT_MODE = /^(?:1|true|yes)$/i.test(String(process.env.DSH_PROXY_EXPERIMENT_MODE || '').trim());
+const DISABLE_AUTOMATION = EXPERIMENT_MODE || /^(?:1|true|yes)$/i.test(String(process.env.DSH_PROXY_DISABLE_AUTOMATION || '').trim());
+const STATE_DIR = (() => {
+  const explicit = String(process.env.DSH_PROXY_STATE_DIR || '').trim();
+  if (explicit) return path.resolve(explicit);
+  if (EXPERIMENT_MODE) return path.resolve(__dirname, '..', 'tmp', 'exp-' + PORT);
+  return '';
+})();
+if (STATE_DIR) {
+  try { fs.mkdirSync(STATE_DIR, { recursive: true }); } catch (e) {}
+}
+const EXPERIMENT_LABEL = String(process.env.DSH_PROXY_EXPERIMENT_LABEL || '').trim()
+  || (EXPERIMENT_MODE ? ('Multi-Harness 实验服 :' + PORT) : '');
 const USERNAME = process.env.DSH_PROXY_USER || 'dsh';
 const PASSWORD = process.env.DSH_PROXY_PASSWORD;
 if (!PASSWORD) {
@@ -57,7 +70,7 @@ const SESSION_TTL_MS = 24 * 3600 * 1000; // 24h
 const sessions = new Map(); // token -> expiresAt
 // 会话持久化：dsh_session 存在内存 → proxy 一重启全部手机被踢下线（401/403 → 应用转圈）。
 // 落盘 sessions.json，重启后恢复未过期会话，手机无需重新登录。
-const SESSION_FILE = path.join(__dirname, 'sessions.json');
+const SESSION_FILE = STATE_DIR ? path.join(STATE_DIR, 'sessions.json') : path.join(__dirname, 'sessions.json');
 function persistSessions() {
   try {
     const now = Date.now();
@@ -86,7 +99,7 @@ proxy.on("open", (proxySocket) => { if (proxySocket && typeof proxySocket.setKee
 const brCache = new Map();
 
 // ---------- 请求日志（proxy.log）：排查手机卡顿/失败用 ----------
-const LOG_FILE = path.join(__dirname, 'proxy.log');
+const LOG_FILE = STATE_DIR ? path.join(STATE_DIR, 'proxy.log') : path.join(__dirname, 'proxy.log');
 const LOG_W = fs.createWriteStream(LOG_FILE, { flags: 'a' });
 function logLine(s) {
   const line = '[' + new Date().toISOString().replace('T', ' ').slice(0, 23) + '] ' + s;
@@ -94,7 +107,9 @@ function logLine(s) {
   try { console.log(line); } catch (e) {}
 }
 
-// ---------- 会话 ----------
+// ---------- 会话（非 3200 / 实验端口使用独立 Cookie 名，避免同机 127.0.0.1 多端口登录互斥） ----------
+const SESSION_COOKIE_NAME = (PORT === 3200 && !EXPERIMENT_MODE) ? 'dsh_session' : ('dsh_session_' + PORT);
+const SESSION_COOKIE_RE = new RegExp('(?:^|;\\s*)' + SESSION_COOKIE_NAME.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '=([^;]+)');
 function grantSession(res) {
   const token = crypto.randomBytes(24).toString('hex');
   sessions.set(token, Date.now() + SESSION_TTL_MS);
@@ -103,11 +118,11 @@ function grantSession(res) {
     const now = Date.now();
     for (const [k, exp] of sessions) if (now > exp) sessions.delete(k);
   }
-  res.setHeader('Set-Cookie', `dsh_session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`);
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE_NAME}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`);
   persistSessions(); // 落盘：重启后该手机会话仍有效
 }
 function sessionOk(req) {
-  const m = /(?:^|;\s*)dsh_session=([^;]+)/.exec(req.headers.cookie || '');
+  const m = SESSION_COOKIE_RE.exec(req.headers.cookie || '');
   if (!m) return false;
   const exp = sessions.get(m[1]);
   if (!exp) return false;
@@ -668,7 +683,34 @@ server.on('upgrade', (req, socket, head) => {
 loadSessions();
 // 禁用 Node.js 默认 5 分钟 requestTimeout，防止长连接 SSE (/ag/api/sessions/:id/events) 被静默断连触发频繁重连
 server.requestTimeout = 0;
-const agAdapter = createAntigravityAdapter({ log: logLine, dshTarget: TARGET, dshTokenProvider: loadDshToken });
+const adapterOptions = {
+  log: logLine,
+  dshTarget: TARGET,
+  dshTokenProvider: loadDshToken,
+  experimentMode: EXPERIMENT_MODE,
+  experimentLabel: EXPERIMENT_LABEL,
+};
+const envHiddenDesk = String(process.env.DSH_PROXY_HIDDEN_DESKTOP || '').trim().toLowerCase();
+if (envHiddenDesk === '1' || envHiddenDesk === 'true' || envHiddenDesk === 'yes') {
+  adapterOptions.hiddenWorkerDesktop = true;
+} else if (envHiddenDesk === '0' || envHiddenDesk === 'false' || envHiddenDesk === 'no') {
+  adapterOptions.hiddenWorkerDesktop = false;
+}
+if (STATE_DIR) {
+  adapterOptions.sessionsFile = path.join(STATE_DIR, 'ag_sessions.json');
+  adapterOptions.readStateFile = path.join(STATE_DIR, 'ag_read_state.json');
+  adapterOptions.sessionProfilesDir = path.join(STATE_DIR, 'session-profiles');
+  adapterOptions.harnessPrefsFile = path.join(STATE_DIR, 'harness_prefs.json');
+}
+if (DISABLE_AUTOMATION) {
+  adapterOptions.disableAutoDriverTimer = true;
+  adapterOptions.disableAutoDriverCmdWatcher = true;
+  adapterOptions.disableIdleInboxWatcher = true;
+  adapterOptions.disableMemoryArchiveTimer = true;
+  adapterOptions.disableMemoryArchiveStartupCheck = true;
+  adapterOptions.disableReloadWatcher = true;
+}
+const agAdapter = createAntigravityAdapter(adapterOptions);
 process.on('SIGTERM', () => { agAdapter.shutdown(); process.exit(0); });
 process.on('SIGINT', () => { agAdapter.shutdown(); process.exit(0); });
 setInterval(persistSessions, 60000); // 周期性落盘（过期项在 persistSessions 内被裁剪）
