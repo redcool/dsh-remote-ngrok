@@ -61,6 +61,14 @@ test('Web AG client preserves reading scroll on reconnect/reload and avoids fals
   assert.ok(clientJs.includes('preserveScroll: true'));
   assert.ok(clientJs.includes('ngrok-skip-browser-warning'));
   assert.ok(clientJs.includes('accountState.networkError'));
+  // SSE 收到后台新工单/外部 user 消息时不得强制跳底，需保持原阅读位置并标亮「有新消息 · 回到底部」
+  const userEvIdx = clientJs.indexOf("es.addEventListener('user'");
+  assert.ok(userEvIdx > 0);
+  const userEvBlock = clientJs.slice(userEvIdx, userEvIdx + 700);
+  assert.ok(userEvBlock.includes('pushLiveMessage(d.message, false)'));
+  assert.ok(userEvBlock.includes('pushLiveMessage(d.assistantMessage, false)'));
+  assert.ok(clientJs.includes('var keepReadingPos = !forceScroll && !near;'));
+  assert.doesNotThrow(() => new Function(clientJs));
 });
 test('fs-explorer previews oversized UTF-8 Chinese text up to 512 KB without corrupting trailing characters', () => {
   const os = require('node:os');

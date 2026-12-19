@@ -610,7 +610,11 @@
   }
 
   function updateJumpBtn() {
-    var far = !isAtWindowTail() || (elChat.scrollHeight - elChat.scrollTop - elChat.clientHeight) > 260;
+    var distBottom = elChat.scrollHeight - elChat.scrollTop - elChat.clientHeight;
+    if (isAtWindowTail() && distBottom <= 80) {
+      state.win.hasUnreadBelow = false;
+    }
+    var far = !isAtWindowTail() || distBottom > 260 || (Boolean(state.win.hasUnreadBelow) && distBottom > 80);
     elBtnJumpBottom.textContent = state.win.hasUnreadBelow ? '↓ 有新消息 · 回到底部' : '↓ 回到底部';
     elBtnJumpBottom.className = far ? 'btn sm primary jump-bottom show' : 'btn sm primary jump-bottom';
   }
@@ -618,6 +622,7 @@
   function scrollToBottom(force) {
     if (force || isNearBottom()) {
       elChat.scrollTop = elChat.scrollHeight;
+      state.win.hasUnreadBelow = false;
     }
     updateJumpBtn();
   }
@@ -3638,6 +3643,7 @@
     if (!state.activeSession || !msg) return;
     if (findMsg(msg.id)) return;
     var wasAtTail = isAtWindowTail();
+    var near = isNearBottom();
     state.win.totalMessages += 1;
     if (!wasAtTail) {
       state.win.hasUnreadBelow = true;
@@ -3648,17 +3654,23 @@
       }
       return;
     }
+    // 用户正在上方阅读历史消息且非主动发送时，不裁剪头部 DOM 也不跳到底部，稳稳停在当前阅读位置并提示「有新消息 · 回到底部」
+    var keepReadingPos = !forceScroll && !near;
+    var readAnchor = keepReadingPos ? captureVisibleAnchor(false) : null;
     state.activeSession.messages.push(msg);
     state.win.windowEnd = state.win.totalMessages;
     var trimmed = false;
-    if (state.activeSession.messages.length > state.win.maxRendered) {
+    if (!keepReadingPos && state.activeSession.messages.length > state.win.maxRendered) {
       trimExcessHeadForSliding();
       trimmed = true;
     }
     if (trimmed || elChatStream.querySelector('.empty')) {
-      renderChat(forceScroll);
+      renderChat(forceScroll, readAnchor);
+      if (keepReadingPos) {
+        state.win.hasUnreadBelow = true;
+        updateJumpBtn();
+      }
     } else {
-      var near = isNearBottom();
       var globalIdx = state.win.windowStart + state.activeSession.messages.length - 1;
       var wrap = document.createElement('div');
       wrap.innerHTML = renderSingleMsgHtml(msg, globalIdx);
@@ -3666,7 +3678,12 @@
         elChatStream.appendChild(wrap.firstChild);
         if (state.search.open && state.search.query) applySearchHighlights(wrap.firstChild);
       }
-      scrollToBottom(forceScroll || near);
+      if (keepReadingPos) {
+        state.win.hasUnreadBelow = true;
+        updateJumpBtn();
+      } else {
+        scrollToBottom(forceScroll || near);
+      }
     }
   }
 
@@ -4045,8 +4062,9 @@
           state.activeSession.title = d.session.title;
         }
         updateHeader();
-        if (d.message) pushLiveMessage(d.message, true);
-        if (d.assistantMessage) pushLiveMessage(d.assistantMessage, true);
+        // SSE 收到后台新工单/外部派发消息时不强制跳底：停留上方阅读则保持原位并提示「回到底部」，已在底部才自动跟随
+        if (d.message) pushLiveMessage(d.message, false);
+        if (d.assistantMessage) pushLiveMessage(d.assistantMessage, false);
         syncActiveSessionIntoList();
         loadSessionOutline(sid);
       } catch (err) {}
