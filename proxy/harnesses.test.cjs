@@ -759,3 +759,100 @@ test('large transcript_full.jsonl streaming extraction & auto-heal of persisted 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Edge TTS module & HTTP API: Markdown cleaning, rate/voice validation, MP3 synthesis + LRU cache', async () => {
+  const ttsMod = require('./tts');
+  const cleaned = ttsMod.cleanMarkdownForSpeech([
+    '---',
+    'title: demo',
+    '---',
+    '### 第一章 **废土**',
+    '> 参考 [设计文档](https://example.com/a) 与 `config.json`',
+    '```js',
+    'console.log(123);',
+    '```',
+    '| 列A | 列B |',
+    '|---|---|',
+    '| 甲 | 乙 |',
+  ].join('\n'));
+  assert.match(cleaned, /第一章 废土/);
+  assert.match(cleaned, /参考 设计文档 与 config\.json/);
+  assert.match(cleaned, /甲，乙/);
+  assert.equal(cleaned.includes('https://'), false);
+  assert.equal(cleaned.includes('###'), false);
+  assert.equal(ttsMod.normalizeRate(1.25), '+25%');
+  assert.equal(ttsMod.normalizeRate('0.8x'), '-20%');
+  assert.equal(ttsMod.normalizeVoice('bad voice; rm -rf'), ttsMod.DEFAULT_VOICE);
+
+  let spawnCount = 0;
+  const fakeMp3 = Buffer.from([0xff, 0xf3, 0x64, 0xc4, 0x01, 0x02, 0x03, 0x04]);
+  const ttsService = ttsMod.createTtsService({
+    pythonBin: 'fake-python',
+    execFileSyncFn: () => '',
+    spawnFn: () => {
+      spawnCount++;
+      const proc = new EventEmitter();
+      proc.stdin = new PassThrough();
+      proc.stdout = new PassThrough();
+      proc.stderr = new PassThrough();
+      proc.kill = () => {};
+      proc.stdin.on('end', () => {
+        setImmediate(() => {
+          proc.stdout.end(fakeMp3);
+          proc.emit('close', 0);
+        });
+      });
+      proc.stdin.resume();
+      return proc;
+    },
+  });
+
+  const tmp = makeTempDir('tts-api-');
+  const projDir = path.join(tmp, 'proj');
+  fs.mkdirSync(projDir, { recursive: true });
+  const cfgPath = path.join(tmp, 'config.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({ antigravity: { projects: [{ id: 'p', name: 'P', cwd: projDir }] } }), 'utf8');
+  const adapter = createAntigravityAdapter({
+    configFile: cfgPath,
+    disablePersistence: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    disableIdleInboxWatcher: true,
+    disableMemoryArchiveTimer: true,
+    disableReloadWatcher: true,
+    disableDshDiskScan: true,
+    disableExternalHarnessDiscovery: true,
+    ttsService,
+  });
+
+  try {
+    const vRes = await callApi(adapter, 'GET', '/ag/api/tts/voices');
+    assert.equal(vRes.status, 200);
+    const vJson = vRes.json();
+    assert.equal(vJson.available, true);
+    assert.ok(vJson.voices.some((v) => v.id === 'zh-CN-YunjianNeural'));
+
+    const s1 = await callApi(adapter, 'POST', '/ag/api/tts/speak', {
+      text: '## 测试标题\n这是**朗读**正文。',
+      voice: 'zh-CN-YunjianNeural',
+      rate: 1.2,
+    });
+    assert.equal(s1.status, 200);
+    assert.equal(s1.headers['Content-Type'], 'audio/mpeg');
+    assert.equal(s1.headers['X-TTS-Cached'], '0');
+    assert.equal(spawnCount, 1);
+
+    // Same text/voice/rate hits in-memory LRU cache without spawning Python again
+    const s2 = await callApi(adapter, 'POST', '/ag/api/tts/speak', {
+      text: '## 测试标题\n这是**朗读**正文。',
+      voice: 'zh-CN-YunjianNeural',
+      rate: 1.2,
+    });
+    assert.equal(s2.status, 200);
+    assert.equal(s2.headers['X-TTS-Cached'], '1');
+    assert.equal(spawnCount, 1);
+  } finally {
+    adapter.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

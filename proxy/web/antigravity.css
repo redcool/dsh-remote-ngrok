@@ -807,3 +807,11 @@ mark.file-hit.cur{background:#fde047;color:#0f172a;box-shadow:0 0 0 1.5px #f59e0
 .ext-sess-row:hover{background:#1d2a45;color:#fff}
 .ext-sess-row.active{background:#21345c;color:#fff;font-weight:600}
 .ext-sess-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* ===== 文件阅读器 Edge TTS 朗读控制条 ===== */
+.file-tts-bar{display:none;flex-wrap:wrap;align-items:center;gap:6px;padding:7px 10px;background:linear-gradient(90deg,#121c30,#15233b);border-bottom:1px solid #26395e;font-size:12px;color:#dce8ff}
+.file-tts-bar.open{display:flex}
+.file-tts-ctrls{display:flex;align-items:center;gap:4px;flex:0 0 auto}
+.file-tts-sel{background:#0e1422;color:#e5eefc;border:1px solid #2a3a5c;border-radius:7px;padding:3px 6px;font-size:11.5px;max-width:170px}
+.file-tts-status{font-size:11.5px;color:#93c5fd;margin-left:auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:210px}
+.reader-para.tts-speaking{background:rgba(59,130,246,.16);border-left:3px solid #60a5fa;padding-left:8px;border-radius:6px;transition:background .2s}

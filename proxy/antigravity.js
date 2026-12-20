@@ -23,6 +23,7 @@ const agyAccountMod = require('./agy-account');
 const harnessesMod = require('./harnesses');
 const harnessDiscoveryMod = require('./harnesses/discovery');
 const winHiddenSpawn = require('./win-hidden-spawn');
+const ttsMod = require('./tts');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const CONFIG_FILE = path.join(ROOT_DIR, 'config.json');
@@ -5255,6 +5256,14 @@ function createAntigravityAdapter(options) {
     log,
   });
 
+  const ttsService = opts.ttsService || ttsMod.createTtsService({
+    pythonBin: opts.ttsPythonBin,
+    spawnFn: opts.ttsSpawnFn,
+    execFileSyncFn: opts.ttsExecFileSyncFn,
+    wrapCommandFn: (cmd, args) => wrapWorkerCommand(cmd, args),
+    log,
+  });
+
   const agyAccount = agyAccountMod.createAgyAccountService({
     agyBin: resolveAgyBin(),
     execFileFn: opts.accountExecFileFn || opts.execFileFn || ((cmd, args, options, cb) => {
@@ -6954,6 +6963,32 @@ function createAntigravityAdapter(options) {
         const eng = harnessesMod.normalizeHarnessId(u.searchParams.get('engine'), 'agy');
         const bundle = await harnessRegistry.listModelsForHarness(eng, force);
         sendJson(res, 200, bundle);
+        return true;
+      }
+
+      if (p === '/ag/api/tts/voices' && req.method === 'GET') {
+        res.__tag = 'ag-api';
+        sendJson(res, 200, ttsService.getStatus());
+        return true;
+      }
+
+      if (p === '/ag/api/tts/speak' && req.method === 'POST') {
+        res.__tag = 'ag-tts';
+        const body = await readJsonBody(req, 128 * 1024);
+        const result = await ttsService.synthesize({
+          text: body && body.text,
+          voice: body && body.voice,
+          rate: body && body.rate,
+          cleanMarkdown: body ? body.cleanMarkdown !== false : true,
+        });
+        res.writeHead(200, {
+          'Content-Type': result.contentType || 'audio/mpeg',
+          'Content-Length': String(result.audio.length),
+          'Cache-Control': 'private, max-age=300',
+          'X-TTS-Cached': result.cached ? '1' : '0',
+          'X-TTS-Voice': result.voice || '',
+        });
+        res.end(result.audio);
         return true;
       }
 
