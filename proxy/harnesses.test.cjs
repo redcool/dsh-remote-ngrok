@@ -314,6 +314,8 @@ test('Web AG Multi-Harness UI gates: HTML < 350 lines and client ES5-clean', () 
   assert.match(clientJs, /openNewSessionModal/);
   assert.match(clientJs, /renderExperimentBanner/);
   assert.match(clientJs, /切换 DSH 模型/);
+  assert.match(clientJs, /syncFilesPanelOnSessionChange/);
+  assert.match(clientJs, /loadedWorkspaceKey/);
   // Strict ES5 check: no const/let/arrow declarations in client JS
   assert.equal(/^\s*(?:const|let)\s+/m.test(clientJs), false, 'antigravity-client.js must remain strict ES5');
 

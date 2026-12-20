@@ -45,6 +45,7 @@
       scopeType: 'session',
       scopeId: '',
       scopeLabel: '',
+      loadedWorkspaceKey: '',
       roots: [],
       rootIndex: 0,
       showHidden: false,
@@ -3992,7 +3993,7 @@
           state.switchingLock = false;
         });
       if (elHandoffMask.className.indexOf('open') >= 0) loadHandoffDoc();
-      if (elFilesMask.className.indexOf('open') >= 0) initFilesPanel(true);
+      syncFilesPanelOnSessionChange();
       return;
     }
 
@@ -4010,7 +4011,7 @@
     }
     if (state.search.open && state.search.query) runChatSearch();
     if (elHandoffMask.className.indexOf('open') >= 0) loadHandoffDoc();
-    if (elFilesMask.className.indexOf('open') >= 0) initFilesPanel(true);
+    syncFilesPanelOnSessionChange();
   }
 
   function connectSession(sid, preloaded, opts) {
@@ -5248,13 +5249,64 @@
     }
   }
 
+  function normalizeFilesWorkspaceKey(cwd) {
+    var s = String(cwd || '').trim().replace(/\//g, '\\').replace(/\\+$/, '');
+    return s.toLowerCase();
+  }
+
+  function resolveActiveSessionWorkspaceKey() {
+    if (state.activeSession && state.activeSession.cwd) {
+      return normalizeFilesWorkspaceKey(state.activeSession.cwd);
+    }
+    if (state.activeId && Array.isArray(state.sessions)) {
+      for (var i = 0; i < state.sessions.length; i++) {
+        if (state.sessions[i] && state.sessions[i].id === state.activeId && state.sessions[i].cwd) {
+          return normalizeFilesWorkspaceKey(state.sessions[i].cwd);
+        }
+      }
+    }
+    return '';
+  }
+
+  function syncFilesPanelOnSessionChange() {
+    if (!elFilesMask || elFilesMask.className.indexOf('open') < 0) return;
+    var nextWsKey = resolveActiveSessionWorkspaceKey();
+    var curWsKey = state.files.loadedWorkspaceKey || '';
+    // 同工作区切换会话：保持文件区原状（不刷新目录树、不关闭当前正在阅读/朗读的文件）
+    if (curWsKey && nextWsKey && curWsKey === nextWsKey) {
+      if (state.files.scopeType === 'session' && state.activeId) {
+        state.files.scopeId = state.activeId;
+      }
+      return;
+    }
+    // 切换到不同工作区的会话：自动刷新文件区到新工作区
+    if (state.activeId) {
+      state.files.scopeType = 'session';
+      state.files.scopeId = state.activeId;
+      state.files.scopeLabel = '';
+      if (elFilesModalTitle) elFilesModalTitle.textContent = '📁 工作区文件';
+    }
+    initFilesPanel(true);
+  }
+
   function openFilesModal(open, fromPopstate) {
+    var needResetFiles = false;
+    var skipReloadSameWs = false;
     if (open) {
       if (state.activeId) {
+        var nextWsKey = resolveActiveSessionWorkspaceKey();
+        var curWsKey = state.files.loadedWorkspaceKey || '';
         state.files.scopeType = 'session';
         state.files.scopeId = state.activeId;
         state.files.scopeLabel = '';
         if (elFilesModalTitle) elFilesModalTitle.textContent = '📁 工作区文件';
+        if (curWsKey && nextWsKey) {
+          if (curWsKey === nextWsKey && state.files.roots && state.files.roots.length > 0) {
+            skipReloadSameWs = true;
+          } else if (curWsKey !== nextWsKey) {
+            needResetFiles = true;
+          }
+        }
       } else if (state.workspaces && state.workspaces.length) {
         state.files.scopeType = 'workspace';
         state.files.scopeId = state.workspaces[0].id;
@@ -5284,7 +5336,7 @@
     var isReading = elFileEditorView && elFileEditorView.className.indexOf('open') >= 0;
     elFilesMask.className = open ? ('modal-mask files-dock open' + (isReading ? ' reading-file' : '')) : 'modal-mask files-dock';
     updatePanelButtons();
-    if (open) initFilesPanel(false);
+    if (open && !skipReloadSameWs) initFilesPanel(needResetFiles);
   }
 
   function openWorkspaceFilesModal(wsId, wsName) {
@@ -5717,6 +5769,9 @@
     }
     api('GET', base + '/roots').then(function(d) {
       state.files.roots = d.roots || [];
+      var root0Path = (state.files.roots[0] && state.files.roots[0].path) ? state.files.roots[0].path : '';
+      var fallbackKey = resolveActiveSessionWorkspaceKey();
+      state.files.loadedWorkspaceKey = normalizeFilesWorkspaceKey(root0Path) || fallbackKey;
       var html = '';
       for (var i = 0; i < state.files.roots.length; i++) {
         var r = state.files.roots[i];
@@ -7693,6 +7748,8 @@
     if (elFilesModalTitle) elFilesModalTitle.textContent = '📁 工作区文件';
     api('GET', '/ag/api/sessions/' + encodeURIComponent(state.activeId) + '/files/roots').then(function(d) {
       state.files.roots = d.roots || [];
+      var root0Path = (state.files.roots[0] && state.files.roots[0].path) ? state.files.roots[0].path : '';
+      state.files.loadedWorkspaceKey = normalizeFilesWorkspaceKey(root0Path) || resolveActiveSessionWorkspaceKey();
       var html = '';
       for (var i = 0; i < state.files.roots.length; i++) {
         html += '<option value="' + state.files.roots[i].index + '">' + escHtml(state.files.roots[i].label) + '</option>';
