@@ -7159,6 +7159,14 @@
       stopFileTts(false);
       return;
     }
+    // 立即打断当前正在播的旧声线/旧语速，确保切声线或切段瞬间生效
+    if (fileTtsState.audio) {
+      try { fileTtsState.audio.pause(); } catch (e) {}
+    }
+    if (typeof window.speechSynthesis !== 'undefined') {
+      try { window.speechSynthesis.cancel(); } catch (e) {}
+    }
+    fileTtsState.prefetchKey = '';
     fileTtsState.segIdx = idx;
     fileTtsState.playing = true;
     fileTtsState.paused = false;
@@ -7204,7 +7212,12 @@
     }).catch(function(err) {
       if (fileTtsState.runSeq !== seq || !fileTtsState.playing) return;
       fileTtsState.useBrowserFallback = true;
-      showToast('Edge TTS 暂不可用，已切换浏览器离线语音（' + ((err && err.message) || '网络异常') + '）', 3200);
+      var errMsg = (err && err.message) ? String(err.message) : '网络异常';
+      if (errMsg.indexOf('未知接口') >= 0 || errMsg.indexOf('404') >= 0) {
+        showToast('3200 尚未完成空闲重载，暂以浏览器离线语音朗读（待 3200 空闲重启后即启用 Edge 全部神经声线）', 4500);
+      } else {
+        showToast('Edge TTS 暂不可用，已切换浏览器离线语音（' + errMsg + '）', 3200);
+      }
       speakSegmentViaBrowser(seg, seq);
     });
   }
@@ -7368,12 +7381,20 @@
         if (t && t.id === 'selTtsVoice') {
           fileTtsState.voice = t.value || 'zh-CN-XiaoxiaoNeural';
           fileTtsState.useBrowserFallback = false;
+          fileTtsState.prefetchKey = '';
           try { localStorage.setItem('ag_tts_voice', fileTtsState.voice); } catch (err) {}
-          if (fileTtsState.playing) playTtsSegmentAt(fileTtsState.segIdx);
+          if (!fileTtsState.segments.length) fileTtsState.segments = buildTtsSegmentsForCurrentFile();
+          if (fileTtsState.playing || fileTtsState.open) {
+            playTtsSegmentAt(fileTtsState.segIdx);
+          }
         } else if (t && t.id === 'selTtsRate') {
           fileTtsState.rate = t.value || '1.0';
+          fileTtsState.prefetchKey = '';
           try { localStorage.setItem('ag_tts_rate', fileTtsState.rate); } catch (err) {}
-          if (fileTtsState.playing) playTtsSegmentAt(fileTtsState.segIdx);
+          if (!fileTtsState.segments.length) fileTtsState.segments = buildTtsSegmentsForCurrentFile();
+          if (fileTtsState.playing) {
+            playTtsSegmentAt(fileTtsState.segIdx);
+          }
         }
       });
     }
