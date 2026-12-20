@@ -653,3 +653,109 @@ test('win-hidden-spawn: wraps worker CLI into FT_HiddenWorkers and preserves std
   assert.equal(out.code, 0);
   assert.equal(out.buf, 'HID:ping-hidden');
 });
+
+test('large transcript_full.jsonl streaming extraction & auto-heal of persisted <truncated N bytes> messages', async () => {
+  const agMod = require('./antigravity');
+  const tmp = makeTempDir('trunc-heal-');
+  const cliDataDir = path.join(tmp, 'cli-data');
+  const desktopDataDir = path.join(tmp, 'desktop-data');
+  const projDir = path.join(tmp, 'proj');
+  const convId = '44444444-4444-4444-8444-444444444444';
+  const logsDir = path.join(cliDataDir, 'brain', convId, '.system_generated', 'logs');
+  const convDbDir = path.join(cliDataDir, 'conversations');
+  fs.mkdirSync(logsDir, { recursive: true });
+  fs.mkdirSync(convDbDir, { recursive: true });
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.writeFileSync(path.join(convDbDir, convId + '.db'), 'db', 'utf8');
+
+  const fullReply = '这是完整恢复后的核心答复内容：' + '段落详细说明。'.repeat(400);
+  const compactLines = [
+    JSON.stringify({
+      type: 'USER_INPUT',
+      source: 'USER_EXPLICIT',
+      step_index: 1,
+      created_at: '2026-12-20T07:00:00Z',
+      content: '<USER_REQUEST>\n请汇报完整方案\n</USER_REQUEST>',
+    }),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      step_index: 2,
+      created_at: '2026-12-20T07:00:05Z',
+      status: 'DONE',
+      truncated_fields: ['content'],
+      content: '前面一丁点…\n<truncated 2653 bytes>',
+    }),
+  ];
+  const fullLines = [
+    compactLines[0],
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      step_index: 2,
+      created_at: '2026-12-20T07:00:05Z',
+      status: 'DONE',
+      content: fullReply,
+    }),
+  ];
+  fs.writeFileSync(path.join(logsDir, 'transcript.jsonl'), compactLines.join('\n') + '\n', 'utf8');
+  fs.writeFileSync(path.join(logsDir, 'transcript_full.jsonl'), fullLines.join('\r\n') + '\r\n', 'utf8');
+
+  // Direct unit check on streaming extractor
+  const needed = agMod.collectTruncatedContentLineIndices(compactLines.join('\n'));
+  assert.deepEqual(Array.from(needed), [1]);
+  const extracted = agMod.extractLinesByIndexFromFile(path.join(logsDir, 'transcript_full.jsonl'), needed);
+  assert.equal(extracted.size, 1);
+  assert.equal(JSON.parse(extracted.get(1)).content, fullReply);
+
+  // Persisted ag_sessions.json containing old <truncated 2653 bytes> must auto-heal on session GET
+  const sessionsFile = path.join(tmp, 'ag_sessions.json');
+  fs.writeFileSync(sessionsFile, JSON.stringify([{
+    id: 'ag_healtest',
+    projectId: 'proj',
+    projectName: 'Proj',
+    cwd: projDir,
+    conversationId: convId,
+    engine: 'agy',
+    originSource: 'cli',
+    title: 'HealTest',
+    mode: 'bypass',
+    status: 'idle',
+    createdAt: Date.now() - 10000,
+    updatedAt: Date.now() - 5000,
+    messages: [
+      { id: 'hist_u_1', role: 'user', text: '请汇报完整方案', ts: Date.parse('2026-12-20T07:00:00Z') },
+      { id: 'hist_a_2', role: 'assistant', text: '前面一丁点…\n<truncated 2653 bytes>', status: 'SUCCESS', ts: Date.parse('2026-12-20T07:00:05Z') },
+    ],
+  }]), 'utf8');
+
+  const cfgPath = path.join(tmp, 'config.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    antigravity: { projects: [{ id: 'proj', name: 'Proj', cwd: projDir }] },
+  }), 'utf8');
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgPath,
+    sessionsFile,
+    cliDataDir,
+    desktopDataDir,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    disableIdleInboxWatcher: true,
+    disableMemoryArchiveTimer: true,
+    disableReloadWatcher: true,
+    disableDshDiskScan: true,
+    disableExternalHarnessDiscovery: true,
+  });
+
+  try {
+    const res = await callApi(adapter, 'GET', '/ag/api/sessions/ag_healtest');
+    assert.equal(res.status, 200);
+    const msgs = res.json().session.messages;
+    const assistant = msgs.find((m) => m.role === 'assistant');
+    assert.ok(assistant, 'expected assistant message');
+    assert.equal(assistant.text.includes('<truncated '), false, 'truncated placeholder should be healed');
+    assert.equal(assistant.text, fullReply);
+  } finally {
+    adapter.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

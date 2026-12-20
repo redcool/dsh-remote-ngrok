@@ -258,6 +258,106 @@ function extractUserPromptText(raw) {
     .trim();
 }
 
+const TRUNCATED_PLACEHOLDER_RE = /<truncated\s+\d+\s+bytes>/i;
+
+/**
+ * 流式按行号精确抽取超大 JSONL 文件（如 40MB+ 的 transcript_full.jsonl）中的指定行。
+ * 固定使用 1MB 缓冲区逐块扫描 0x0A 换行符，峰值内存 O(1MB + 命中行总长)，
+ * 绝不整文件 readFileSync 导致内存飙升，也不设 16MB 硬截断上限。
+ */
+function extractLinesByIndexFromFile(filePath, neededIndices) {
+  const result = new Map();
+  if (!filePath || !neededIndices || neededIndices.size === 0) return result;
+  let maxNeeded = -1;
+  for (const idx of neededIndices) {
+    if (idx > maxNeeded) maxNeeded = idx;
+  }
+  if (maxNeeded < 0) return result;
+
+  let fd = -1;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const CHUNK_SIZE = 1024 * 1024;
+    const buf = Buffer.allocUnsafe(CHUNK_SIZE);
+    let lineIdx = 0;
+    let collecting = neededIndices.has(0);
+    let curChunks = collecting ? [] : null;
+    let curLen = 0;
+    const MAX_SINGLE_LINE_BYTES = 8 * 1024 * 1024;
+
+    while (lineIdx <= maxNeeded) {
+      const bytesRead = fs.readSync(fd, buf, 0, CHUNK_SIZE, null);
+      if (bytesRead <= 0) break;
+      let start = 0;
+      while (start < bytesRead && lineIdx <= maxNeeded) {
+        const nlPos = buf.indexOf(10, start);
+        if (nlPos === -1 || nlPos >= bytesRead) {
+          if (collecting && curChunks && curLen < MAX_SINGLE_LINE_BYTES) {
+            const slice = Buffer.from(buf.subarray(start, bytesRead));
+            curChunks.push(slice);
+            curLen += slice.length;
+          }
+          break;
+        }
+        if (collecting && curChunks) {
+          if (nlPos > start && curLen < MAX_SINGLE_LINE_BYTES) {
+            const slice = Buffer.from(buf.subarray(start, nlPos));
+            curChunks.push(slice);
+            curLen += slice.length;
+          }
+          let lineStr = curChunks.length === 1
+            ? curChunks[0].toString('utf8')
+            : Buffer.concat(curChunks, curLen).toString('utf8');
+          if (lineStr.endsWith('\r')) lineStr = lineStr.slice(0, -1);
+          result.set(lineIdx, lineStr);
+        }
+        lineIdx++;
+        collecting = lineIdx <= maxNeeded && neededIndices.has(lineIdx);
+        curChunks = collecting ? [] : null;
+        curLen = 0;
+        start = nlPos + 1;
+      }
+    }
+    if (collecting && curChunks && curChunks.length > 0 && lineIdx <= maxNeeded) {
+      let lineStr = curChunks.length === 1
+        ? curChunks[0].toString('utf8')
+        : Buffer.concat(curChunks, curLen).toString('utf8');
+      if (lineStr.endsWith('\r')) lineStr = lineStr.slice(0, -1);
+      result.set(lineIdx, lineStr);
+    }
+  } catch (e) {
+  } finally {
+    if (fd >= 0) {
+      try { fs.closeSync(fd); } catch (e) {}
+    }
+  }
+  return result;
+}
+
+function lookupFullTranscriptLine(fullLinesOrMap, idx) {
+  if (!fullLinesOrMap) return '';
+  if (typeof fullLinesOrMap.get === 'function') return fullLinesOrMap.get(idx) || '';
+  return fullLinesOrMap[idx] || '';
+}
+
+function collectTruncatedContentLineIndices(compactText) {
+  const needed = new Set();
+  const lines = String(compactText || '').split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    if (!raw || (!raw.includes('"truncated_fields"') && !raw.includes('<truncated '))) continue;
+    let obj;
+    try { obj = JSON.parse(raw); } catch (e) { continue; }
+    if (!obj || typeof obj !== 'object') continue;
+    const isMsg = (obj.type === 'USER_INPUT' && obj.source === 'USER_EXPLICIT') || obj.type === 'PLANNER_RESPONSE';
+    if (!isMsg) continue;
+    const hasField = Array.isArray(obj.truncated_fields) && obj.truncated_fields.includes('content');
+    const hasTag = typeof obj.content === 'string' && TRUNCATED_PLACEHOLDER_RE.test(obj.content);
+    if (hasField || hasTag) needed.add(i);
+  }
+  return needed;
+}
+
 function parseTranscriptJsonl(jsonlText, fullJsonlLines, limit) {
   const maxMsgs = limit || DEFAULT_HISTORY_LIMIT;
   const lines = String(jsonlText || '').split(/\r?\n/);
@@ -290,10 +390,13 @@ function parseTranscriptJsonl(jsonlText, fullJsonlLines, limit) {
     if (obj.type === 'USER_INPUT' && obj.source === 'USER_EXPLICIT') {
       flushAssistant();
       let content = obj.content || '';
-      if (Array.isArray(obj.truncated_fields) && obj.truncated_fields.includes('content') && fullJsonlLines && fullJsonlLines[idx]) {
+      const needsFull = (Array.isArray(obj.truncated_fields) && obj.truncated_fields.includes('content'))
+        || (typeof content === 'string' && TRUNCATED_PLACEHOLDER_RE.test(content));
+      const fullRaw = needsFull ? lookupFullTranscriptLine(fullJsonlLines, idx) : '';
+      if (fullRaw) {
         try {
-          const fullObj = JSON.parse(fullJsonlLines[idx]);
-          if (fullObj && fullObj.content) content = fullObj.content;
+          const fullObj = JSON.parse(fullRaw);
+          if (fullObj && typeof fullObj.content === 'string' && fullObj.content) content = fullObj.content;
         } catch (e) {}
       }
       const text = extractUserPromptText(content);
@@ -329,9 +432,12 @@ function parseTranscriptJsonl(jsonlText, fullJsonlLines, limit) {
         };
       }
       let content = typeof obj.content === 'string' ? obj.content : '';
-      if (Array.isArray(obj.truncated_fields) && obj.truncated_fields.includes('content') && fullJsonlLines && fullJsonlLines[idx]) {
+      const needsFull = (Array.isArray(obj.truncated_fields) && obj.truncated_fields.includes('content'))
+        || (typeof content === 'string' && TRUNCATED_PLACEHOLDER_RE.test(content));
+      const fullRaw = needsFull ? lookupFullTranscriptLine(fullJsonlLines, idx) : '';
+      if (fullRaw) {
         try {
-          const fullObj = JSON.parse(fullJsonlLines[idx]);
+          const fullObj = JSON.parse(fullRaw);
           if (fullObj && typeof fullObj.content === 'string') content = fullObj.content;
         } catch (e) {}
       }
@@ -2052,18 +2158,48 @@ function createAntigravityAdapter(options) {
     return '';
   }
 
+  const transcriptParseCache = new Map();
+  const TRANSCRIPT_CACHE_MAX = 12;
+
   function readSingleTranscript(tp, limit) {
     try {
-      const compactText = fs.readFileSync(tp.compact, 'utf8');
-      let fullLines = null;
-      if (compactText.includes('"truncated_fields"') && fs.existsSync(tp.full)) {
+      const lim = limit || DEFAULT_HISTORY_LIMIT;
+      const cSt = fs.statSync(tp.compact);
+      let fKey = '0:0';
+      const hasFull = fs.existsSync(tp.full);
+      if (hasFull) {
         try {
-          if (fs.statSync(tp.full).size <= 16 * 1024 * 1024) {
-            fullLines = fs.readFileSync(tp.full, 'utf8').split(/\r?\n/);
-          }
+          const fSt = fs.statSync(tp.full);
+          fKey = Math.floor(fSt.mtimeMs) + ':' + fSt.size;
         } catch (e) {}
       }
-      return parseTranscriptJsonl(compactText, fullLines, limit || DEFAULT_HISTORY_LIMIT);
+      const cacheKey = tp.compact + '|' + Math.floor(cSt.mtimeMs) + ':' + cSt.size + '|' + fKey + '|' + lim;
+      if (transcriptParseCache.has(cacheKey)) {
+        const hit = transcriptParseCache.get(cacheKey);
+        return {
+          messages: hit.messages.map((m) => Object.assign({}, m)),
+          totalMessages: hit.totalMessages,
+          truncatedCount: hit.truncatedCount,
+        };
+      }
+      const compactText = fs.readFileSync(tp.compact, 'utf8');
+      let fullLinesMap = null;
+      if (hasFull && (compactText.includes('"truncated_fields"') || compactText.includes('<truncated '))) {
+        const neededIndices = collectTruncatedContentLineIndices(compactText);
+        if (neededIndices.size > 0) {
+          fullLinesMap = extractLinesByIndexFromFile(tp.full, neededIndices);
+        }
+      }
+      const parsed = parseTranscriptJsonl(compactText, fullLinesMap, lim);
+      if (transcriptParseCache.size >= TRANSCRIPT_CACHE_MAX) {
+        transcriptParseCache.delete(transcriptParseCache.keys().next().value);
+      }
+      transcriptParseCache.set(cacheKey, parsed);
+      return {
+        messages: parsed.messages.map((m) => Object.assign({}, m)),
+        totalMessages: parsed.totalMessages,
+        truncatedCount: parsed.truncatedCount,
+      };
     } catch (e) {
       return { messages: [], totalMessages: 0, truncatedCount: 0 };
     }
@@ -2716,15 +2852,19 @@ function createAntigravityAdapter(options) {
       return false;
     }
     if (!UUID_RE.test(s.conversationId) || s.status === 'running') return false;
+    const memMsgsPre = (s.messages || []).filter((m) => m && m.role !== 'system');
+    const memTruncCount = memMsgsPre.filter((m) => typeof m.text === 'string' && TRUNCATED_PLACEHOLDER_RE.test(m.text)).length;
     const fp = getTranscriptFingerprint(s.conversationId);
-    if (fp && s._transcriptFingerprint === fp && Array.isArray(s.messages) && s.messages.length > 0) {
+    if (fp && s._transcriptFingerprint === fp && Array.isArray(s.messages) && s.messages.length > 0 && (memTruncCount === 0 || s._truncHealCheckedFp === fp)) {
       return false;
     }
     const loaded = loadTranscriptMessages(s.conversationId, 'merged', DEFAULT_HISTORY_LIMIT);
     s._transcriptFingerprint = fp;
+    s._truncHealCheckedFp = fp;
     const diskMsgs = loaded.messages.filter((m) => m.role !== 'system');
-    const memMsgs = (s.messages || []).filter((m) => m.role !== 'system');
-    // 若磁盘消息更多，或内存消息尚未按时间有序排列（旧版拼接顺序），自动按时间戳重排恢复
+    const memMsgs = memMsgsPre;
+    const diskTruncCount = diskMsgs.filter((m) => typeof m.text === 'string' && TRUNCATED_PLACEHOLDER_RE.test(m.text)).length;
+    // 若磁盘消息更多，或内存消息尚未按时间有序排列（旧版拼接顺序），或存在旧版 16MB 截断残留可由 full 恢复，自动重新水合
     let outOfOrder = false;
     for (let i = 1; i < memMsgs.length; i++) {
       if ((Number(memMsgs[i].ts) || 0) + 1000 < (Number(memMsgs[i - 1].ts) || 0)) {
@@ -2732,7 +2872,8 @@ function createAntigravityAdapter(options) {
         break;
       }
     }
-    if (diskMsgs.length > memMsgs.length || (outOfOrder && diskMsgs.length >= memMsgs.length)) {
+    const canHealTruncated = memTruncCount > 0 && diskMsgs.length > 0 && diskTruncCount < memTruncCount;
+    if (diskMsgs.length > memMsgs.length || (outOfOrder && diskMsgs.length >= memMsgs.length) || canHealTruncated) {
       hydrateSessionFromTranscript(s, 'merged', loaded);
       persistSessions();
       return true;
@@ -7822,6 +7963,8 @@ module.exports = {
   parsePbtxtTags,
   extractUserPromptText,
   parseTranscriptJsonl,
+  extractLinesByIndexFromFile,
+  collectTruncatedContentLineIndices,
   matchProjectForText,
   sliceSessionMessages,
   searchSessionMessages,
