@@ -858,3 +858,55 @@ test('Edge TTS module & HTTP API: Markdown cleaning, rate/voice validation, MP3 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Hidden-desktop isolation covers fs-explorer git, memory-archive, and flash-catcher tool', async () => {
+  const fsExplorer = require('./fs-explorer');
+  const memoryArchive = require('./memory-archive');
+  const repoRoot = path.resolve(__dirname, '..');
+
+  // 1. fs-explorer gitStatus works via win-hidden-exec.exe on real repo (deterministic temp git repo)
+  const tmpGit = makeTempDir('fs-git-wrap-');
+  try {
+    const cp = require('child_process');
+    cp.execFileSync('git', ['init'], { cwd: tmpGit, stdio: 'ignore', windowsHide: true });
+    fs.writeFileSync(path.join(tmpGit, '中文笔记.md'), '# hello\n', 'utf8');
+    const gitRes = await fsExplorer.getWorkspaceGitChangesAsync(tmpGit, true);
+    assert.equal(gitRes.ok, true);
+    assert.equal(gitRes.isGitRepo, true);
+    assert.equal(gitRes.totalChanged, 1);
+    assert.equal(gitRes.repos[0].files[0].relPath, '中文笔记.md');
+  } finally {
+    fs.rmSync(tmpGit, { recursive: true, force: true });
+  }
+
+  // 2. memory-archive forwards script spawns through wrapCommandFn
+  const tmp = makeTempDir('mem-wrap-');
+  const scriptFile = path.join(tmp, 'dummy-archive.mjs');
+  fs.writeFileSync(scriptFile, 'console.log("ok");\n', 'utf8');
+  const invoked = [];
+  const archiver = memoryArchive.createMemoryArchiver({
+    studioDir: tmp,
+    archiveScriptPath: scriptFile,
+    disablePersistence: true,
+    disableTimer: true,
+    wrapCommandFn: (cmd, args) => ({ command: 'win-hidden-exec.exe', args: ['FT_HiddenWorkers', cmd].concat(args) }),
+    execFileFn: (cmd, args, opts, cb) => {
+      invoked.push({ cmd, args });
+      cb(null, 'archived ok\n', '');
+    },
+  });
+  try {
+    await archiver.runArchive({ date: '2026-12-21', dryRun: true, reason: 'unit-test' });
+    assert.equal(invoked.length, 1);
+    assert.equal(invoked[0].cmd, 'win-hidden-exec.exe');
+    assert.equal(invoked[0].args[0], 'FT_HiddenWorkers');
+    assert.equal(invoked[0].args[1], process.execPath);
+  } finally {
+    archiver.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // 3. Flash catcher diagnostic files exist
+  assert.equal(fs.existsSync(path.join(repoRoot, 'tools', 'catch-cmd-flash.ps1')), true);
+  assert.equal(fs.existsSync(path.join(repoRoot, 'tools', '抓捕CMD闪窗.bat')), true);
+});

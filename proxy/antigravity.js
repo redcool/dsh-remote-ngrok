@@ -3996,9 +3996,10 @@ function createAntigravityAdapter(options) {
         reject(new Error('未找到脚本文件：' + (scriptPath || '(空)')));
         return;
       }
+      const launch = wrapWorkerCommand(process.execPath, [scriptPath].concat(args || []));
       execFileFn(
-        process.execPath,
-        [scriptPath].concat(args || []),
+        launch.command,
+        launch.args,
         { cwd: cwd || path.dirname(scriptPath), timeout: timeoutMs || 60000, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
         (err, stdout, stderr) => {
           const out = String(stdout || '').trim();
@@ -5291,6 +5292,7 @@ function createAntigravityAdapter(options) {
     summarizeScriptPath: opts.memorySummarizeScriptPath,
     stateFile: opts.memoryArchiveStateFile,
     execFileFn: opts.memoryArchiveExecFileFn,
+    wrapCommandFn: opts.memoryArchiveExecFileFn ? null : ((cmd, args) => wrapWorkerCommand(cmd, args)),
     nowFn: opts.nowFn,
     log,
     flowLogger,

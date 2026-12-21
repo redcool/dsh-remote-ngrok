@@ -5,6 +5,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { execFile } = require('child_process');
 const atomicStore = require('./atomic-file-store');
+const winHiddenSpawn = require('./win-hidden-spawn');
 
 const DEFAULT_POLL_MS = 10 * 60 * 1000;
 const AUTO_AFTER_MINUTE_OF_DAY = 5; // 每日 00:05 之后触发前一日归档
@@ -824,6 +825,11 @@ function createMemoryArchiver(opts) {
   const rootDir = o.rootDir || path.resolve(__dirname, '..');
   const stateFile = o.stateFile || path.join(rootDir, 'tmp', 'memory-archive-state.json');
   const execFileFn = typeof o.execFileFn === 'function' ? o.execFileFn : execFile;
+  const wrapCommandFn = typeof o.wrapCommandFn === 'function'
+    ? o.wrapCommandFn
+    : (typeof o.execFileFn === 'function'
+      ? null
+      : (cmd, args) => winHiddenSpawn.wrapHiddenDesktopCommand(cmd, args));
   const pollMs = o.pollMs != null ? Number(o.pollMs) : DEFAULT_POLL_MS;
   const disablePersistence = Boolean(o.disablePersistence && !o.stateFile);
   const flowLogger = o.flowLogger || null;
@@ -966,9 +972,12 @@ function createMemoryArchiver(opts) {
     const reason = String(p.reason || 'manual-refresh');
 
     return new Promise((resolve, reject) => {
+      const launch = wrapCommandFn
+        ? wrapCommandFn(process.execPath, args)
+        : { command: process.execPath, args };
       execFileFn(
-        process.execPath,
-        args,
+        launch.command,
+        launch.args,
         { cwd: studioDir, timeout: 60000, windowsHide: true },
         (err, stdout, stderr) => {
           const outStr = String(stdout || '').trim();
@@ -1094,9 +1103,12 @@ function createMemoryArchiver(opts) {
     log('[mem-archive] running (' + reason + '): node ' + args.join(' '));
 
     return new Promise((resolve, reject) => {
+      const launch = wrapCommandFn
+        ? wrapCommandFn(process.execPath, args)
+        : { command: process.execPath, args };
       execFileFn(
-        process.execPath,
-        args,
+        launch.command,
+        launch.args,
         { cwd: studioDir, timeout: 60000, windowsHide: true },
         (err, stdout, stderr) => {
           running = false;

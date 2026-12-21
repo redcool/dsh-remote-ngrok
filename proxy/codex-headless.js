@@ -14,6 +14,7 @@ const cp = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const winHiddenSpawn = require('./win-hidden-spawn');
 
 const CODEX_SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -49,9 +50,11 @@ function findCodexInWindowsAppx(opts) {
   if (o.disableAppxProbe) return '';
   if (cachedAppxCodexExe !== undefined) return cachedAppxCodexExe;
   try {
+    const psArgs = ['-NoProfile', '-Command', '(Get-AppxPackage OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation'];
+    const launch = winHiddenSpawn.wrapHiddenDesktopCommand('powershell.exe', psArgs, o);
     const loc = cp.execFileSync(
-      'powershell.exe',
-      ['-NoProfile', '-Command', '(Get-AppxPackage OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation'],
+      launch.command,
+      launch.args,
       { encoding: 'utf8', timeout: 5000, windowsHide: true }
     ).trim();
     if (loc) {

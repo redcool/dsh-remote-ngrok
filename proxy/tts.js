@@ -153,7 +153,10 @@ function createTtsService(opts) {
       }
       try {
         const probeArgs = cand === 'py' ? ['-3', '-c', 'import edge_tts'] : ['-c', 'import edge_tts'];
-        execFileSyncFn(cand, probeArgs, {
+        const launch = (!o.execFileSyncFn && wrapCommandFn)
+          ? wrapCommandFn(cand, probeArgs)
+          : { command: cand, args: probeArgs };
+        execFileSyncFn(launch.command, launch.args, {
           encoding: 'utf8',
           timeout: 4000,
           windowsHide: true,

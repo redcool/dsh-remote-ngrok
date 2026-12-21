@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileSync, execFile } = require('child_process');
+const winHiddenSpawn = require('./win-hidden-spawn');
 
 const MAX_EDIT_BYTES = 1024 * 1024; // 1 MB
 const PREVIEW_BYTES = 512 * 1024;   // 512 KB preview for oversized text files
@@ -432,9 +433,15 @@ const MAX_GIT_DIFF_BYTES = 160 * 1024;
 const GIT_STATUS_CACHE_MS = 3000;
 const gitStatusCache = new Map();
 
+function wrapGitCommand(args) {
+  const fullArgs = ['-c', 'core.quotepath=false'].concat(args || []);
+  return winHiddenSpawn.wrapHiddenDesktopCommand('git', fullArgs);
+}
+
 function runGitSafe(cwd, args) {
   try {
-    return execFileSync('git', ['-c', 'core.quotepath=false'].concat(args), {
+    const launch = wrapGitCommand(args);
+    return execFileSync(launch.command, launch.args, {
       cwd,
       encoding: 'utf8',
       timeout: 7000,
@@ -449,7 +456,8 @@ function runGitSafe(cwd, args) {
 
 function runGitSafeAsync(cwd, args) {
   return new Promise((resolve) => {
-    execFile('git', ['-c', 'core.quotepath=false'].concat(args), {
+    const launch = wrapGitCommand(args);
+    execFile(launch.command, launch.args, {
       cwd,
       encoding: 'utf8',
       timeout: 7000,
