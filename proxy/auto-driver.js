@@ -696,6 +696,8 @@ function createAutoDriver(deps) {
     maybeDrainPendingRuns(newStatus);
   }
 
+  const cliScriptPath = path.join(__dirname, 'auto-driver-cli.mjs');
+
   function buildNightPolicyBlock(effectiveMode, nightLogPath) {
     const reviewer = getActiveReviewRoleId();
     if (effectiveMode === 'night') {
@@ -703,7 +705,7 @@ function createAutoDriver(deps) {
         '【当前模式：🌙 夜班托管模式（22:00 - 10:00 / 手动夜班）】',
         '- 遇到非红线需求歧义或方案二选一时，由 ' + reviewer + ' 自主权衡拍板并直接置 `[DISPATCHED]` 继续推进。',
         '- 每次自主拍板必须追加写入 `' + nightLogPath + '`（严格三段格式：`问题描述` / `分析过程` / `决定`），供晨间人类复核。',
-        '- 绝不可越过的红线（触发即执行 `node H:\\Works\\dsh-remote\\proxy\\auto-driver-cli.mjs signal' + cliProjectFlag + ' --run ' + state.runId + ' --status REDLINE_STOP --summary "<原因>"`）：1）`git push --force` 或改写公开仓库历史；2）物理硬删文件（仅可移入 `.trash/`）；3）引入未授权付费凭据、改动敏感 `.env` 或放行商业/GPL 合规违禁内容。',
+        '- 绝不可越过的红线（触发即执行 `node "' + cliScriptPath + '" signal' + cliProjectFlag + ' --run ' + state.runId + ' --status REDLINE_STOP --summary "<原因>"`）：1）`git push --force` 或改写公开仓库历史；2）物理硬删文件（仅可移入 `.trash/`）；3）引入未授权付费凭据、改动敏感 `.env` 或放行商业/GPL 合规违禁内容。',
       ].join('\n');
     }
     return [
@@ -717,9 +719,9 @@ function createAutoDriver(deps) {
     return [
       '【有界自治闭环与停机协议（强绑定本轮 runId：`' + state.runId + '` · 验收执行角色：`' + reviewer + '`）】',
       '- **追加下一波子单（如派 QA 复测或退修）**：先写好对应 `inbox-*.md` 为 `[DISPATCHED]`，再执行：',
-      '  `node H:\\Works\\dsh-remote\\proxy\\auto-driver-cli.mjs add' + cliProjectFlag + ' --run ' + state.runId + ' --tickets <新工单ID>`',
+      '  `node "' + cliScriptPath + '" add' + cliProjectFlag + ' --run ' + state.runId + ' --tickets <新工单ID>`',
       '- **满意收口停机**：若评估本轮目标已达标满意、全部验收闭环，请执行：',
-      '  `node H:\\Works\\dsh-remote\\proxy\\auto-driver-cli.mjs signal' + cliProjectFlag + ' --run ' + state.runId + ' --status GOAL_SATISFIED --summary "<一页纸总结>"`',
+      '  `node "' + cliScriptPath + '" signal' + cliProjectFlag + ' --run ' + state.runId + ' --status GOAL_SATISFIED --summary "<一页纸总结>"`',
       '  （或在对应工单 `reply` 中写入 `STOP[' + state.runId + ']: GOAL_SATISFIED`），调度器将立即优雅停机并通知人类查看。',
       '- Git 提交/推送仍由 ' + reviewer + ' 单口统一把关，执行角色只管开发与自测。',
       projectName

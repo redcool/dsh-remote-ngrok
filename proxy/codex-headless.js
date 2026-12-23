@@ -108,6 +108,10 @@ function buildCodexExecArgs(opts) {
     if (model) {
       args.push('-m', model);
     }
+    const effort = String(o.effort || '').trim().toLowerCase();
+    if (effort && /^(minimal|low|medium|high|xhigh)$/.test(effort)) {
+      args.push('-c', 'model_reasoning_effort="' + effort + '"');
+    }
     args.push(sid, '-');
     return args;
   }
@@ -137,6 +141,10 @@ function buildCodexExecArgs(opts) {
   const model = String(o.model || '').trim();
   if (model) {
     args.push('-m', model);
+  }
+  const effort = String(o.effort || '').trim().toLowerCase();
+  if (effort && /^(minimal|low|medium|high|xhigh)$/.test(effort)) {
+    args.push('-c', 'model_reasoning_effort="' + effort + '"');
   }
   // 使用 `-` 从 stdin 读入任务文本，避免 Windows 命令行长度与转义限制
   args.push('-');

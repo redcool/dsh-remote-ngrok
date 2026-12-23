@@ -126,32 +126,42 @@
   elRefresh.addEventListener('click',refresh);
   function loadTargetModelOptions(){
     if (!elTargetModel) return;
-    var engines = [
+    var fallbackEngines = [
       { id: 'agy', label: 'Antigravity (AGY)' },
       { id: 'dsh', label: 'DeepSeek (DSH)' },
-      { id: 'codex', label: 'OpenAI Codex' }
+      { id: 'codex', label: 'OpenAI Codex' },
+      { id: 'openai-compat', label: 'OpenAI API (直连)' }
     ];
-    Promise.all(engines.map(function(eng){
-      return api('GET', '/ag/api/models?engine=' + encodeURIComponent(eng.id))
-        .then(function(d){ return { eng: eng, models: (d && Array.isArray(d.models)) ? d.models : [] }; })
-        .catch(function(){ return { eng: eng, models: [] }; });
-    })).then(function(groups){
-      var prev = elTargetModel.value || '';
-      var html = '<option value="">沿用各角色会话默认模型</option>';
-      for (var gi = 0; gi < groups.length; gi++) {
-        var g = groups[gi];
-        if (!g.models.length) continue;
-        html += '<optgroup label="' + esc(g.eng.label) + '">';
-        for (var mi = 0; mi < g.models.length; mi++) {
-          var m = g.models[mi];
-          if (!m || !m.id) continue;
-          html += '<option value="' + esc(m.id) + '">' + esc((m.label || m.id) + (m.group ? (' [' + m.group + ']') : '')) + '</option>';
+    api('GET', '/ag/api/harnesses')
+      .then(function(hData){
+        var list = (hData && Array.isArray(hData.harnesses) && hData.harnesses.length) ? hData.harnesses : fallbackEngines;
+        return list.map(function(h){ return { id: h.id, label: h.label || h.id }; });
+      })
+      .catch(function(){ return fallbackEngines; })
+      .then(function(engines){
+        return Promise.all(engines.map(function(eng){
+          return api('GET', '/ag/api/models?engine=' + encodeURIComponent(eng.id))
+            .then(function(d){ return { eng: eng, models: (d && Array.isArray(d.models)) ? d.models : [] }; })
+            .catch(function(){ return { eng: eng, models: [] }; });
+        }));
+      })
+      .then(function(groups){
+        var prev = elTargetModel.value || '';
+        var html = '<option value="">沿用各角色会话默认模型</option>';
+        for (var gi = 0; gi < groups.length; gi++) {
+          var g = groups[gi];
+          if (!g.models.length) continue;
+          html += '<optgroup label="' + esc(g.eng.label) + '">';
+          for (var mi = 0; mi < g.models.length; mi++) {
+            var m = g.models[mi];
+            if (!m || !m.id) continue;
+            html += '<option value="' + esc(m.id) + '">' + esc((m.label || m.id) + (m.group ? (' [' + m.group + ']') : '')) + '</option>';
+          }
+          html += '</optgroup>';
         }
-        html += '</optgroup>';
-      }
-      elTargetModel.innerHTML = html;
-      if (prev) elTargetModel.value = prev;
-    });
+        elTargetModel.innerHTML = html;
+        if (prev) elTargetModel.value = prev;
+      });
   }
   loadTargetModelOptions();
   var elMemPill = document.getElementById('memStatusPill');
@@ -214,7 +224,85 @@
       });
     });
   }
+  var elSpawnPill = document.getElementById('spawnStatusPill');
+  var elSpawnMeta = document.getElementById('spawnMetaLine');
+  var elSpawnNotice = document.getElementById('spawnNotice');
+  var elSpawnPlatform = document.getElementById('spawnPlatformSel');
+  var elSpawnPreviewBtn = document.getElementById('spawnPreviewBtn');
+  var elSpawnRunBtn = document.getElementById('spawnRunBtn');
+  var elSpawnLogs = document.getElementById('spawnLogs');
+
+  function renderSpawnResult(data, isAction){
+    if (!elSpawnPill || !data) return;
+    var miss = Number(data.missingCount) || 0;
+    var exist = Number(data.existingCount) || 0;
+    var total = Number(data.totalScanned) || 0;
+    var created = Number(data.createdCount) || 0;
+    var failed = Number(data.failedCount) || 0;
+    if (isAction) {
+      elSpawnPill.textContent = failed > 0 ? ('⚠ 新建 ' + created + ' · 失败 ' + failed) : ('✅ 已补齐 ' + created + ' 席');
+      elSpawnPill.style.background = failed > 0 ? '#573c12' : '#16422c';
+      elSpawnPill.style.color = failed > 0 ? '#fde047' : '#6ef2b1';
+      elSpawnNotice.className = 'driver-notice ' + (failed > 0 ? 'warn' : 'ok');
+      elSpawnNotice.textContent = '补齐完成：扫描 ' + total + ' 席，已有 ' + exist + ' 席，新静默建壳 ' + created + ' 席' + (failed > 0 ? ('，失败/离线 ' + failed + ' 席') : '') + '。';
+    } else {
+      elSpawnPill.textContent = miss > 0 ? ('缺失 ' + miss + ' / ' + total + ' 席') : ('✅ 全齐（' + exist + '/' + total + '）');
+      elSpawnPill.style.background = miss > 0 ? '#573c12' : '#16422c';
+      elSpawnPill.style.color = miss > 0 ? '#fde047' : '#6ef2b1';
+      elSpawnNotice.className = 'driver-notice';
+    }
+    if (elSpawnMeta) {
+      elSpawnMeta.textContent = '已扫描 ' + total + ' 席（就绪 ' + exist + ' · 缺失 ' + miss + '）· DSH Web RPC：' + (data.dshWebAvailable ? '在线' : '未就绪/无DSH角色');
+    }
+    if (elSpawnLogs && Array.isArray(data.items)) {
+      var notable = data.items.filter(function(it){ return it.status !== 'already-exists'; });
+      if (!notable.length) {
+        elSpawnLogs.style.display = 'none';
+      } else {
+        elSpawnLogs.style.display = 'block';
+        elSpawnLogs.innerHTML = notable.map(function(it){
+          return '<div>[' + esc(it.project || 'core') + '/' + esc(it.engine || it.platform) + '] <b>' + esc(it.roleId) + '</b> (' + esc(it.status) + ')' +
+            (it.error ? (' — ' + esc(it.error)) : '') + '</div>';
+        }).join('');
+      }
+    }
+  }
+
+  function refreshSpawnPreview(){
+    if (!elSpawnPill) return;
+    var plat = (elSpawnPlatform && elSpawnPlatform.value) || 'all';
+    api('GET', '/ag/api/roles/spawn-missing?platform=' + encodeURIComponent(plat))
+      .then(function(d){ renderSpawnResult(d, false); })
+      .catch(function(){ if (elSpawnPill) elSpawnPill.textContent = '检测失败'; });
+  }
+
+  if (elSpawnPlatform) {
+    elSpawnPlatform.addEventListener('change', refreshSpawnPreview);
+  }
+  if (elSpawnPreviewBtn) {
+    elSpawnPreviewBtn.addEventListener('click', refreshSpawnPreview);
+  }
+  if (elSpawnRunBtn) {
+    elSpawnRunBtn.addEventListener('click', function(){
+      var plat = (elSpawnPlatform && elSpawnPlatform.value) || 'all';
+      elSpawnRunBtn.disabled = true;
+      elSpawnNotice.className = 'driver-notice warn';
+      elSpawnNotice.textContent = '正在扫描并静默补齐缺失角色会话（0 Token 消耗）...';
+      api('POST', '/ag/api/roles/spawn-missing', { platform: plat, dryRun: false })
+        .then(function(d){
+          elSpawnRunBtn.disabled = false;
+          renderSpawnResult(d, true);
+        })
+        .catch(function(e){
+          elSpawnRunBtn.disabled = false;
+          elSpawnNotice.className = 'driver-notice err';
+          elSpawnNotice.textContent = '补齐失败：' + e.message;
+        });
+    });
+  }
+
   refresh();
   refreshMem();
+  refreshSpawnPreview();
   setInterval(refresh, 8000);
 })();

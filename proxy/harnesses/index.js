@@ -15,7 +15,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const HARNESS_ORDER = Object.freeze(['agy', 'dsh', 'codex']);
+const HARNESS_ORDER = Object.freeze(['agy', 'dsh', 'codex', 'openai-compat']);
 
 const HARNESS_DEFS = Object.freeze({
   agy: Object.freeze({
@@ -27,6 +27,7 @@ const HARNESS_DEFS = Object.freeze({
     capabilities: Object.freeze({
       models: true,
       effort: true,
+      customModel: false,
       accountQuota: true,
       resume: true,
       externalSync: false,
@@ -41,6 +42,7 @@ const HARNESS_DEFS = Object.freeze({
     capabilities: Object.freeze({
       models: true,
       effort: true,
+      customModel: true,
       accountQuota: false,
       resume: true,
       externalSync: true,
@@ -51,12 +53,28 @@ const HARNESS_DEFS = Object.freeze({
     label: 'OpenAI Codex',
     shortLabel: 'Codex',
     icon: '⚡',
-    description: 'OpenAI Codex CLI（默认沿用 ~/.codex/config.toml，支持单会话覆写模型）',
+    description: 'OpenAI Codex CLI（默认沿用 ~/.codex/config.toml，支持任意模型名与思考深度覆写）',
     capabilities: Object.freeze({
       models: true,
-      effort: false,
+      effort: true,
+      customModel: true,
       accountQuota: false,
       resume: true,
+      externalSync: false,
+    }),
+  }),
+  'openai-compat': Object.freeze({
+    id: 'openai-compat',
+    label: 'OpenAI API (直连)',
+    shortLabel: 'API',
+    icon: '🌐',
+    description: '免 CLI 直连任意 OpenAI 兼容端点（DeepSeek / OpenRouter / Ollama / vLLM / LiteLLM）',
+    capabilities: Object.freeze({
+      models: true,
+      effort: true,
+      customModel: true,
+      accountQuota: false,
+      resume: false,
       externalSync: false,
     }),
   }),
@@ -70,16 +88,30 @@ const CODEX_PRESET_MODELS = Object.freeze([
   { id: 'o3', label: 'o3' },
 ]);
 
-function normalizeHarnessId(raw, fallback) {
+function normalizeHarnessId(raw, fallback, extraDrivers) {
   const s = String(raw || '').trim().toLowerCase();
   if (s === 'agy' || s === 'ag' || s === 'antigravity') return 'agy';
   if (s === 'dsh' || s === 'deepseek') return 'dsh';
   if (s === 'codex' || s === 'openai-codex') return 'codex';
+  if (s === 'openai-compat' || s === 'openai' || s === 'api' || s === 'direct-api' || s === 'litellm' || s === 'ollama') {
+    return 'openai-compat';
+  }
+  if (extraDrivers && extraDrivers instanceof Map) {
+    if (extraDrivers.has(s)) return s;
+    for (const drv of extraDrivers.values()) {
+      if (drv && Array.isArray(drv.aliases) && drv.aliases.some((a) => String(a || '').toLowerCase() === s)) {
+        return drv.id;
+      }
+    }
+  }
   return fallback !== undefined ? fallback : 'agy';
 }
 
-function getHarnessDef(id) {
-  const norm = normalizeHarnessId(id, 'agy');
+function getHarnessDef(id, extraDrivers) {
+  const norm = normalizeHarnessId(id, 'agy', extraDrivers);
+  if (extraDrivers && extraDrivers instanceof Map && extraDrivers.has(norm)) {
+    return extraDrivers.get(norm);
+  }
   return HARNESS_DEFS[norm] || HARNESS_DEFS.agy;
 }
 
@@ -169,8 +201,59 @@ function buildHarnessHandoffSummary(session, fromEngineId, toEngineId, opts) {
 function createHarnessRegistry(deps) {
   const d = deps || {};
   const cacheTtlMs = Math.max(1000, Number(d.cacheTtlMs) || 15000);
+  const customDrivers = new Map(); // id -> driverSpec
   let cachedList = null;
   let cachedAt = 0;
+
+  function registerHarness(spec) {
+    if (!spec || typeof spec !== 'object') throw new Error('registerHarness 需要传入驱动对象');
+    const id = String(spec.id || '').trim().toLowerCase();
+    if (!id || !/^[a-z0-9][a-z0-9._-]{0,31}$/.test(id)) {
+      throw new Error('非法 Harness ID：' + String(spec.id || ''));
+    }
+    const normalized = {
+      id,
+      aliases: Array.isArray(spec.aliases) ? spec.aliases.map((a) => String(a || '').trim().toLowerCase()).filter(Boolean) : [],
+      label: String(spec.label || id),
+      shortLabel: String(spec.shortLabel || spec.label || id),
+      icon: String(spec.icon || '🔌'),
+      description: String(spec.description || '自定义插件 Harness 驱动'),
+      capabilities: Object.assign({
+        models: true,
+        effort: false,
+        customModel: true,
+        accountQuota: false,
+        resume: false,
+        externalSync: false,
+      }, spec.capabilities || {}),
+      probe: typeof spec.probe === 'function' ? spec.probe : async () => ({ available: true, mode: 'plugin', detail: '已注册插件驱动' }),
+      listModels: typeof spec.listModels === 'function' ? spec.listModels : async () => ({ engine: id, models: [], defaultModel: '', note: '' }),
+      startTurn: typeof spec.startTurn === 'function' ? spec.startTurn : null,
+    };
+    customDrivers.set(id, normalized);
+    cachedList = null;
+    cachedAt = 0;
+    return normalized;
+  }
+
+  if (Array.isArray(d.customDrivers)) {
+    for (const spec of d.customDrivers) {
+      if (spec && spec.id) registerHarness(spec);
+    }
+  }
+
+  function getDriver(engineId) {
+    const norm = normalizeHarnessId(engineId, '', customDrivers);
+    return norm ? (customDrivers.get(norm) || null) : null;
+  }
+
+  function normalizeId(raw, fallback) {
+    return normalizeHarnessId(raw, fallback, customDrivers);
+  }
+
+  function getDef(engineId) {
+    return getHarnessDef(engineId, customDrivers);
+  }
 
   async function probeAll(force) {
     const now = Date.now();
@@ -212,6 +295,16 @@ function createHarnessRegistry(deps) {
       } catch (e) {}
     }
 
+    const oaiProviders = typeof d.getOpenAiCompatProviders === 'function' ? d.getOpenAiCompatProviders() : [];
+    const oaiAvailable = Array.isArray(oaiProviders) && oaiProviders.length > 0;
+    const oaiFirst = oaiAvailable ? oaiProviders[0] : null;
+    const oaiDefaultModel = oaiFirst && (oaiFirst.defaultModel || (oaiFirst.models && oaiFirst.models[0]))
+      ? (oaiFirst.id + '::' + (oaiFirst.defaultModel || oaiFirst.models[0]))
+      : '';
+    const oaiDetail = oaiAvailable
+      ? ('已配 ' + oaiProviders.length + ' 个端点（' + oaiProviders.map((p) => p.name || p.id).slice(0, 3).join(' / ') + '）')
+      : '未配置（可在 config.json 配 openai_providers 或设 OPENAI_COMPAT_BASE_URL）';
+
     const list = [
       Object.assign({}, HARNESS_DEFS.agy, {
         available: agyAvailable,
@@ -235,14 +328,54 @@ function createHarnessRegistry(deps) {
         defaultModel: codexCfg.model || '',
         provider: codexCfg.provider || '',
       }),
+      Object.assign({}, HARNESS_DEFS['openai-compat'], {
+        available: oaiAvailable,
+        mode: oaiAvailable ? 'http-sse' : 'unconfigured',
+        version: null,
+        detail: oaiDetail,
+        defaultModel: oaiDefaultModel,
+      }),
     ];
+    for (const drv of customDrivers.values()) {
+      let probed = { available: true, mode: 'plugin', detail: drv.description };
+      try {
+        const res = await drv.probe(Boolean(force));
+        if (res && typeof res === 'object') probed = Object.assign(probed, res);
+      } catch (e) {
+        probed = { available: false, mode: 'error', detail: (e && e.message) || '探测失败' };
+      }
+      list.push({
+        id: drv.id,
+        label: drv.label,
+        shortLabel: drv.shortLabel,
+        icon: drv.icon,
+        description: drv.description,
+        capabilities: drv.capabilities,
+        available: Boolean(probed.available),
+        mode: probed.mode || 'plugin',
+        version: probed.version || null,
+        detail: probed.detail || drv.description,
+        defaultModel: probed.defaultModel || '',
+      });
+    }
     cachedList = list;
     cachedAt = now;
     return list.map((item) => Object.assign({}, item));
   }
 
   async function listModelsForHarness(engineId, force) {
-    const id = normalizeHarnessId(engineId, 'agy');
+    const id = normalizeId(engineId, 'agy');
+    const customDrv = customDrivers.get(id);
+    if (customDrv) {
+      const res = await customDrv.listModels(Boolean(force));
+      return Object.assign({ engine: id, models: [], defaultModel: '', note: '' }, res || {});
+    }
+    if (id === 'openai-compat') {
+      if (typeof d.listOpenAiCompatModels === 'function') {
+        return d.listOpenAiCompatModels(Boolean(force));
+      }
+      return { engine: 'openai-compat', models: [], defaultModel: '', note: 'OpenAI-Compatible 驱动未挂载' };
+    }
     if (id === 'agy') {
       const models = typeof d.listAgyModels === 'function' ? await d.listAgyModels(Boolean(force)) : [];
       return {
@@ -321,8 +454,10 @@ function createHarnessRegistry(deps) {
   return {
     order: HARNESS_ORDER,
     defs: HARNESS_DEFS,
-    normalizeHarnessId,
-    getHarnessDef,
+    registerHarness,
+    getDriver,
+    normalizeHarnessId: normalizeId,
+    getHarnessDef: getDef,
     probeAll,
     listModelsForHarness,
     buildHandoffSummary: buildHarnessHandoffSummary,

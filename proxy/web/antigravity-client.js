@@ -7855,12 +7855,12 @@
     if (state.importModalMode === 'project') {
       if (elImportModalTitle) elImportModalTitle.textContent = '📁 添加普通 AG 项目目录';
       if (elImportModalDesc) elImportModalDesc.innerHTML = '输入或浏览任意本机代码目录，挂载为标准 AG 项目工作区（不要求 <code>SimpleFileBrain/</code>）。';
-      if (elImportStudioCwdInput) elImportStudioCwdInput.placeholder = '项目根目录绝对路径（例如 H:\\Works\\myApp）';
+      if (elImportStudioCwdInput) elImportStudioCwdInput.placeholder = '项目根目录绝对路径（例如 /path/to/myApp）';
       if (elBtnSubmitImportStudio) elBtnSubmitImportStudio.textContent = '📁 添加项目工作区';
     } else {
       if (elImportModalTitle) elImportModalTitle.textContent = '📂 导入已有工作室目录';
       if (elImportModalDesc) elImportModalDesc.innerHTML = '输入或浏览已包含 <code>SimpleFileBrain/</code> 的工作室根目录，自动扫描中台大脑与全部项目内嵌 <code>&lt;项目&gt;/SimpleFileBrain/</code>（兼容旧 <code>SimpleFileBrain_*</code>），按 Agent 身份与项目归属展示（只读扫描，绝不改写磁盘目录）。';
-      if (elImportStudioCwdInput) elImportStudioCwdInput.placeholder = '工作室根目录绝对路径（例如 H:\\aiworks\\openGamePrj）';
+      if (elImportStudioCwdInput) elImportStudioCwdInput.placeholder = '工作室根目录绝对路径（例如 /path/to/studioRoot）';
       if (elBtnSubmitImportStudio) elBtnSubmitImportStudio.textContent = '📂 导入并扫描工作室';
     }
     var startPath = (state.activeSession && state.activeSession.cwd) ? state.activeSession.cwd : '';
@@ -9778,9 +9778,10 @@
   }
 
   var DEFAULT_HARNESS_FALLBACK = [
-    { id: 'agy', label: 'Antigravity (AGY)', shortLabel: 'AGY', icon: '✦', available: true, detail: 'Antigravity CLI', defaultModel: '' },
-    { id: 'dsh', label: 'DeepSeek (DSH)', shortLabel: 'DSH', icon: '🌊', available: true, detail: 'DSH Web 原生 RPC', defaultModel: '' },
-    { id: 'codex', label: 'OpenAI Codex', shortLabel: 'Codex', icon: '⚡', available: true, detail: 'OpenAI Codex CLI', defaultModel: '' }
+    { id: 'agy', label: 'Antigravity (AGY)', shortLabel: 'AGY', icon: '✦', available: true, detail: 'Antigravity CLI', defaultModel: '', capabilities: { models: true, effort: true, customModel: false } },
+    { id: 'dsh', label: 'DeepSeek (DSH)', shortLabel: 'DSH', icon: '🌊', available: true, detail: 'DSH Web 原生 RPC', defaultModel: '', capabilities: { models: true, effort: true, customModel: true } },
+    { id: 'codex', label: 'OpenAI Codex', shortLabel: 'Codex', icon: '⚡', available: true, detail: 'OpenAI Codex CLI', defaultModel: '', capabilities: { models: true, effort: true, customModel: true } },
+    { id: 'openai-compat', label: 'OpenAI API (直连)', shortLabel: 'API', icon: '🌐', available: false, detail: '免 CLI 直连任意 OpenAI 兼容端点', defaultModel: '', capabilities: { models: true, effort: true, customModel: true } }
   ];
   var harnessPopState = { open: false };
   var elHarnessPop = null;
@@ -9794,12 +9795,12 @@
   }
 
   function getHarnessMeta(engineId) {
-    var norm = engineId === 'dsh' ? 'dsh' : (engineId === 'codex' ? 'codex' : 'agy');
+    var key = String(engineId || 'agy').toLowerCase();
     var list = getHarnessesList();
     for (var i = 0; i < list.length; i++) {
-      if (list[i] && list[i].id === norm) return list[i];
+      if (list[i] && list[i].id === key) return list[i];
     }
-    return DEFAULT_HARNESS_FALLBACK[0];
+    return { id: key, label: key, shortLabel: key, icon: '🔌', available: true, detail: '', defaultModel: '', capabilities: { models: true, effort: false, customModel: true } };
   }
 
   function renderExperimentBanner() {
@@ -9881,15 +9882,15 @@
     if (elBtnHarnessPicker) {
       elBtnHarnessPicker.textContent = hMeta.icon + ' ' + hMeta.shortLabel + ' ▾';
       elBtnHarnessPicker.className = 'composer-pill harness-pill is-' + hMeta.id;
-      elBtnHarnessPicker.title = '当前后端 Harness：' + hMeta.label + '（点击自由切换 AGY / DSH / Codex）';
+      elBtnHarnessPicker.title = '当前后端 Harness：' + hMeta.label + '（点击自由切换任意已注册后端）';
     }
     if (elBtnModelPicker) {
       if (isCodex) {
         var codexInfo = state.modelsByEngine.codex || null;
         var codexDef = (codexInfo && codexInfo.defaultModel) ? codexInfo.defaultModel : (hMeta.defaultModel || '');
         var codexLbl = curModel ? curModel : (codexDef ? (codexDef + ' (默认)') : 'Codex 默认');
-        elBtnModelPicker.textContent = '⚡ ' + codexLbl + ' ▾';
-        elBtnModelPicker.title = '当前 Codex 模型：' + codexLbl + '（点击切换或沿用 ~/.codex/config.toml）';
+        elBtnModelPicker.textContent = '⚡ ' + codexLbl + (curEffort ? (' · ' + curEffort) : '') + ' ▾';
+        elBtnModelPicker.title = '当前 Codex 模型：' + codexLbl + (curEffort ? (' · 深度 ' + curEffort) : '') + '（点击切换或自定义输入）';
       } else if (isDsh) {
         var dshInfo = state.modelsByEngine.dsh || null;
         var dshDef = (dshInfo && dshInfo.defaultModel) ? dshInfo.defaultModel : (hMeta.defaultModel || '');
@@ -9898,6 +9899,14 @@
         if (dshShort.length > 26) dshShort = dshShort.slice(0, 24) + '…';
         elBtnModelPicker.textContent = '🌊 ' + dshShort + (curEffort ? (' · ' + curEffort) : '') + ' ▾';
         elBtnModelPicker.title = '当前 DSH 模型：' + (rawDshM || 'DSH 默认') + '（点击切换 DSH 模型与思考深度）';
+      } else if (curEngine !== 'agy') {
+        var engInfo = state.modelsByEngine[curEngine] || null;
+        var engDef = (engInfo && engInfo.defaultModel) ? engInfo.defaultModel : (hMeta.defaultModel || '');
+        var rawEngM = curModel || engDef;
+        var engShort = rawEngM ? (rawEngM.indexOf('::') >= 0 ? rawEngM.split('::')[1] : rawEngM) : (hMeta.shortLabel + ' 默认');
+        if (engShort.length > 26) engShort = engShort.slice(0, 24) + '…';
+        elBtnModelPicker.textContent = (hMeta.icon || '🌐') + ' ' + engShort + (curEffort ? (' · ' + curEffort) : '') + ' ▾';
+        elBtnModelPicker.title = '当前 ' + hMeta.label + ' 模型：' + (rawEngM || '默认') + '（点击切换或自定义输入）';
       } else {
         elBtnModelPicker.textContent = '✦ ' + formatShortModelLabel(curModel, curEffort) + ' ▾';
         elBtnModelPicker.title = '当前模型：' + (curModel || 'CLI 默认') + (curEffort ? (' · 深度 ' + curEffort) : '') + '（点击切换）';
@@ -10168,11 +10177,52 @@
             }
             return;
           }
+          if (t.id === 'btnApplyCustomModel') {
+            var inp = pop.querySelector('#customModelInput');
+            var customVal = inp ? String(inp.value || '').trim() : '';
+            if (customVal) {
+              closeModelPicker();
+              if (state.activeId) {
+                applySessionSettingsPatch({ model: customVal }, '已切换自定义模型：' + customVal);
+              } else {
+                updateComposerMetaBar();
+              }
+            }
+            return;
+          }
         }
         t = t.parentNode;
       }
     });
+    pop.addEventListener('keydown', function(e) {
+      if (e.key === 'Enter' && e.target && e.target.id === 'customModelInput') {
+        e.preventDefault();
+        var val = String(e.target.value || '').trim();
+        if (val) {
+          closeModelPicker();
+          if (state.activeId) {
+            applySessionSettingsPatch({ model: val }, '已切换自定义模型：' + val);
+          }
+        }
+      }
+    });
     return elModelPop;
+  }
+
+  function buildCustomModelInputHtml(curModel, placeholder) {
+    return '<div class="model-custom-bar" style="display:flex;gap:6px;padding:6px 4px 2px;border-top:1px solid #24304a;margin-top:6px">' +
+      '<input id="customModelInput" type="text" value="' + escHtml(curModel || '') + '" placeholder="' + escHtml(placeholder || '输入任意模型 ID（如 provider::model）') + '" style="flex:1;min-width:0;background:#0e1422;color:#eaf0ff;border:1px solid #2c3a57;border-radius:7px;padding:5px 8px;font-size:12px">' +
+      '<button class="btn sm primary" id="btnApplyCustomModel" type="button" style="flex:0 0 auto">应用</button>' +
+    '</div>';
+  }
+
+  function buildEffortBarHtml(curEffort) {
+    var out = '<div class="model-effort-bar"><span class="model-effort-lbl">思考深度</span>';
+    for (var ei = 0; ei < EFFORT_OPTIONS.length; ei++) {
+      var ef = EFFORT_OPTIONS[ei];
+      out += '<button class="effort-chip' + (curEffort === ef.id ? ' active' : '') + '" type="button" data-pick-effort="' + escHtml(ef.id) + '">' + escHtml(ef.label) + '</button>';
+    }
+    return out + '</div>';
   }
 
   function renderModelPicker() {
@@ -10218,13 +10268,8 @@
       if (!dList.length) {
         dHtml += '<div style="padding:8px;font-size:12px;color:#8a9ab8">正在加载 DSH 模型目录（请确认 DSH Web 3080 在线）...</div>';
       }
-      dHtml += '<div class="model-effort-bar"><span class="model-effort-lbl">思考深度</span>';
-      for (var dei = 0; dei < EFFORT_OPTIONS.length; dei++) {
-        var defOpt = EFFORT_OPTIONS[dei];
-        var defAct = curEffort === defOpt.id;
-        dHtml += '<button class="effort-chip' + (defAct ? ' active' : '') + '" type="button" data-pick-effort="' + escHtml(defOpt.id) + '">' + escHtml(defOpt.label) + '</button>';
-      }
-      dHtml += '</div>';
+      dHtml += buildEffortBarHtml(curEffort);
+      dHtml += buildCustomModelInputHtml(curModel, '自定义 DSH 模型（如 provider::model）');
       pop.innerHTML = dHtml;
       return;
     }
@@ -10233,7 +10278,7 @@
       var cBundle = state.modelsByEngine.codex || { models: [], defaultModel: '', note: '' };
       var cList = Array.isArray(cBundle.models) ? cBundle.models : [];
       var cDefLabel = cBundle.defaultModel ? ('~/.codex/config.toml 默认 (' + cBundle.defaultModel + ')') : '~/.codex/config.toml 默认模型';
-      var cHtml = '<div class="model-pop-head"><span>⚡ 切换 Codex 模型</span><span style="font-size:11px;color:#8a9ab8">下轮对话生效</span></div>';
+      var cHtml = '<div class="model-pop-head"><span>⚡ 切换 Codex 模型</span><span style="font-size:11px;color:#8a9ab8">支持任意模型与思考深度</span></div>';
       cHtml += '<button class="model-opt' + (!curModel ? ' active' : '') + '" type="button" data-pick-model=""><span>' + escHtml(cDefLabel) + '</span><span class="model-opt-id">' + (!curModel ? '✓' : 'default') + '</span></button>';
       for (var ci = 0; ci < cList.length; ci++) {
         var cm = cList[ci];
@@ -10244,7 +10289,48 @@
           '<span class="model-opt-id">' + (cAct ? '✓' : escHtml(cm.id)) + '</span>' +
         '</button>';
       }
+      cHtml += buildEffortBarHtml(curEffort);
+      cHtml += buildCustomModelInputHtml(curModel, '输入任意 Codex 模型名（回车生效）');
       pop.innerHTML = cHtml;
+      return;
+    }
+
+    if (curEngine !== 'agy') {
+      var pMeta = getHarnessMeta(curEngine);
+      var pBundle = state.modelsByEngine[curEngine] || { models: [], defaultModel: '', note: '' };
+      var pList = Array.isArray(pBundle.models) ? pBundle.models : [];
+      var pHtml = '<div class="model-pop-head"><span>' + escHtml((pMeta.icon || '🌐') + ' 切换 ' + (pMeta.shortLabel || curEngine) + ' 模型') + '</span><span style="font-size:11px;color:#8a9ab8">支持直连任意模型 ID</span></div>';
+      pHtml += '<button class="model-opt' + (!curModel ? ' active' : '') + '" type="button" data-pick-model=""><span>默认模型' + (pBundle.defaultModel ? (' (' + escHtml(pBundle.defaultModel) + ')') : '') + '</span><span class="model-opt-id">' + (!curModel ? '✓' : 'default') + '</span></button>';
+      var pGroups = {};
+      var pOrder = [];
+      for (var pi = 0; pi < pList.length; pi++) {
+        var pm = pList[pi];
+        if (!pm || !pm.id) continue;
+        var pg = pm.group || pm.provider || pMeta.shortLabel || curEngine;
+        if (!pGroups[pg]) { pGroups[pg] = []; pOrder.push(pg); }
+        pGroups[pg].push(pm);
+      }
+      for (var pgi = 0; pgi < pOrder.length; pgi++) {
+        var pgn = pOrder[pgi];
+        pHtml += '<div class="model-grp-hdr"><span>' + escHtml(pgn) + '</span></div>';
+        var pItems = pGroups[pgn];
+        for (var pmi = 0; pmi < pItems.length; pmi++) {
+          var pit = pItems[pmi];
+          var pAct = curModel === pit.id;
+          pHtml += '<button class="model-opt' + (pAct ? ' active' : '') + '" type="button" data-pick-model="' + escHtml(pit.id) + '">' +
+            '<span>' + escHtml(pit.label || pit.model || pit.id) + '</span>' +
+            '<span class="model-opt-id">' + (pAct ? '✓' : escHtml(pit.model || pit.id)) + '</span>' +
+          '</button>';
+        }
+      }
+      if (!pList.length && pBundle.note) {
+        pHtml += '<div style="padding:8px;font-size:12px;color:#8a9ab8">' + escHtml(pBundle.note) + '</div>';
+      }
+      if (!pMeta.capabilities || pMeta.capabilities.effort !== false) {
+        pHtml += buildEffortBarHtml(curEffort);
+      }
+      pHtml += buildCustomModelInputHtml(curModel, '输入任意模型 ID（如 provider::model 或 deepseek-chat）');
+      pop.innerHTML = pHtml;
       return;
     }
 
@@ -10300,6 +10386,17 @@
     if (elModelPop) {
       elModelPop.className = 'model-pop open';
       modelPopState.open = true;
+    }
+    var s = state.activeSession;
+    var curEngine = (s && s.engine) ? s.engine : (state.defaultHarness || 'agy');
+    if (curEngine && curEngine !== 'agy' && !state.modelsByEngine[curEngine]) {
+      api('GET', '/ag/api/models?engine=' + encodeURIComponent(curEngine)).then(function(bundle) {
+        if (bundle && typeof bundle === 'object') {
+          state.modelsByEngine[curEngine] = bundle;
+          if (modelPopState.open) renderModelPicker();
+          updateComposerMetaBar();
+        }
+      }).catch(function(){});
     }
   }
 

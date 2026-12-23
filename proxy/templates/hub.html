@@ -116,6 +116,25 @@ h2{font-size:13px;letter-spacing:.04em;color:#7aa2ff;margin:20px 0 10px;text-tra
   </div>
 </section>
 
+<section class="driver-box" id="spawnRolesBox" style="border-color:#3a3560;background:linear-gradient(145deg,#1a1b30,#141a27)">
+  <div class="driver-head">
+    <strong>🧩 一键补齐缺失角色会话（DSH + AG 静默建壳）</strong>
+    <span class="pill" id="spawnStatusPill">检测中...</span>
+  </div>
+  <div class="sub" id="spawnMetaLine">扫描中台与全部项目 5 席角色表（含 DSH 项目），自动去重并仅对缺失角色静默建壳（0 Token 消耗）</div>
+  <div class="driver-notice" id="spawnNotice"></div>
+  <div class="driver-actions" style="margin-top:10px;align-items:center">
+    <select class="driver-sel" id="spawnPlatformSel" style="width:auto;min-width:160px;font-size:13px;padding:7px 10px">
+      <option value="all">全部平台（DSH + AG）</option>
+      <option value="dsh">仅 DSH 角色</option>
+      <option value="agy">仅 Antigravity 角色</option>
+    </select>
+    <button class="btn" id="spawnPreviewBtn" type="button">🔍 检查缺失角色</button>
+    <button class="btn primary" id="spawnRunBtn" type="button" style="background:#4b3fd6;border-color:#695ef0">✨ 一键补齐缺失角色会话</button>
+  </div>
+  <div class="driver-logs" id="spawnLogs" style="display:none"></div>
+</section>
+
 {{BUS_CARD}}
 <h2>DSH 项目</h2>
 <a class="card dsh" href="/">

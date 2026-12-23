@@ -22,6 +22,7 @@ const flowLoggerMod = require('./flow-logger');
 const agyAccountMod = require('./agy-account');
 const harnessesMod = require('./harnesses');
 const harnessDiscoveryMod = require('./harnesses/discovery');
+const openAiCompatMod = require('./harnesses/openai-compat');
 const winHiddenSpawn = require('./win-hidden-spawn');
 const ttsMod = require('./tts');
 
@@ -1326,7 +1327,7 @@ function createAntigravityAdapter(options) {
   }
 
   function setDefaultHarness(engineRaw) {
-    const next = harnessesMod.normalizeHarnessId(engineRaw, '');
+    const next = harnessRegistry ? harnessRegistry.normalizeHarnessId(engineRaw, '') : harnessesMod.normalizeHarnessId(engineRaw, '');
     if (!next) {
       const err = new Error('不支持的 Harness 引擎：' + String(engineRaw || '(空)'));
       err.statusCode = 400;
@@ -1375,6 +1376,12 @@ function createAntigravityAdapter(options) {
     }
   }
 
+  const openAiCompatClient = opts.openAiCompatClient || openAiCompatMod.createOpenAiCompatClient({
+    getConfig: () => loadConfig(),
+    fetchFn: opts.openAiFetchFn,
+    env: opts.openAiEnv,
+  });
+
   const harnessRegistry = harnessesMod.createHarnessRegistry({
     getAgyVersion: () => getAgyVersion(),
     resolveAgyBin: () => resolveAgyBin(),
@@ -1388,6 +1395,9 @@ function createAntigravityAdapter(options) {
     canLaunchCodex,
     resolveCodexHome: () => codexHeadless.resolveCodexHome(opts),
     resolveCodexSpec: () => codexHeadless.resolveCodexLaunchSpec(opts),
+    getOpenAiCompatProviders: () => openAiCompatClient.getProviders(),
+    listOpenAiCompatModels: (force) => openAiCompatClient.listModels(force),
+    customDrivers: opts.customHarnessDrivers,
   });
 
   let cachedHarnessGroups = null;
@@ -1411,7 +1421,12 @@ function createAntigravityAdapter(options) {
   function syncSessionHarnessThread(s) {
     if (!s || typeof s !== 'object') return;
     if (!s.harnessThreads || typeof s.harnessThreads !== 'object') s.harnessThreads = {};
-    const eng = harnessesMod.normalizeHarnessId(s.engine, 'agy');
+    if (s.engine && s.engine !== 'agy') {
+      const eng = harnessRegistry.normalizeHarnessId(s.engine, 'agy');
+      if (s.conversationId) s.harnessThreads[eng] = String(s.conversationId);
+      return;
+    }
+    const eng = harnessRegistry.normalizeHarnessId(s.engine, 'agy');
     if (s.conversationId) {
       s.harnessThreads[eng] = String(s.conversationId);
     }
@@ -1439,7 +1454,8 @@ function createAntigravityAdapter(options) {
     if (process.platform === 'win32') {
       const desktopName = detectWindowsDesktopName();
       if (desktopName && desktopName.toLowerCase() !== 'default') {
-        const err = new Error('当前 3200 服务运行在隔离桌面（' + desktopName + '），Windows 无法向主桌面弹窗。请在电脑桌面双击 H:\\Works\\dsh-remote\\start_remote_all.bat 重启一次即可恢复！');
+        const startBat = path.join(ROOT_DIR, 'start_remote_all.bat');
+        const err = new Error('当前 3200 服务运行在隔离桌面（' + desktopName + '），Windows 无法向主桌面弹窗。请在电脑桌面双击 ' + startBat + ' 重启一次即可恢复！');
         err.statusCode = 409;
         throw err;
       }
@@ -1742,7 +1758,7 @@ function createAntigravityAdapter(options) {
 
   function isSessionInternalGhost(s, metaMap) {
     if (!s) return true;
-    if (s.engine === 'dsh' || s.engine === 'codex') return false;
+    if (s.engine && s.engine !== 'agy') return false;
     if (s.status === 'running') return false;
     const cid = String(s.conversationId || '');
     if (cid && metaMap && metaMap[cid]) {
@@ -3105,7 +3121,7 @@ function createAntigravityAdapter(options) {
           projectName: String(item.projectName || item.projectId || ''),
           cwd: String(item.cwd),
           conversationId: String(item.conversationId || ''),
-          engine: item.engine === 'dsh' ? 'dsh' : (item.engine === 'codex' ? 'codex' : (isDshRole(item.projectId, null) ? 'dsh' : 'agy')),
+          engine: harnessRegistry.normalizeHarnessId(item.engine, isDshRole(item.projectId, null) ? 'dsh' : 'agy'),
           harnessThreads: (item.harnessThreads && typeof item.harnessThreads === 'object') ? Object.assign({}, item.harnessThreads) : {},
           originSource: String(item.originSource || 'cli'),
           title: String(item.title || '新对话'),
@@ -4116,11 +4132,7 @@ function createAntigravityAdapter(options) {
       const coreRolesRaw = coreBrain ? parseBrainRolesMarkdown(path.join(coreBrain.dir, 'Agent_Inbox', 'README.md')) : [];
       const coreRoles = coreRolesRaw.map((r) => {
         let activeSess = null;
-        for (const timer of dshSsePollers.values()) {
-      clearInterval(timer);
-    }
-    dshSsePollers.clear();
-    for (const s of sessions.values()) {
+        for (const s of sessions.values()) {
           if (s.projectId === r.id) {
             if (!activeSess || s.updatedAt > activeSess.updatedAt) activeSess = s;
           }
@@ -4221,11 +4233,7 @@ function createAntigravityAdapter(options) {
         const roleNodes = roles.map((r) => {
           const isDevLegacy = r.id === ('Dev_' + sb.project);
           let activeSess = null;
-          for (const timer of dshSsePollers.values()) {
-      clearInterval(timer);
-    }
-    dshSsePollers.clear();
-    for (const s of sessions.values()) {
+          for (const s of sessions.values()) {
             if (s.projectId === r.id || (isDevLegacy && s.projectId === sb.project)) {
               if (!activeSess || s.updatedAt > activeSess.updatedAt) activeSess = s;
             }
@@ -4605,6 +4613,7 @@ function createAntigravityAdapter(options) {
       mode: s.mode || 'auto',
       permissionMode: s.permissionMode || (s.mode === 'bypass' ? 'bypass' : 'workspace-write'),
       model: (s.model && s.model !== 'codex-default') ? s.model : '',
+      effort: s.effort || '',
       addDirs: getExtraDirs(),
       cwd: s.cwd,
     });
@@ -4824,7 +4833,7 @@ function createAntigravityAdapter(options) {
 
     const resolvedTitle = title || (proj ? proj.name : path.basename(cwd));
     const roleHint = params.projectId || (proj && proj.id);
-    const explicitEngine = harnessesMod.normalizeHarnessId(params.engine, '');
+    const explicitEngine = harnessRegistry.normalizeHarnessId(params.engine, '');
     const resolvedEngine = explicitEngine
       || (isCodexRole(roleHint, proj)
         ? 'codex'
@@ -4840,7 +4849,7 @@ function createAntigravityAdapter(options) {
       engine: resolvedEngine,
       harnessThreads: initThreads,
       _pendingHandoff: null,
-      originSource: resolvedEngine === 'codex' ? 'codex' : (resolvedEngine === 'dsh' ? 'dsh' : (source || (hasDesktopDb ? 'app' : 'cli'))),
+      originSource: resolvedEngine !== 'agy' ? resolvedEngine : (source || (hasDesktopDb ? 'app' : 'cli')),
       title: resolvedTitle,
       model,
       effort,
@@ -4917,8 +4926,88 @@ function createAntigravityAdapter(options) {
     return s;
   }
 
+  function spawnOpenAiCompatTurn(s, prompt, placeholderMsg) {
+    const handle = openAiCompatClient.startTurn({
+      session: s,
+      conversationId: s.conversationId || ('oai_' + s.id),
+      prompt,
+      model: s.model || '',
+      effort: s.effort || '',
+      onAgEvent: (agEv) => handleStreamEvent(s, agEv),
+    });
+    s.proc = handle;
+    s.processActive = true;
+    handle.on('close', () => {
+      if (s.proc === handle) {
+        s.proc = null;
+        s.processActive = false;
+      }
+      if (s.status === 'running') {
+        s.status = s._userCanceled ? 'idle' : 'error';
+        if (placeholderMsg && placeholderMsg.status === 'RUNNING') {
+          placeholderMsg.status = s._userCanceled ? 'CANCELED' : 'ERROR';
+          if (!s._userCanceled && !placeholderMsg.error) {
+            placeholderMsg.error = 'OpenAI-Compatible 请求异常中断';
+          }
+        }
+        s.currentAssistantMsg = null;
+        broadcast(s, 'status', {
+          status: s.status,
+          processActive: false,
+          assistantMessage: placeholderMsg,
+          session: serializeSessionSummary(s),
+        });
+        persistSessions();
+        schedulePendingQueueDrain(s);
+      }
+    });
+    return handle;
+  }
+
+  function spawnPluginHarnessTurn(driver, s, prompt, placeholderMsg) {
+    if (!driver || typeof driver.startTurn !== 'function') {
+      throw new Error('插件 Harness 驱动缺少 startTurn 实现：' + (driver && driver.id));
+    }
+    const handle = driver.startTurn({
+      session: s,
+      conversationId: s.conversationId || (driver.id + '_' + s.id),
+      prompt,
+      model: s.model || '',
+      effort: s.effort || '',
+      mode: s.mode || 'bypass',
+      cwd: s.cwd,
+      onAgEvent: (agEv) => handleStreamEvent(s, agEv),
+    });
+    s.proc = handle || null;
+    s.processActive = Boolean(handle);
+    if (handle && typeof handle.on === 'function') {
+      handle.on('close', () => {
+        if (s.proc === handle) {
+          s.proc = null;
+          s.processActive = false;
+        }
+        if (s.status === 'running') {
+          s.status = s._userCanceled ? 'idle' : 'error';
+          if (placeholderMsg && placeholderMsg.status === 'RUNNING') {
+            placeholderMsg.status = s._userCanceled ? 'CANCELED' : 'ERROR';
+          }
+          s.currentAssistantMsg = null;
+          broadcast(s, 'status', {
+            status: s.status,
+            processActive: false,
+            assistantMessage: placeholderMsg,
+            session: serializeSessionSummary(s),
+          });
+          persistSessions();
+          schedulePendingQueueDrain(s);
+        }
+      });
+    }
+    return handle;
+  }
+
   function switchSessionHarness(s, targetEngineRaw) {
-    const nextEngine = harnessesMod.normalizeHarnessId(targetEngineRaw, '');
+    const nextEngine = harnessRegistry.normalizeHarnessId(targetEngineRaw, '');
     if (!nextEngine) {
       const err = new Error('不支持的 Harness 引擎：' + String(targetEngineRaw || '(空)'));
       err.statusCode = 400;
@@ -4929,7 +5018,7 @@ function createAntigravityAdapter(options) {
       err.statusCode = 409;
       throw err;
     }
-    const prevEngine = harnessesMod.normalizeHarnessId(s.engine, 'agy');
+    const prevEngine = harnessRegistry.normalizeHarnessId(s.engine, 'agy');
     if (nextEngine === prevEngine) {
       return { changed: false, message: null, session: serializeSessionSummary(s) };
     }
@@ -4999,7 +5088,9 @@ function createAntigravityAdapter(options) {
     s._hasUserTurn = true;
     const isDsh = s.engine === 'dsh';
     const isCodex = s.engine === 'codex';
-    const proc = (isDsh || isCodex) ? null : ensureProcess(s);
+    const isOpenAiCompat = s.engine === 'openai-compat';
+    const pluginDriver = (!isDsh && !isCodex && !isOpenAiCompat) ? harnessRegistry.getDriver(s.engine) : null;
+    const proc = (isDsh || isCodex || isOpenAiCompat || pluginDriver) ? null : ensureProcess(s);
     const userMsg = {
       id: 'm_' + crypto.randomBytes(6).toString('hex'),
       role: 'user',
@@ -5036,6 +5127,16 @@ function createAntigravityAdapter(options) {
     }
     if (isCodex) {
       spawnCodexTurn(s, wirePrompt, placeholderMsg);
+      persistSessions();
+      return userMsg;
+    }
+    if (isOpenAiCompat) {
+      spawnOpenAiCompatTurn(s, wirePrompt, placeholderMsg);
+      persistSessions();
+      return userMsg;
+    }
+    if (pluginDriver) {
+      spawnPluginHarnessTurn(pluginDriver, s, wirePrompt, placeholderMsg);
       persistSessions();
       return userMsg;
     }
@@ -5158,10 +5259,6 @@ function createAntigravityAdapter(options) {
     const useCodex = isCodexRole(roleId, targetProj);
     const useDsh = !useCodex && isDshRole(roleId, targetProj);
     let targetSession = null;
-    for (const timer of dshSsePollers.values()) {
-      clearInterval(timer);
-    }
-    dshSsePollers.clear();
     for (const s of sessions.values()) {
       if (s.projectId === roleId) {
         if (!targetSession || s.updatedAt > targetSession.updatedAt) targetSession = s;
@@ -5230,10 +5327,6 @@ function createAntigravityAdapter(options) {
     const projects = getProjects();
     const proj = projects.find((x) => x.id === roleId) || resolveFederatedRoleEntry(roleId);
     if (!proj) return false;
-    for (const timer of dshSsePollers.values()) {
-      clearInterval(timer);
-    }
-    dshSsePollers.clear();
     for (const s of sessions.values()) {
       if (s.projectId === roleId) return true;
     }
@@ -5246,6 +5339,249 @@ function createAntigravityAdapter(options) {
     if (isCodexRole(roleId, proj)) return canLaunchCodex();
     // 联邦子项目 5 席支持按需懒激活（即使尚未预建历史会话也可由槽位直接唤醒）
     return Boolean(proj.brainName);
+  }
+
+  function matchLiveDshSessionForRole(liveItems, roleId, roleLabel, roleCwd) {
+    if (!Array.isArray(liveItems) || !liveItems.length) return null;
+    const idLow = String(roleId || '').toLowerCase();
+    const labelLow = String(roleLabel || '').toLowerCase();
+    const taggedId = '_' + idLow + '_';
+    const taggedLabel = '_' + labelLow + '_';
+    const escapedId = idLow.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const boundaryRe = new RegExp('(^|[^a-z0-9])' + escapedId + '([^a-z0-9]|$)', 'i');
+    const normPath = (p) => {
+      if (!p) return '';
+      const r = path.resolve(String(p)).replace(/[\\/]+$/, '');
+      return process.platform === 'win32' ? r.toLowerCase() : r;
+    };
+    const targetCwdKey = normPath(roleCwd);
+    for (const item of liveItems) {
+      if (!item || item.archived) continue;
+      const sid = String(item.sessionId || item.id || '').trim();
+      if (!sid) continue;
+      const projVals = (item.projections && item.projections.values) || {};
+      const title = String(item.title || projVals.title || '').trim();
+      const titleLow = title.toLowerCase();
+      const itemCwd = item.workspacePath || item.cwd || projVals.workingDirectory || (item.workspace && item.workspace.path) || '';
+      const sameWs = !targetCwdKey || !itemCwd || normPath(itemCwd) === targetCwdKey;
+      if (titleLow && (titleLow.includes(taggedId) || boundaryRe.test(title))) {
+        return { sessionId: sid, title, workspaceId: item.workspaceId || '', cwd: itemCwd || roleCwd };
+      }
+      if (sameWs && titleLow && (titleLow === labelLow || titleLow.includes(taggedLabel))) {
+        return { sessionId: sid, title, workspaceId: item.workspaceId || '', cwd: itemCwd || roleCwd };
+      }
+    }
+    return null;
+  }
+
+  async function spawnMissingRoleSessions(params) {
+    const p = params || {};
+    const projectFilter = String(p.project || '').trim();
+    const platformFilter = String(p.platform || 'all').trim().toLowerCase();
+    const dryRun = Boolean(p.dryRun);
+    const studios = discoverFederatedStudios();
+
+    const candidates = [];
+    const seenRoleIds = new Set();
+    for (const st of studios) {
+      if (!projectFilter || projectFilter === 'core') {
+        for (const r of (st.coreRoles || [])) {
+          if (!r || !r.id || seenRoleIds.has(r.id)) continue;
+          seenRoleIds.add(r.id);
+          candidates.push({
+            scope: 'core',
+            project: 'core',
+            id: r.id,
+            label: r.label || r.id,
+            engine: r.engine || 'agy',
+            platform: r.platform || 'Antigravity',
+            cwd: r.cwd || st.cwd,
+            hasSession: Boolean(r.hasSession),
+            sessionId: r.sessionId || '',
+            conversationId: r.conversationId || '',
+            title: r.title || ('_' + r.id + '_ ' + (r.label || r.id)),
+          });
+        }
+      }
+      for (const sp of (st.subprojects || [])) {
+        if (projectFilter && projectFilter !== 'all' && projectFilter !== sp.project) continue;
+        for (const r of (sp.roles || [])) {
+          if (!r || !r.id || seenRoleIds.has(r.id)) continue;
+          seenRoleIds.add(r.id);
+          candidates.push({
+            scope: 'subproject',
+            project: sp.project,
+            id: r.id,
+            label: r.label || r.id,
+            engine: r.engine || 'agy',
+            platform: r.platform || 'Antigravity',
+            cwd: r.cwd || sp.cwd || st.cwd,
+            hasSession: Boolean(r.hasSession),
+            sessionId: r.sessionId || '',
+            conversationId: r.conversationId || '',
+            title: r.title || ('_' + r.id + '_ ' + (r.label || r.id)),
+          });
+        }
+      }
+    }
+
+    const filtered = candidates.filter((c) => {
+      if (platformFilter === 'dsh') return c.engine === 'dsh' || /dsh/i.test(c.platform);
+      if (platformFilter === 'agy' || platformFilter === 'antigravity') return c.engine === 'agy';
+      if (platformFilter === 'codex') return c.engine === 'codex';
+      return true;
+    });
+
+    let dshWebAvailable = false;
+    let liveDshSessions = [];
+    const hasDshTarget = filtered.some((c) => c.engine === 'dsh' || /dsh/i.test(c.platform));
+    if (hasDshTarget && shouldUseDshWebRpc() && dshWebClient) {
+      try {
+        dshWebAvailable = await dshWebClient.isAvailable(true);
+        if (dshWebAvailable && typeof dshWebClient.listSessions === 'function') {
+          liveDshSessions = await dshWebClient.listSessions();
+        }
+      } catch (dshErr) {
+        log('[roles/spawn-missing] dsh web probe failed: ' + (dshErr && dshErr.message));
+        dshWebAvailable = false;
+      }
+    }
+
+    const items = [];
+    let existingCount = 0;
+    let missingCount = 0;
+    let createdCount = 0;
+    let failedCount = 0;
+
+    for (const c of filtered) {
+      const isDsh = c.engine === 'dsh' || /dsh/i.test(c.platform);
+      const liveDsh = isDsh ? matchLiveDshSessionForRole(liveDshSessions, c.id, c.label, c.cwd) : null;
+      const alreadyExists = Boolean(c.hasSession || (liveDsh && liveDsh.sessionId));
+      if (alreadyExists) {
+        existingCount++;
+        items.push({
+          roleId: c.id,
+          label: c.label,
+          project: c.project,
+          engine: c.engine,
+          platform: c.platform,
+          status: 'already-exists',
+          sessionId: c.sessionId || '',
+          conversationId: c.conversationId || (liveDsh ? liveDsh.sessionId : ''),
+          title: (liveDsh && liveDsh.title) || c.title,
+        });
+        continue;
+      }
+
+      missingCount++;
+      const desiredTitle = '_' + c.id + '_ ' + c.label;
+      if (dryRun) {
+        items.push({
+          roleId: c.id,
+          label: c.label,
+          project: c.project,
+          engine: c.engine,
+          platform: c.platform,
+          status: isDsh && !dshWebAvailable ? 'planned-dsh-offline' : 'planned-create-idle',
+          title: desiredTitle,
+          cwd: c.cwd,
+        });
+        continue;
+      }
+
+      if (isDsh) {
+        if (!dshWebAvailable || !dshWebClient) {
+          failedCount++;
+          items.push({
+            roleId: c.id,
+            label: c.label,
+            project: c.project,
+            engine: 'dsh',
+            platform: c.platform,
+            status: 'dsh-offline',
+            error: '本机 dsh web (3080) 未就绪或缺少令牌，请先启动 dsh web 或改用 spawn-dsh-sessions.mjs',
+          });
+          continue;
+        }
+        try {
+          const created = await dshWebClient.createVisibleSession({ cwd: c.cwd, title: desiredTitle });
+          const sess = createSession({
+            projectId: c.id,
+            cwd: created.cwd || c.cwd,
+            conversationId: created.sessionId,
+            engine: 'dsh',
+            source: 'dsh',
+            title: created.title || desiredTitle,
+          });
+          liveDshSessions.push({ sessionId: created.sessionId, title: created.title || desiredTitle, workspacePath: created.cwd || c.cwd });
+          createdCount++;
+          items.push({
+            roleId: c.id,
+            label: c.label,
+            project: c.project,
+            engine: 'dsh',
+            platform: c.platform,
+            status: 'created-idle',
+            sessionId: sess.id,
+            conversationId: created.sessionId,
+            title: created.title || desiredTitle,
+          });
+        } catch (err) {
+          failedCount++;
+          items.push({
+            roleId: c.id,
+            label: c.label,
+            project: c.project,
+            engine: 'dsh',
+            platform: c.platform,
+            status: 'error',
+            error: err && err.message ? err.message : 'DSH 建壳失败',
+          });
+        }
+        continue;
+      }
+
+      try {
+        const { targetSession } = resolveOrCreateRoleSession(c.id);
+        createdCount++;
+        items.push({
+          roleId: c.id,
+          label: c.label,
+          project: c.project,
+          engine: targetSession.engine || c.engine,
+          platform: c.platform,
+          status: 'created-idle',
+          sessionId: targetSession.id,
+          conversationId: targetSession.conversationId || '',
+          title: targetSession.title || desiredTitle,
+        });
+      } catch (err) {
+        failedCount++;
+        items.push({
+          roleId: c.id,
+          label: c.label,
+          project: c.project,
+          engine: c.engine,
+          platform: c.platform,
+          status: 'error',
+          error: err && err.message ? err.message : 'AG 建壳失败',
+        });
+      }
+    }
+
+    return {
+      ok: true,
+      dryRun,
+      project: projectFilter || 'all',
+      platform: platformFilter,
+      dshWebAvailable,
+      totalScanned: filtered.length,
+      existingCount,
+      missingCount,
+      createdCount,
+      failedCount,
+      items,
+    };
   }
 
   const flowLogger = flowLoggerMod.createFlowLogger({
@@ -5782,10 +6118,6 @@ function createAntigravityAdapter(options) {
 
   const heartbeatTimer = setInterval(() => {
     const now = Date.now();
-    for (const timer of dshSsePollers.values()) {
-      clearInterval(timer);
-    }
-    dshSsePollers.clear();
     for (const s of sessions.values()) {
       for (const client of s.sseClients) {
         try {
@@ -5812,10 +6144,6 @@ function createAntigravityAdapter(options) {
   function isRoleSessionBusy(roleId) {
     const cleanRole = String(roleId || '').trim().toLowerCase();
     if (!cleanRole) return false;
-    for (const timer of dshSsePollers.values()) {
-      clearInterval(timer);
-    }
-    dshSsePollers.clear();
     for (const s of sessions.values()) {
       if (!s || s.status !== 'running') continue;
       if (String(s.projectId || '').trim().toLowerCase() === cleanRole) return true;
@@ -5914,10 +6242,6 @@ function createAntigravityAdapter(options) {
 
   function getReloadBusyInfo() {
     const runningSessionIds = [];
-    for (const timer of dshSsePollers.values()) {
-      clearInterval(timer);
-    }
-    dshSsePollers.clear();
     for (const s of sessions.values()) {
       if (s && s.status === 'running') {
         runningSessionIds.push(s.id);
@@ -6467,11 +6791,7 @@ function createAntigravityAdapter(options) {
         const projects = getProjects().filter((x) => x.id.toLowerCase() !== 'opengameprj');
         const map = projects.map((proj) => {
           let activeSess = null;
-          for (const timer of dshSsePollers.values()) {
-      clearInterval(timer);
-    }
-    dshSsePollers.clear();
-    for (const s of sessions.values()) {
+          for (const s of sessions.values()) {
             if (s.projectId === proj.id && (!activeSess || s.updatedAt > activeSess.updatedAt)) activeSess = s;
           }
           const matched = findBestConversationForProject(proj.id, desktopConvs, cliConvs);
@@ -6563,6 +6883,27 @@ function createAntigravityAdapter(options) {
         res.__tag = 'ag-api';
         const logoutRes = await agyAccount.logout();
         sendJson(res, logoutRes.ok ? 200 : (logoutRes.statusCode || 500), logoutRes);
+        return true;
+      }
+
+      if (p === '/ag/api/roles/spawn-missing' && (req.method === 'GET' || req.method === 'POST')) {
+        res.__tag = 'ag-api';
+        const body = req.method === 'POST' ? (await readJsonBody(req)) : {};
+        const projectParam = req.method === 'GET'
+          ? (u.searchParams.get('project') || '')
+          : String((body && body.project) || '');
+        const platformParam = req.method === 'GET'
+          ? (u.searchParams.get('platform') || 'all')
+          : String((body && body.platform) || 'all');
+        const dryRun = req.method === 'GET'
+          ? true
+          : Boolean(body && body.dryRun);
+        const result = await spawnMissingRoleSessions({
+          project: projectParam,
+          platform: platformParam,
+          dryRun,
+        });
+        sendJson(res, 200, result);
         return true;
       }
 
@@ -6962,7 +7303,7 @@ function createAntigravityAdapter(options) {
       if (p === '/ag/api/models' && req.method === 'GET') {
         res.__tag = 'ag-api';
         const force = u.searchParams.get('refresh') === '1';
-        const eng = harnessesMod.normalizeHarnessId(u.searchParams.get('engine'), 'agy');
+        const eng = harnessRegistry.normalizeHarnessId(u.searchParams.get('engine'), 'agy');
         const bundle = await harnessRegistry.listModelsForHarness(eng, force);
         sendJson(res, 200, bundle);
         return true;
@@ -7017,11 +7358,7 @@ function createAntigravityAdapter(options) {
         const includeInternal = u.searchParams.get('includeInternal') === '1' || u.searchParams.get('includeInternal') === 'true';
         const desktopConversations = listDesktopConversations({ includeInternal });
         const importedIds = new Set();
-        for (const timer of dshSsePollers.values()) {
-      clearInterval(timer);
-    }
-    dshSsePollers.clear();
-    for (const s of sessions.values()) {
+        for (const s of sessions.values()) {
           if (s && s.conversationId) importedIds.add(s.conversationId);
         }
         try {
@@ -7857,7 +8194,7 @@ function createAntigravityAdapter(options) {
           }
           let harnessSwitched = null;
           if (typeof body.engine === 'string' && body.engine.trim()) {
-            const normEng = harnessesMod.normalizeHarnessId(body.engine, '');
+            const normEng = harnessRegistry.normalizeHarnessId(body.engine, '');
             if (normEng && normEng !== (s.engine || 'agy')) {
               harnessSwitched = switchSessionHarness(s, normEng);
             }
@@ -7988,6 +8325,8 @@ function createAntigravityAdapter(options) {
       buildDesktopResumePrompt,
       parseModelsOutput,
       parseConversationsOutput,
+      harnessRegistry,
+      openAiCompatClient,
     },
   };
 }

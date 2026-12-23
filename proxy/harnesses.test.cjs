@@ -234,8 +234,8 @@ test('Multi-Harness API: default harness isolation, per-engine models & mid-sess
     assert.equal(hBody.experimentMode, true);
     assert.equal(hBody.experimentLabel, 'Multi-Harness 实验服 :3201');
     assert.equal(hBody.defaultHarness, 'agy');
-    assert.deepEqual(hBody.harnesses.map((x) => x.id), ['agy', 'dsh', 'codex']);
-    assert.equal(hBody.harnesses.every((x) => x.available === true), true);
+    assert.deepEqual(hBody.harnesses.map((x) => x.id), ['agy', 'dsh', 'codex', 'openai-compat']);
+    assert.equal(hBody.harnesses.filter((x) => x.id !== 'openai-compat').every((x) => x.available === true), true);
 
     // 2. Setting default harness in experiment mode persists to isolated harnessPrefsFile and NEVER mutates config.json
     const defRes = await callApi(adapter, 'POST', '/ag/api/harnesses/default', { engine: 'codex' });
@@ -909,4 +909,259 @@ test('Hidden-desktop isolation covers fs-explorer git, memory-archive, and flash
   // 3. Flash catcher diagnostic files exist
   assert.equal(fs.existsSync(path.join(repoRoot, 'tools', 'catch-cmd-flash.ps1')), true);
   assert.equal(fs.existsSync(path.join(repoRoot, 'tools', '抓捕CMD闪窗.bat')), true);
+});
+
+test('T-20261205-020: /ag/api/roles/spawn-missing idempotently creates missing DSH & AG idle shells + /hub UI contract', async () => {
+  const tmp = makeTempDir('spawn-missing-');
+  const coreInbox = path.join(tmp, 'SimpleFileBrain', 'Agent_Inbox');
+  const cartInbox = path.join(tmp, 'FeiTuCart', 'SimpleFileBrain', 'Agent_Inbox');
+  fs.mkdirSync(coreInbox, { recursive: true });
+  fs.mkdirSync(cartInbox, { recursive: true });
+  fs.writeFileSync(path.join(coreInbox, 'README.md'), [
+    '| 角色 ID | 名称 | 平台 | 收件箱 | 同步档案 |',
+    '| --- | --- | --- | --- | --- |',
+    '| `PM` | 项目经理 | Antigravity | `inbox-PM.md` | `Agent同步状态-项目经理.md` |',
+    '| `ToolsDev` | 工具开发 | Antigravity | `inbox-ToolsDev.md` | `Agent同步状态-工具开发.md` |',
+  ].join('\n'), 'utf8');
+  fs.writeFileSync(path.join(cartInbox, 'README.md'), [
+    '| 角色 ID | 名称 | 平台 | 收件箱 | 同步档案 |',
+    '| --- | --- | --- | --- | --- |',
+    '| `PM_Ops_FeiTuCart` | 废土狂飙·执行PM | DSH | `inbox-PM_Ops_FeiTuCart.md` | `Agent同步状态-执行PM.md` |',
+    '| `Dev_FeiTuCart` | 废土狂飙·研发 | DSH | `inbox-Dev_FeiTuCart.md` | `Agent同步状态-研发.md` |',
+  ].join('\n'), 'utf8');
+
+  const cfgPath = path.join(tmp, 'config.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    antigravity: {
+      inbox_dir: coreInbox,
+      workspaces: [{ id: 'studio', name: 'Studio', cwd: tmp }],
+      projects: [{ id: 'PM', name: '项目经理', cwd: tmp }, { id: 'ToolsDev', name: '工具开发', cwd: tmp }],
+    },
+  }), 'utf8');
+
+  const dshSessions = [{ sessionId: 'dsh_existing_1', cwd: path.join(tmp, 'FeiTuCart'), projections: { values: { title: 'Dev_FeiTuCart', workingDirectory: path.join(tmp, 'FeiTuCart') } } }];
+  const dshCreated = [];
+  const fakeDshWebClient = {
+    isAvailable: async () => true,
+    listSessions: async () => dshSessions.slice(),
+    createVisibleSession: async ({ cwd, title }) => {
+      const created = { sessionId: 'dsh_new_' + (dshCreated.length + 1), workspaceId: 'ws_1', cwd, title };
+      dshCreated.push(created);
+      dshSessions.push({ sessionId: created.sessionId, title: created.title, workspacePath: cwd });
+      return created;
+    },
+  };
+
+  const adapter = createAntigravityAdapter({
+    configFile: cfgPath,
+    cliDataDir: path.join(tmp, 'empty-cli'),
+    desktopDataDir: path.join(tmp, 'empty-desktop'),
+    dshWebClient: fakeDshWebClient,
+    disablePersistence: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    disableIdleInboxWatcher: true,
+    disableMemoryArchiveTimer: true,
+    disableReloadWatcher: true,
+    disableDshDiskScan: true,
+    disableExternalHarnessDiscovery: true,
+  });
+
+  try {
+    // 1. GET preview (dryRun) detects 1 existing DSH + 1 missing DSH + 2 missing AG
+    const preview = await callApi(adapter, 'GET', '/ag/api/roles/spawn-missing?platform=all');
+    assert.equal(preview.status, 200);
+    const pj = preview.json();
+    assert.equal(pj.ok, true);
+    assert.equal(pj.dryRun, true);
+    assert.equal(pj.dshWebAvailable, true);
+    assert.equal(pj.totalScanned, 4);
+    assert.equal(pj.existingCount, 1);
+    assert.equal(pj.missingCount, 3);
+    assert.equal(dshCreated.length, 0);
+
+    // 2. POST spawns missing DSH via dshWebClient + missing AG via idle shells
+    const run1 = await callApi(adapter, 'POST', '/ag/api/roles/spawn-missing', { platform: 'all', dryRun: false });
+    assert.equal(run1.status, 200);
+    const r1 = run1.json();
+    assert.equal(r1.createdCount, 3);
+    assert.equal(r1.failedCount, 0);
+    assert.equal(dshCreated.length, 1);
+    assert.match(dshCreated[0].title, /PM_Ops_FeiTuCart/);
+
+    // 3. Second POST is 100% idempotent (0 new creations)
+    const run2 = await callApi(adapter, 'POST', '/ag/api/roles/spawn-missing', { platform: 'all', dryRun: false });
+    assert.equal(run2.status, 200);
+    const r2 = run2.json();
+    assert.equal(r2.missingCount, 0);
+    assert.equal(r2.createdCount, 0);
+    assert.equal(r2.existingCount, 4);
+
+    // 4. /hub UI & strict ES5 check
+    const hubHtml = fs.readFileSync(path.join(__dirname, 'templates', 'hub.html'), 'utf8');
+    const hubJs = fs.readFileSync(path.join(__dirname, 'web', 'hub-client.js'), 'utf8');
+    assert.match(hubHtml, /id="spawnRunBtn"/);
+    assert.match(hubJs, /\/ag\/api\/roles\/spawn-missing/);
+    assert.equal(/^\s*(?:const|let)\s+/m.test(hubJs), false, 'hub-client.js must remain strict ES5');
+  } finally {
+    adapter.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Phase 1+2 audit fixes: single dshSsePollers.clear, zero hardcoded paths, openai-compat SSE, pluggable HarnessDriver & Codex effort', async () => {
+  const http = require('http');
+  const codexHeadless = require('./codex-headless');
+
+  // 1. P0 regression guard: dshSsePollers.clear() ONLY inside shutdown() & zero H:\Works\dsh-remote hardcoding
+  const agSrc = fs.readFileSync(path.join(__dirname, 'antigravity.js'), 'utf8');
+  const clearHits = agSrc.match(/dshSsePollers\.clear\(\)/g) || [];
+  assert.equal(clearHits.length, 1, 'dshSsePollers.clear() must only exist once in shutdown(), got ' + clearHits.length);
+  const adSrc = fs.readFileSync(path.join(__dirname, 'auto-driver.js'), 'utf8');
+  assert.equal(adSrc.includes('H:\\\\Works\\\\dsh-remote'), false, 'auto-driver.js must not hardcode H:\\Works\\dsh-remote');
+  assert.equal(agSrc.includes('H:\\\\Works\\\\dsh-remote'), false, 'antigravity.js must not hardcode H:\\Works\\dsh-remote');
+  const clientSrc = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+  assert.equal(clientSrc.includes('H:\\\\Works\\\\'), false, 'antigravity-client.js must not hardcode personal paths');
+  assert.match(clientSrc, /customModelInput/);
+  assert.match(clientSrc, /openai-compat/);
+
+  // 2. Codex reasoning effort argument pass-through
+  const codexArgs = codexHeadless.buildCodexExecArgs({ model: 'gpt-5.4', effort: 'high', cwd: __dirname });
+  assert.ok(codexArgs.includes('-m') && codexArgs.includes('gpt-5.4'));
+  assert.ok(codexArgs.includes('model_reasoning_effort="high"'));
+
+  // 3. OpenAI-Compatible Direct API driver E2E + pluggable custom HarnessDriver E2E
+  let capturedAuth = '';
+  let capturedModel = '';
+  const server = http.createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }] }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+      capturedAuth = String(req.headers.authorization || '');
+      let raw = '';
+      req.on('data', (c) => { raw += c; });
+      req.on('end', () => {
+        const body = JSON.parse(raw || '{}');
+        capturedModel = body.model;
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: '你好，' } }] }) + '\n\n');
+        res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: '直连成功！' } }], usage: { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 } }) + '\n\n');
+        res.write('data: [DONE]\n\n');
+        res.end();
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const baseUrl = 'http://127.0.0.1:' + server.address().port + '/v1';
+  const tmp = makeTempDir('oai-plugin-');
+  const projDir = path.join(tmp, 'proj');
+  fs.mkdirSync(projDir, { recursive: true });
+  const cfgPath = path.join(tmp, 'config.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    antigravity: {
+      projects: [{ id: 'p', name: 'P', cwd: projDir }],
+      openai_providers: [{
+        id: 'ds',
+        name: 'DeepSeek Direct',
+        base_url: baseUrl,
+        api_key: 'sk-secret-do-not-leak',
+        default_model: 'deepseek-chat',
+      }],
+    },
+  }), 'utf8');
+
+  const pluginCalls = [];
+  const adapter = createAntigravityAdapter({
+    configFile: cfgPath,
+    cliDataDir: path.join(tmp, 'empty-cli'),
+    desktopDataDir: path.join(tmp, 'empty-desktop'),
+    disablePersistence: true,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    disableIdleInboxWatcher: true,
+    disableMemoryArchiveTimer: true,
+    disableReloadWatcher: true,
+    disableDshDiskScan: true,
+    disableExternalHarnessDiscovery: true,
+    customHarnessDrivers: [{
+      id: 'claude-code',
+      aliases: ['claude'],
+      label: 'Claude Code CLI',
+      shortLabel: 'Claude',
+      icon: '🟣',
+      probe: async () => ({ available: true, mode: 'plugin-cli', detail: 'Claude Code 插件就绪', defaultModel: 'claude-sonnet' }),
+      listModels: async () => ({ engine: 'claude-code', models: [{ id: 'claude-sonnet', label: 'Claude Sonnet' }], defaultModel: 'claude-sonnet' }),
+      startTurn: ({ prompt, model, onAgEvent }) => {
+        pluginCalls.push({ prompt, model });
+        const handle = new EventEmitter();
+        handle.kill = () => true;
+        setImmediate(() => {
+          onAgEvent({ event: 'init', conversation_id: 'cc_1', init: { model: model || 'claude-sonnet' } });
+          onAgEvent({ event: 'step_update', step_update: { step_index: 1, step_type: 'agent_response', state: 'ACTIVE', text_delta: '来自插件驱动的回复' } });
+          onAgEvent({ event: 'result', result: { conversation_id: 'cc_1', status: 'SUCCESS', response: '来自插件驱动的回复' } });
+          handle.emit('close', 0);
+        });
+        return handle;
+      },
+    }],
+  });
+
+  try {
+    // Verify /ag/api/harnesses lists openai-compat + custom plugin AND never leaks api_key
+    const hRes = await callApi(adapter, 'GET', '/ag/api/harnesses?refresh=1');
+    assert.equal(hRes.status, 200);
+    const hJson = hRes.json();
+    assert.equal(JSON.stringify(hJson).includes('sk-secret-do-not-leak'), false, 'api_key must never leak in /ag/api/harnesses');
+    assert.ok(hJson.harnesses.some((h) => h.id === 'openai-compat' && h.available === true));
+    assert.ok(hJson.harnesses.some((h) => h.id === 'claude-code' && h.available === true));
+
+    // Verify dynamic /v1/models discovery
+    const mRes = await callApi(adapter, 'GET', '/ag/api/models?engine=openai-compat&refresh=1');
+    assert.equal(mRes.status, 200);
+    const mJson = mRes.json();
+    assert.ok(mJson.models.some((m) => m.id === 'ds::deepseek-reasoner'));
+
+    // Run real SSE turn with arbitrary custom model ID on openai-compat
+    const created = await callApi(adapter, 'POST', '/ag/api/sessions', {
+      projectId: 'p',
+      engine: 'openai-compat',
+      model: 'ds::custom-model-v9',
+    });
+    assert.equal(created.status, 201);
+    const sid = created.json().session.id;
+    const sent = await callApi(adapter, 'POST', '/ag/api/sessions/' + sid + '/message', { content: '测试直连' });
+    assert.equal(sent.status, 200);
+    await new Promise((r) => setTimeout(r, 120));
+    const after = await callApi(adapter, 'GET', '/ag/api/sessions/' + sid);
+    const msgs = after.json().session.messages;
+    const lastAssist = msgs.filter((m) => m.role === 'assistant').pop();
+    assert.equal(lastAssist.status, 'SUCCESS');
+    assert.equal(lastAssist.text, '你好，直连成功！');
+    assert.equal(lastAssist.usage && lastAssist.usage.total_tokens, 20);
+    assert.equal(capturedAuth, 'Bearer sk-secret-do-not-leak');
+    assert.equal(capturedModel, 'custom-model-v9');
+
+    // Switch same session mid-flight to custom registered plugin driver 'claude-code'
+    const sw = await callApi(adapter, 'POST', '/ag/api/sessions/' + sid + '/harness', { engine: 'claude' });
+    assert.equal(sw.status, 200);
+    assert.equal(sw.json().session.engine, 'claude-code');
+    await callApi(adapter, 'POST', '/ag/api/sessions/' + sid + '/message', { content: '插件接力测试' });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(pluginCalls.length, 1);
+    assert.match(pluginCalls[0].prompt, /跨引擎接力上下文/);
+    const afterPlugin = await callApi(adapter, 'GET', '/ag/api/sessions/' + sid);
+    const pluginAssist = afterPlugin.json().session.messages.filter((m) => m.role === 'assistant').pop();
+    assert.equal(pluginAssist.text, '来自插件驱动的回复');
+  } finally {
+    adapter.shutdown();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
