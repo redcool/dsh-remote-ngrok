@@ -21,6 +21,7 @@ const DEFAULT_MAX_RETRIES_PER_TICKET = 4; // 首轮 + 最多 3 次渐进退避�
 const DEFAULT_MAX_TOTAL_DISPATCHES = 10;
 const DEFAULT_MAX_CONCURRENCY = 2;
 const DEFAULT_MAX_CONSECUTIVE_FAILURES = 4;
+const DEFAULT_MAX_SAME_PENDING_RECEIPT_REVIEWS = 2;
 const MAX_PENDING_RUNS = 10;
 const DEFAULT_QUEUE_DRAIN_DELAY_MS = 50;
 
@@ -33,6 +34,36 @@ const ACCEPTANCE_MARKER_RE = /(?:验收|提请验收|复测|汇总汇报|阶段�
 
 function escapeRegExp(s) {
   return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isAckedOrDoneReceipt(t) {
+  if (!t) return true;
+  if (t.status !== 'PENDING') return true;
+  const pmSt = String(t.pm_status || '').trim().replace(/^[`'"\s]+/, '');
+  if (pmSt && /^\[?\s*(?:DONE|ACKED|CLOSED|APPROVED|REJECTED)\b/i.test(pmSt)) return true;
+  return false;
+}
+
+function receiptMatchesScopedId(receipt, scopedId) {
+  const sid = String(scopedId || '').trim();
+  if (!sid || !receipt) return false;
+  if (receipt.id === sid) return true;
+  const hay = [receipt.id, receipt.title, receipt.detail, receipt.ref, receipt.reply].join(' ');
+  if (hay.includes(sid)) return true;
+  const stem = sid.replace(/^T-/i, '');
+  if (stem && stem !== sid) {
+    const stemRe = new RegExp('(?:^|[^A-Za-z0-9])R-' + escapeRegExp(stem) + '(?:$|[^A-Za-z0-9])', 'i');
+    if (stemRe.test(String(receipt.id || ''))) return true;
+  }
+  return false;
+}
+
+function buildPendingReceiptSignature(tickets) {
+  return (tickets || [])
+    .map((t) => String((t && t.id) || '').trim())
+    .filter(Boolean)
+    .sort()
+    .join(',');
 }
 
 function formatDateYmd(ms) {
@@ -275,6 +306,16 @@ function createAutoDriver(deps) {
   let lastReviewHint = '';
   let lastDispatchKind = '';
   let dispatchedWorkerRoles = new Set();
+  const maxSamePendingReceiptReviews = clampInt(
+    deps.maxSamePendingReceiptReviews,
+    DEFAULT_MAX_SAME_PENDING_RECEIPT_REVIEWS,
+    1,
+    5
+  );
+  let pendingReceiptReviewCounts = new Map();
+  let deferredWorkerTickets = new Map();
+  let deferredWorkerRoles = new Set();
+  let deferredDoneReviewed = false;
   const retryDelaysMs = Array.isArray(deps.retryDelaysMs) && deps.retryDelaysMs.length
     ? deps.retryDelaysMs
     : retryPolicy.DEFAULT_RETRY_DELAYS_MS;
@@ -528,6 +569,14 @@ function createAutoDriver(deps) {
       summary = event === 'QUEUE_CLEARED'
         ? ('已清空槽位队列（移除 ' + (f.removedCount || 0) + ' 条）')
         : ('已取消排队项 ' + (f.queueId || '') + '（剩余 ' + (f.pendingCount || 0) + ' 条）');
+    } else if (event === 'PENDING_RECEIPT_GATE_WAKE' || event === 'DEFERRED_WORKER_DONE_WAKE') {
+      action = '验收';
+      const ids = Array.isArray(f.receiptIds) ? f.receiptIds.join(',') : (Array.isArray(f.ticketIds) ? f.ticketIds.join(',') : '');
+      summary = '待审回执门禁拦截假结项，唤醒 ' + (f.role || state.reviewRoleId || 'PM_Ops') + (ids ? (' 验收 ' + ids) : '');
+    } else if (event === 'PENDING_RECEIPT_GUARD_STOP') {
+      action = '暂停';
+      const ids = Array.isArray(f.receiptIds) ? f.receiptIds.join(',') : '';
+      summary = '同批待审回执复核达上限（' + (f.reviewCount || 0) + '/' + (f.maxReviews || DEFAULT_MAX_SAME_PENDING_RECEIPT_REVIEWS) + '）防死循环停机' + (ids ? ('：' + ids) : '');
     } else {
       return;
     }
@@ -665,6 +714,10 @@ function createAutoDriver(deps) {
     state.humanNotice = notice || reason || '';
     needsPmReview = false;
     lastReviewHint = '';
+    pendingReceiptReviewCounts = new Map();
+    deferredWorkerTickets = new Map();
+    deferredWorkerRoles = new Set();
+    deferredDoneReviewed = false;
     for (const k of Object.keys(busyWaitMeta)) delete busyWaitMeta[k];
     persistState();
     appendAudit('STOP', { status: newStatus, reason: state.stopReason });
@@ -873,6 +926,7 @@ function createAutoDriver(deps) {
 
   function isMissionRelevantPmTicket(t) {
     if (!t || (t.status !== 'PENDING' && t.status !== 'DISPATCHED')) return false;
+    if (t.status === 'PENDING' && isAckedOrDoneReceipt(t)) return false;
     const reviewer = getActiveReviewRoleId();
     const isReviewerInbox = (t.to === reviewer || t.inboxRole === reviewer);
     const isTopPmInbox = (t.to === FALLBACK_REVIEW_ROLE || t.inboxRole === FALLBACK_REVIEW_ROLE);
@@ -885,22 +939,17 @@ function createAutoDriver(deps) {
 
     // 当主验收角色为 PM_Ops 时，inbox-PM.md 中仅认领带验收标记或来自本轮已派工人的工单，避免打扰顶层规划草案
     if (!isReviewerInbox && isTopPmInbox) {
-      const fromDispatched = Boolean(t.from && dispatchedWorkerRoles.has(t.from));
+      const fromDispatched = Boolean(t.from && (dispatchedWorkerRoles.has(t.from) || deferredWorkerRoles.has(t.from)));
       const hasAcceptanceMarker = ACCEPTANCE_MARKER_RE.test((t.title || '') + ' ' + (t.detail || ''));
-      const hitsScopedId = scopedIds.length > 0 && (
-        scopedIds.includes(t.id) ||
-        scopedIds.some((id) => ((t.title || '') + ' ' + (t.detail || '') + ' ' + (t.ref || '')).includes(id))
-      );
+      const hitsScopedId = scopedIds.length > 0 && scopedIds.some((id) => receiptMatchesScopedId(t, id));
       if (!fromDispatched && !hasAcceptanceMarker && !hitsScopedId) return false;
     }
 
-    // 只要是本轮我们派过活的角色发来的验收单，一定相关
-    if (t.from && dispatchedWorkerRoles.has(t.from)) return true;
+    // 只要是本轮我们派过活或礼让等待过的角色发来的验收单，一定相关
+    if (t.from && (dispatchedWorkerRoles.has(t.from) || deferredWorkerRoles.has(t.from))) return true;
 
     if (scopedIds.length > 0) {
-      if (scopedIds.includes(t.id)) return true;
-      const hay = (t.title || '') + ' ' + (t.detail || '') + ' ' + (t.ref || '');
-      if (scopedIds.some((id) => hay.includes(id))) return true;
+      if (scopedIds.some((id) => receiptMatchesScopedId(t, id))) return true;
       return false;
     }
     if (scopedRoles.length > 0 && t.from && !scopedRoles.includes(t.from)) {
@@ -909,6 +958,32 @@ function createAutoDriver(deps) {
     if (priFilter === 'P0_ONLY' && t.priority !== 'P0') return false;
     if (priFilter === 'P0_P1' && t.priority !== 'P0' && t.priority !== 'P1') return false;
     return true;
+  }
+
+  // 待审 [PENDING] 回执门禁扫描：自动收口 GOAL_SATISFIED 前必检 inbox-<reviewRoleId>.md（及 receipts/*.md），
+  // 捕获与当前 scope 关联或任意未标记 DONE/ACKED 的待验收 R-* 回执，彻底杜绝 0/0 空派单假结项与误出队。
+  function collectUnreviewedPendingReceipts(allTickets, reviewer) {
+    const rev = String(reviewer || '').trim();
+    if (!rev) return [];
+    const sc = state.scope || {};
+    const scopedIds = Array.isArray(sc.ticketIds) ? sc.ticketIds : [];
+    const candidates = [];
+    for (const t of (allTickets || [])) {
+      if (!t || isAckedOrDoneReceipt(t)) continue;
+      const inReviewerInbox = (t.to === rev || t.inboxRole === rev);
+      if (!inReviewerInbox) continue;
+      const isReceiptId = /^R-/i.test(String(t.id || '').trim());
+      const matchesScoped = scopedIds.length > 0 && scopedIds.some((id) => receiptMatchesScopedId(t, id));
+      const fromTrackedWorker = Boolean(
+        t.from && (dispatchedWorkerRoles.has(t.from) || deferredWorkerRoles.has(t.from))
+      );
+      const hasAcceptMarker = ACCEPTANCE_MARKER_RE.test((t.title || '') + ' ' + (t.detail || ''));
+      if (matchesScoped || isReceiptId || t.isReceiptFile || fromTrackedWorker || hasAcceptMarker) {
+        candidates.push({ ticket: t, rank: matchesScoped ? 0 : (fromTrackedWorker ? 1 : 2) });
+      }
+    }
+    candidates.sort((a, b) => a.rank - b.rank || String(a.ticket.id).localeCompare(String(b.ticket.id)));
+    return candidates.map((c) => c.ticket);
   }
 
   function extractSessionFailureDetail(sess) {
@@ -1273,11 +1348,15 @@ function createAutoDriver(deps) {
         return ticketMatchesScope(t, state.scope);
       });
 
-      // 6. 【反转高优闭环】只要有工人刚完工（needsPmReview）或验收收件箱存在当前 Mission 相关待验收单，
+      // 6. 【反转高优闭环】只要有工人刚完工（needsPmReview）或验收收件箱存在尚未复核的新待验收单，
       //    在无活跃子任务时立刻优先回唤 reviewRoleId（默认 PM_Ops）验收，不打扰顶层 PM！
+      //    若同一批 pendingPm 已复核过 >=1 轮且无新完工信号，则先让位给步骤 7 派发新增工人单，收口阶段再由步骤 11A 护栏兜底。
+      const pendingPmSig = buildPendingReceiptSignature(pendingPm);
+      const pendingPmReviewedCount = pendingPmSig ? (pendingReceiptReviewCounts.get(pendingPmSig) || 0) : 0;
+      const shouldPreemptForPm = needsPmReview || (pendingPm.length > 0 && pendingPmReviewedCount === 0);
       if (
         state.activeDispatches.length === 0 &&
-        (needsPmReview || pendingPm.length > 0) &&
+        shouldPreemptForPm &&
         state.counters.totalDispatches < state.limits.maxTotalDispatches
       ) {
         const hint = lastReviewHint || ('发现 ' + pendingPm.length + ' 条与本轮目标相关的 ' + reviewer + ' 待验收工单');
@@ -1288,6 +1367,10 @@ function createAutoDriver(deps) {
             'pm_review',
             pendingPm[0] ? pendingPm[0].id : ''
           );
+          if (pendingPmSig) {
+            pendingReceiptReviewCounts.set(pendingPmSig, pendingPmReviewedCount + 1);
+          }
+          deferredDoneReviewed = true;
           needsPmReview = false;
           lastReviewHint = '';
         } catch (e) {
@@ -1346,6 +1429,10 @@ function createAutoDriver(deps) {
           const res = handleDispatchException(e, roleId, picked.id);
           if (res.busy) {
             deferredBusyWorkers++;
+            if (picked && picked.id && !deferredWorkerTickets.has(picked.id)) {
+              deferredWorkerTickets.set(picked.id, { roleId, ticketId: picked.id, firstDeferredAt: now });
+            }
+            if (roleId) deferredWorkerRoles.add(roleId);
             continue;
           }
           if (state.counters.consecutiveFailures >= state.limits.maxConsecutiveFailures) {
@@ -1410,7 +1497,96 @@ function createAutoDriver(deps) {
         return state;
       }
 
-      // 11. 作用域内已无可执行工单：若已做过末轮验收且未追加新工单，或本来为空队列，优雅停机
+      // 11A. 【待审 [PENDING] 回执门禁】准备自动收口 GOAL_SATISFIED 前，必须扫描 inbox-<reviewRoleId>.md：
+      //      若存在未标记 DONE/ACKED 的待审 [PENDING] 回执，严禁 0/0 假结项与误出队 pendingRuns，立即唤醒 reviewRoleId 验收；
+      //      同时强制执行同批回执 ID 集合复核上限防死循环护栏。
+      const unreviewedReceipts = collectUnreviewedPendingReceipts(allTickets, reviewer);
+      if (unreviewedReceipts.length > 0) {
+        const sig = buildPendingReceiptSignature(unreviewedReceipts);
+        const priorCount = pendingReceiptReviewCounts.get(sig) || 0;
+        if (priorCount >= maxSamePendingReceiptReviews) {
+          appendAudit('PENDING_RECEIPT_GUARD_STOP', {
+            role: reviewer,
+            receiptIds: unreviewedReceipts.map((t) => t.id),
+            reviewCount: priorCount,
+            maxReviews: maxSamePendingReceiptReviews,
+          });
+          transitionStop(
+            'PAUSED_WAITING_HUMAN',
+            '验收角色 ' + reviewer + ' 已连续 ' + priorCount + ' 轮复核同一批待审 [PENDING] 回执（' + sig + '）仍未清空或发出 STOP[' + state.runId + '] 信号，触发防死循环护栏安全停机',
+            '🟡 防死循环护栏触发：' + reviewer + ' 收件箱仍有未清空待审回执 ' + sig + '（已唤醒 ' + priorCount + ' 次），已安全停机并暂停队列待人工核查。'
+          );
+          return state;
+        }
+        if (state.counters.totalDispatches < state.limits.maxTotalDispatches) {
+          const idsText = unreviewedReceipts.map((t) => t.id).join(', ');
+          const isRepeat = priorCount > 0;
+          const hint = isRepeat
+            ? ('检测到 ' + reviewer + ' 收件箱仍存在未清空待审 [PENDING] 回执（' + idsText + '，第 ' + (priorCount + 1) + '/' + maxSamePendingReceiptReviews + ' 次复核）；请务必验收并将回执置为 [DONE]/[ACKED]，再通过 STOP[' + state.runId + '] 或 add 决定续跑或收官')
+            : ('作用域内已无待派 [DISPATCHED] 工单，但检测到 ' + reviewer + ' 收件箱存在前序会话遗留/已完工待审 [PENDING] 回执（' + idsText + '），严禁跳过验收或误出队下一波；请立即验收并通过 STOP[' + state.runId + '] 或 add 决定续跑或收官');
+          try {
+            dispatchNow(
+              reviewer,
+              buildPmReviewPrompt(unreviewedReceipts, [], hint),
+              'pm_review',
+              unreviewedReceipts[0].id
+            );
+            pendingReceiptReviewCounts.set(sig, priorCount + 1);
+            deferredDoneReviewed = true;
+            appendAudit('PENDING_RECEIPT_GATE_WAKE', {
+              role: reviewer,
+              receiptIds: unreviewedReceipts.map((t) => t.id),
+              reviewCount: priorCount + 1,
+              maxReviews: maxSamePendingReceiptReviews,
+            });
+          } catch (e) {
+            handleDispatchException(e, reviewer, unreviewedReceipts[0].id);
+          }
+          return state;
+        }
+      }
+
+      // 11B. 【前序忙碌工人完工交接门禁】若本轮此前因目标角色忙碌礼让过作用域工单（DISPATCH_DEFERRED），
+      //      且该工单现已由前序会话转为 [DONE]（即便回执正处于秒级写盘窗口尚未落盘），同样严禁 0/0 直接假结项！
+      const doneDeferredTickets = [];
+      if (deferredWorkerTickets.size > 0 && !deferredDoneReviewed) {
+        const byId = new Map();
+        for (const t of allTickets) byId.set(t.id, t);
+        for (const [tid, meta] of deferredWorkerTickets.entries()) {
+          const cur = byId.get(tid);
+          if (cur && cur.status === 'DONE') {
+            doneDeferredTickets.push({ ticket: cur, roleId: meta.roleId });
+          }
+        }
+      }
+      if (
+        doneDeferredTickets.length > 0 &&
+        lastDispatchKind !== 'pm_review' &&
+        lastDispatchKind !== 'pm_final' &&
+        lastDispatchKind !== 'pm_init' &&
+        state.counters.totalDispatches < state.limits.maxTotalDispatches
+      ) {
+        const idsText = doneDeferredTickets.map((x) => x.ticket.id + '(' + x.roleId + ')').join(', ');
+        const hint = '前序忙碌会话执行的作用域工单 ' + idsText + ' 已转为 [DONE]（本轮此前因角色忙碌礼让，totalDispatches=' + state.counters.totalDispatches + '），严禁 0/0 直接结项；请立即核查产出与收件箱待审回执，并通过 STOP[' + state.runId + '] 或 add 决定续跑或收官';
+        try {
+          dispatchNow(
+            reviewer,
+            buildPmReviewPrompt([], [], hint),
+            'pm_review',
+            doneDeferredTickets[0].ticket.id
+          );
+          deferredDoneReviewed = true;
+          appendAudit('DEFERRED_WORKER_DONE_WAKE', {
+            role: reviewer,
+            ticketIds: doneDeferredTickets.map((x) => x.ticket.id),
+          });
+        } catch (e) {
+          handleDispatchException(e, reviewer, doneDeferredTickets[0].ticket.id);
+        }
+        return state;
+      }
+
+      // 11C. 作用域内已无可执行工单且无待审回执：若已做过末轮验收且未追加新工单，或本来为空队列，优雅停机
       if (
         state.counters.totalDispatches > 0 &&
         lastDispatchKind !== 'pm_review' &&
@@ -1497,6 +1673,10 @@ function createAutoDriver(deps) {
     };
     needsPmReview = false;
     lastReviewHint = '';
+    pendingReceiptReviewCounts = new Map();
+    deferredWorkerTickets = new Map();
+    deferredWorkerRoles = new Set();
+    deferredDoneReviewed = false;
     for (const k of Object.keys(busyWaitMeta)) delete busyWaitMeta[k];
     lastDispatchKind = '';
     pendingFatalStop = null;
@@ -1817,4 +1997,8 @@ module.exports = {
   formatDateYmd,
   TERMINAL_STATES,
   MAX_PENDING_RUNS,
+  DEFAULT_MAX_SAME_PENDING_RECEIPT_REVIEWS,
+  isAckedOrDoneReceipt,
+  receiptMatchesScopedId,
+  buildPendingReceiptSignature,
 };
