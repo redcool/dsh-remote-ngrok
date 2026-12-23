@@ -1064,7 +1064,10 @@ test('pendingQueue: enqueue while running, edit-lock anti-race, auto-drain on DO
     assert.ok(!html.includes('id="btnInterruptSend"'), '不应再保留外置插话按钮');
     assert.ok(html.includes('id="btnStopTurn"') && html.includes('id="pendingQueueBar"'));
     assert.ok(html.includes('id="btnFileBack"') && html.includes('back-btn') && html.includes('id="btnFileShowTree"'));
-    const clientSrc = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+    const clientSrc = [
+      fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8'),
+      ...fs.readdirSync(path.join(__dirname, 'web', 'client')).filter((f) => f.endsWith('.js')).sort().map((f) => fs.readFileSync(path.join(__dirname, 'web', 'client', f), 'utf8')),
+    ].join('\n');
     assert.ok(clientSrc.includes('pushOverlayHistory') && clientSrc.includes('popOverlayHistory') && clientSrc.includes('id="btnLbBack"'));
     assert.ok(clientSrc.includes('fed-dsh-pill') && clientSrc.includes('fed-codex-pill'));
     const srvJs = fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8');

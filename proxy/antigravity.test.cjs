@@ -4000,10 +4000,15 @@ test('未读绿点持久化水位：ag_read_state.json 跨重启留存、POST /a
 });
 
 test('消息底栏快捷操作（复制/折叠）与工单默认单行折叠逻辑：前端 ES5 与样式完整存在', () => {
-  const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+  const clientFiles = [
+    path.join(__dirname, 'web', 'antigravity-client.js'),
+    ...fs.readdirSync(path.join(__dirname, 'web', 'client')).filter((f) => f.endsWith('.js')).sort().map((f) => path.join(__dirname, 'web', 'client', f)),
+  ];
+  const clientParts = clientFiles.map((fp) => fs.readFileSync(fp, 'utf8'));
+  const clientJs = clientParts.join('\n');
   const cssText = fs.readFileSync(path.join(__dirname, 'web', 'antigravity.css'), 'utf8');
-  // 严格 ES5 可解析
-  new Function(clientJs);
+  // 严格 ES5 可解析（覆盖拆解后的全部前端子模块）
+  for (const part of clientParts) new Function(part);
   assert.ok(clientJs.includes('function extractTicketSummaryLine('));
   assert.ok(clientJs.includes('function analyzeMessageFoldMeta('));
   assert.ok(clientJs.includes('function setMessageFolded('));

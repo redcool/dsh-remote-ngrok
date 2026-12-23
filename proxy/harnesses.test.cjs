@@ -316,8 +316,16 @@ test('Web AG Multi-Harness UI gates: HTML < 350 lines and client ES5-clean', () 
   assert.match(clientJs, /切换 DSH 模型/);
   assert.match(clientJs, /syncFilesPanelOnSessionChange/);
   assert.match(clientJs, /loadedWorkspaceKey/);
-  // Strict ES5 check: no const/let/arrow declarations in client JS
+  // Strict ES5 check: no const/let/arrow declarations in client JS or modular subfiles
   assert.equal(/^\s*(?:const|let)\s+/m.test(clientJs), false, 'antigravity-client.js must remain strict ES5');
+  const clientModDir = path.join(__dirname, 'web', 'client');
+  for (const modFile of fs.readdirSync(clientModDir).filter((f) => f.endsWith('.js'))) {
+    const modSrc = fs.readFileSync(path.join(clientModDir, modFile), 'utf8');
+    assert.equal(/^\s*(?:const|let)\s+/m.test(modSrc), false, modFile + ' must remain strict ES5');
+    assert.equal(/=>/.test(modSrc), false, modFile + ' must not contain arrow functions');
+    new Function(modSrc);
+    assert.ok(html.includes('/ag/assets/client/' + modFile), 'antigravity.html must load ' + modFile);
+  }
 
   const hubHtml = fs.readFileSync(path.join(__dirname, 'templates', 'hub.html'), 'utf8');
   assert.match(hubHtml, /id="adTargetModel"/);
