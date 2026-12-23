@@ -6,6 +6,7 @@
     var showToast = deps.showToast;
     var escHtml = deps.escHtml;
     var copyText = deps.copyText;
+    var getActiveEngine = typeof deps.getActiveEngine === 'function' ? deps.getActiveEngine : function() { return 'agy'; };
 
   // ===== 左下角 Gemini 账号信息、实时额度与无浏览器 OAuth 登录（v0.0.6.4 · 决策 #51 · ES5） =====
   var elAcctCardBtn = document.getElementById('acctCardBtn');
@@ -95,7 +96,84 @@
   function renderAccountSidebarCard() {
     if (!elAcctCardBtn) return;
     var d = accountState.data;
+    var activeEng = String(getActiveEngine() || 'agy').toLowerCase();
     elAcctCardBtn.classList.remove('warn', 'danger');
+
+    var RING_CIRCUMFERENCE = 91.11;
+    function updateQuotaRing(ringEl, valEl, pct, lvl) {
+      var num = (pct !== null && pct !== undefined && !isNaN(Number(pct))) ? Math.max(0, Math.min(100, Number(pct))) : null;
+      if (ringEl) {
+        var offset = num !== null ? (RING_CIRCUMFERENCE * (1 - num / 100)) : RING_CIRCUMFERENCE;
+        ringEl.style.strokeDashoffset = offset.toFixed(2);
+        ringEl.setAttribute('class', 'acct-ring-fg' + (lvl ? (' ' + lvl) : ''));
+      }
+      if (valEl) {
+        valEl.textContent = num !== null ? (num + '%') : '--%';
+        valEl.className = 'acct-ring-val' + (lvl ? (' ' + lvl) : '');
+      }
+    }
+
+    // 仅 agy（Gemini 订阅）与 codex（ChatGPT/Codex 订阅）显示订阅额度圆环；
+    // DeepSeek (dsh) 及直连按量 API 不显示额度圆环（Token 与缓存信息已在会话消息内展示）。
+    if (activeEng !== 'agy' && activeEng !== 'codex') {
+      var metaMap = {
+        'dsh': { icon: '🌊', name: 'DeepSeek (DSH)', sub: '无订阅额度 · 点看 AGY/Codex', short: 'DSH' },
+        'openai-compat': { icon: '🌐', name: 'OpenAI API', sub: '按量直连 · 点看 AGY/Codex', short: 'API' },
+        'openai-responses': { icon: '🧩', name: 'Responses API', sub: '按量直连 · 点看 AGY/Codex', short: 'RSP' },
+        'anthropic': { icon: '🧠', name: 'Claude API', sub: '按量直连 · 点看 AGY/Codex', short: 'CLD' }
+      };
+      var meta = metaMap[activeEng] || { icon: '🔌', name: activeEng.toUpperCase(), sub: '无订阅额度 · 点看 AGY/Codex', short: 'API' };
+      if (elAcctAvatar) { elAcctAvatar.textContent = meta.icon; elAcctAvatar.className = 'acct-avatar'; }
+      if (elAcctName) elAcctName.textContent = meta.name;
+      if (elAcctSub) elAcctSub.textContent = meta.sub;
+      if (elAcctMiniBars) elAcctMiniBars.style.display = 'none';
+      if (elAcctCollapsedPct) { elAcctCollapsedPct.textContent = meta.short; elAcctCollapsedPct.className = 'acct-collapsed-pct muted'; }
+      return;
+    }
+
+    if (activeEng === 'codex') {
+      var cx = d && d.codex ? d.codex : null;
+      if (elAcctAvatar) {
+        elAcctAvatar.textContent = '⚡';
+        elAcctAvatar.className = (cx && cx.signedIn) ? 'acct-avatar' : 'acct-avatar signed-out';
+      }
+      if (!cx) {
+        if (elAcctName) elAcctName.textContent = accountState.loading ? '读取 Codex 额度...' : 'Codex 订阅';
+        if (elAcctSub) elAcctSub.textContent = '点击查看 AGY / Codex 额度';
+        if (elAcctMiniBars) elAcctMiniBars.style.display = 'none';
+        if (elAcctCollapsedPct) { elAcctCollapsedPct.textContent = 'C --%'; elAcctCollapsedPct.className = 'acct-collapsed-pct muted'; }
+        return;
+      }
+      var planLabel = cx.planType ? ('Codex · ' + cx.planType.charAt(0).toUpperCase() + cx.planType.slice(1)) : 'Codex 订阅';
+      if (elAcctName) elAcctName.textContent = planLabel;
+      if (!cx.usageAvailable) {
+        if (elAcctSub) elAcctSub.textContent = cx.model ? (cx.model + ' · 尚无本地快照') : (cx.note || '尚无本地额度快照');
+        if (elAcctMiniBars) elAcctMiniBars.style.display = 'none';
+        if (elAcctCollapsedPct) { elAcctCollapsedPct.textContent = 'CDX'; elAcctCollapsedPct.className = 'acct-collapsed-pct muted'; }
+        return;
+      }
+      if (elAcctMiniBars) elAcctMiniBars.style.display = 'flex';
+      var cp5 = cx.fiveHour && cx.fiveHour.percent !== null && cx.fiveHour.percent !== undefined ? cx.fiveHour.percent : null;
+      var cpw = cx.weekly && cx.weekly.percent !== null && cx.weekly.percent !== undefined ? cx.weekly.percent : null;
+      var clvl5 = getQuotaLevelClass(cp5);
+      var clvlw = getQuotaLevelClass(cpw);
+      var cWorst = (clvl5 === 'danger' || clvlw === 'danger') ? 'danger' : ((clvl5 === 'warn' || clvlw === 'warn') ? 'warn' : '');
+      if (cWorst) elAcctCardBtn.classList.add(cWorst);
+      if (elAcctSub) {
+        if (cWorst === 'danger') elAcctSub.textContent = '⚠ Codex 额度告急';
+        else if (cWorst === 'warn') elAcctSub.textContent = '⚠ Codex 额度偏低';
+        else elAcctSub.textContent = cx.model || cx.limitName || 'ChatGPT OAuth';
+      }
+      updateQuotaRing(elAcctBar5h, elAcctPct5h, cp5, clvl5);
+      updateQuotaRing(elAcctBarWk, elAcctPctWk, cpw, clvlw);
+      if (elAcctCollapsedPct) {
+        var cMin = (cp5 !== null && cpw !== null) ? Math.min(cp5, cpw) : (cp5 !== null ? cp5 : cpw);
+        elAcctCollapsedPct.textContent = cMin !== null ? ('C ' + cMin + '%') : 'C --%';
+        elAcctCollapsedPct.className = 'acct-collapsed-pct' + (cWorst ? (' ' + cWorst) : (cMin === null ? ' muted' : ''));
+      }
+      return;
+    }
+
     if (!d) {
       if (elAcctAvatar) { elAcctAvatar.textContent = 'G'; elAcctAvatar.className = 'acct-avatar'; }
       if (accountState.networkError) {
@@ -150,19 +228,6 @@
       }
     }
 
-    var RING_CIRCUMFERENCE = 91.11;
-    function updateQuotaRing(ringEl, valEl, pct, lvl) {
-      var num = (pct !== null && pct !== undefined && !isNaN(Number(pct))) ? Math.max(0, Math.min(100, Number(pct))) : null;
-      if (ringEl) {
-        var offset = num !== null ? (RING_CIRCUMFERENCE * (1 - num / 100)) : RING_CIRCUMFERENCE;
-        ringEl.style.strokeDashoffset = offset.toFixed(2);
-        ringEl.setAttribute('class', 'acct-ring-fg' + (lvl ? (' ' + lvl) : ''));
-      }
-      if (valEl) {
-        valEl.textContent = num !== null ? (num + '%') : '--%';
-        valEl.className = 'acct-ring-val' + (lvl ? (' ' + lvl) : '');
-      }
-    }
     updateQuotaRing(elAcctBar5h, elAcctPct5h, p5, lvl5);
     updateQuotaRing(elAcctBarWk, elAcctPctWk, pw, lvlw);
     if (deps.onQuotaUpdated) deps.onQuotaUpdated();
@@ -204,44 +269,69 @@
       elBtnAskLogout.style.display = signedIn ? '' : 'none';
     }
 
-    if (!signedIn) {
-      elAcctQuotaGroups.innerHTML = '<div class="acct-quota-group"><div class="acct-quota-group-desc">当前未登录 agy 账号，登录后将自动显示 Gemini 与 Claude/GPT 全分组实时剩余额度与重置倒计时。</div></div>';
-      return;
-    }
-
-    var groups = Array.isArray(d.groups) ? d.groups : [];
-    if (groups.length === 0) {
-      elAcctQuotaGroups.innerHTML = '<div class="acct-quota-group"><div class="acct-quota-group-desc">' + escHtml(d.usageError || '暂未获取到模型额度分组，请点击右上角「刷新」重试。') + '</div></div>';
-      return;
-    }
-
     var html = [];
-    for (var i = 0; i < groups.length; i++) {
-      var grp = groups[i];
-      html.push('<div class="acct-quota-group">');
-      html.push('<div class="acct-quota-group-head"><span class="acct-quota-group-title">' + escHtml(grp.name) + '</span></div>');
-      if (grp.description) {
-        html.push('<div class="acct-quota-group-desc">' + escHtml(grp.description) + '</div>');
+    if (!signedIn) {
+      html.push('<div class="acct-quota-group"><div class="acct-quota-group-desc">当前未登录 agy 账号，登录后将自动显示 Gemini 与 Claude/GPT 全分组实时剩余额度与重置倒计时。</div></div>');
+    } else if (groups.length === 0) {
+      html.push('<div class="acct-quota-group"><div class="acct-quota-group-desc">' + escHtml(d.usageError || '暂未获取到模型额度分组，请点击右上角「刷新」重试。') + '</div></div>');
+    } else {
+      for (var i = 0; i < groups.length; i++) {
+        var grp = groups[i];
+        html.push('<div class="acct-quota-group">');
+        html.push('<div class="acct-quota-group-head"><span class="acct-quota-group-title">' + escHtml(grp.name) + '</span></div>');
+        if (grp.description) {
+          html.push('<div class="acct-quota-group-desc">' + escHtml(grp.description) + '</div>');
+        }
+        var buckets = Array.isArray(grp.buckets) ? grp.buckets : [];
+        for (var j = 0; j < buckets.length; j++) {
+          var b = buckets[j];
+          var pct = b.percent !== null && b.percent !== undefined ? b.percent : 0;
+          var lvl = getQuotaLevelClass(b.percent);
+          var label = b.window === '5h' ? '5 小时窗口剩余' : (b.window === 'weekly' ? '本周额度剩余' : (b.name || b.id));
+          html.push('<div class="acct-quota-row">');
+          html.push(
+            '<div class="acct-quota-row-top">' +
+              '<span class="acct-quota-row-name">' + escHtml(label) + '</span>' +
+              '<span class="acct-quota-row-pct' + (lvl ? (' ' + lvl) : '') + '">' + (b.percent !== null && b.percent !== undefined ? (pct + '%') : '--%') + '</span>' +
+            '</div>'
+          );
+          html.push('<div class="acct-bar-track acct-quota-bar-lg"><span class="acct-bar-fill' + (lvl ? (' ' + lvl) : '') + '" style="width:' + pct + '%"></span></div>');
+          html.push('<div class="acct-quota-reset">' + escHtml(formatResetCountdown(b.resetTime)) + '</div>');
+          html.push('</div>');
+        }
+        html.push('</div>');
       }
-      var buckets = Array.isArray(grp.buckets) ? grp.buckets : [];
-      for (var j = 0; j < buckets.length; j++) {
-        var b = buckets[j];
-        var pct = b.percent !== null && b.percent !== undefined ? b.percent : 0;
-        var lvl = getQuotaLevelClass(b.percent);
-        var label = b.window === '5h' ? '5 小时窗口剩余' : (b.window === 'weekly' ? '本周额度剩余' : (b.name || b.id));
+    }
+
+    // 附加 Codex 订阅额度分组（若本机检测到 Codex 订阅/本地快照）
+    var cx = d.codex;
+    if (cx && (cx.available || cx.usageAvailable)) {
+      html.push('<div class="acct-quota-group">');
+      var cxTitle = '⚡ OpenAI Codex' + (cx.planType ? ('（' + cx.planType.toUpperCase() + ' 订阅）') : ' 订阅');
+      html.push('<div class="acct-quota-group-head"><span class="acct-quota-group-title">' + escHtml(cxTitle) + '</span></div>');
+      var cxDesc = cx.note || (cx.model ? ('默认模型：' + cx.model) : '');
+      if (cxDesc) html.push('<div class="acct-quota-group-desc">' + escHtml(cxDesc) + '</div>');
+      var cxRows = [];
+      if (cx.fiveHour) cxRows.push({ label: '5 小时窗口剩余', item: cx.fiveHour });
+      if (cx.weekly) cxRows.push({ label: '本周额度剩余', item: cx.weekly });
+      for (var ci = 0; ci < cxRows.length; ci++) {
+        var cRow = cxRows[ci];
+        var cPct = cRow.item.percent !== null && cRow.item.percent !== undefined ? cRow.item.percent : 0;
+        var cLvl = getQuotaLevelClass(cRow.item.percent);
         html.push('<div class="acct-quota-row">');
         html.push(
           '<div class="acct-quota-row-top">' +
-            '<span class="acct-quota-row-name">' + escHtml(label) + '</span>' +
-            '<span class="acct-quota-row-pct' + (lvl ? (' ' + lvl) : '') + '">' + (b.percent !== null && b.percent !== undefined ? (pct + '%') : '--%') + '</span>' +
+            '<span class="acct-quota-row-name">' + escHtml(cRow.label) + '</span>' +
+            '<span class="acct-quota-row-pct' + (cLvl ? (' ' + cLvl) : '') + '">' + cPct + '%</span>' +
           '</div>'
         );
-        html.push('<div class="acct-bar-track acct-quota-bar-lg"><span class="acct-bar-fill' + (lvl ? (' ' + lvl) : '') + '" style="width:' + pct + '%"></span></div>');
-        html.push('<div class="acct-quota-reset">' + escHtml(formatResetCountdown(b.resetTime)) + '</div>');
+        html.push('<div class="acct-bar-track acct-quota-bar-lg"><span class="acct-bar-fill' + (cLvl ? (' ' + cLvl) : '') + '" style="width:' + cPct + '%"></span></div>');
+        html.push('<div class="acct-quota-reset">' + escHtml(cRow.item.resetExpired ? '已过重置时间（待下次 Codex 对话刷新）' : formatResetCountdown(cRow.item.resetTime)) + '</div>');
         html.push('</div>');
       }
       html.push('</div>');
     }
+
     elAcctQuotaGroups.innerHTML = html.join('');
   }
 

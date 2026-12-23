@@ -6,6 +6,8 @@ const bus = require('../bus');
 const autoDriverMod = require('../auto-driver');
 const memoryArchiveMod = require('../memory-archive');
 const winHiddenSpawn = require('../win-hidden-spawn');
+const codexHeadless = require('../codex-headless');
+const codexQuotaMod = require('../harnesses/codex-quota');
 const { readJsonBody, negotiateEncoding, sendCompressed, sendJson } = require('./http-utils');
 
 async function handleSystemRoutes(req, res, u, p, ctx) {
@@ -489,7 +491,9 @@ async function handleSystemRoutes(req, res, u, p, ctx) {
     res.__tag = 'ag-api';
     const forceRefresh = u.searchParams.get('refresh') === '1' || u.searchParams.get('refresh') === 'true';
     const accStatus = await agyAccount.getStatus({ refresh: forceRefresh });
-    sendJson(res, 200, accStatus);
+    const codexHome = codexHeadless.resolveCodexHome(opts);
+    const codexQuota = codexQuotaMod.readCodexQuotaStatus(codexHome);
+    sendJson(res, 200, Object.assign({}, accStatus, { codex: codexQuota }));
     return true;
   }
 

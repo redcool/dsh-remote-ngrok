@@ -440,6 +440,7 @@
       elSyncBanner.className = 'sync-banner';
       elBtnSyncDesktop.style.display = 'none';
       elBtnHandoff.style.display = 'none';
+      if (typeof renderAccountSidebarCard === 'function') renderAccountSidebarCard();
       return;
     }
     elHdrTitle.textContent = s.title || s.projectName || 'Antigravity';
@@ -447,6 +448,9 @@
     if (s.projectName) parts.push(s.projectName);
     if (s.engine === 'dsh') parts.push('🌊 DSH');
     else if (s.engine === 'codex') parts.push('⚡ Codex');
+    else if (s.engine === 'openai-compat') parts.push('🌐 API');
+    else if (s.engine === 'openai-responses') parts.push('🧩 Resp');
+    else if (s.engine === 'anthropic') parts.push('🧠 Claude');
     else parts.push('✦ AGY');
     if (s.status === 'running') parts.push('执行中...');
     else if (s.processActive) parts.push('常驻就绪');
@@ -470,6 +474,7 @@
     elSelMode.value = s.mode || 'bypass';
     if (typeof updateComposerMetaBar === 'function') updateComposerMetaBar();
     if (typeof renderDshApprovalBar === 'function') renderDshApprovalBar();
+    if (typeof renderAccountSidebarCard === 'function') renderAccountSidebarCard();
     elBtnSyncDesktop.style.display = s.hasDesktopOrigin ? 'inline-flex' : 'none';
     elBtnHandoff.style.display = s.syncFile ? 'inline-flex' : 'none';
     elSyncBanner.className = (s.hasDesktopOrigin && s.desktopNewer) ? 'sync-banner show' : 'sync-banner';
@@ -7710,16 +7715,25 @@
       if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); applySlashPreset(slashState.activeIdx); return; }
       if (e.key === 'Escape') { e.preventDefault(); closeSlashPalette(); return; }
     }
-    if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.isComposing && e.keyCode !== 229 && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229 && state.inputHistIdx >= 0) {
+      e.preventDefault();
+      state.inputHistIdx = -1;
+      applyInputHistoryValue(state.inputHistStash || '', false);
+      return;
+    }
+    if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.isComposing && e.keyCode !== 229 && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
       var hist = state.inputHistory || [];
       if (hist.length > 0) {
         var val = elInput.value || '';
         var selStart = typeof elInput.selectionStart === 'number' ? elInput.selectionStart : val.length;
         var selEnd = typeof elInput.selectionEnd === 'number' ? elInput.selectionEnd : val.length;
-        if (selStart === selEnd) {
+        var forceAlt = Boolean(e.altKey);
+        if (selStart === selEnd || forceAlt) {
           if (e.key === 'ArrowUp') {
-            var onFirstLine = val.slice(0, selStart).indexOf('\n') === -1;
-            if (onFirstLine) {
+            // 仅在输入框为空、已处于历史翻阅态且光标在首部、或显式按 Alt+↑ 时触发历史翻阅，绝不误吞用户正在编辑的新文字！
+            var canEnterHist = (state.inputHistIdx === -1) && (val === '' || forceAlt);
+            var canStepOlder = (state.inputHistIdx >= 0) && (forceAlt || selStart === 0);
+            if (canEnterHist || canStepOlder) {
               e.preventDefault();
               if (state.inputHistIdx === -1) {
                 state.inputHistStash = val;
@@ -7731,9 +7745,10 @@
               applyInputHistoryValue(upText, upText.indexOf('\n') >= 0);
               return;
             }
-          } else if (e.key === 'ArrowDown' && state.inputHistIdx >= 0) {
-            var onLastLine = val.slice(selEnd).indexOf('\n') === -1;
-            if (onLastLine) {
+          } else if (e.key === 'ArrowDown') {
+            var canStepNewer = (state.inputHistIdx >= 0) && (forceAlt || selEnd === val.length);
+            var canRestoreStash = (state.inputHistIdx === -1) && forceAlt && Boolean(state.inputHistStash);
+            if (canStepNewer) {
               e.preventDefault();
               if (state.inputHistIdx < hist.length - 1) {
                 state.inputHistIdx += 1;
@@ -7743,6 +7758,10 @@
                 state.inputHistIdx = -1;
                 applyInputHistoryValue(state.inputHistStash || '', false);
               }
+              return;
+            } else if (canRestoreStash) {
+              e.preventDefault();
+              applyInputHistoryValue(state.inputHistStash || '', false);
               return;
             }
           }
@@ -8169,11 +8188,13 @@
     showToast: showToast,
     escHtml: escHtml,
     copyText: copyText,
+    getActiveEngine: function() { return (state.activeSession && state.activeSession.engine) || state.defaultHarness || 'agy'; },
     onQuotaUpdated: function() { if (modelPopState.open) renderModelPicker(); }
   });
   var accountState = _acctCtrl.state;
   var loadAccountStatus = _acctCtrl.loadAccountStatus;
   var openAccountModal = _acctCtrl.openAccountModal;
+  var renderAccountSidebarCard = _acctCtrl.renderAccountSidebarCard;
 
   // 初始化
   loadDrawerPrefs();

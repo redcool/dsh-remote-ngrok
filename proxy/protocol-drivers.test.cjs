@@ -362,3 +362,92 @@ test('Modular frontend web/client/*.js assets: all 8 modules serve HTTP 200 + ET
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('Codex subscription quota reader & adaptive bottom-left card + ArrowUp draft preservation guard', async () => {
+  const codexQuotaMod = require('./harnesses/codex-quota');
+  const tmp = makeTempDir('codex-quota-');
+  const codexHome = path.join(tmp, '.codex');
+  const sessDayDir = path.join(codexHome, 'sessions', '2026', '12', '23');
+  fs.mkdirSync(sessDayDir, { recursive: true });
+  fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({
+    auth_mode: 'chatgpt',
+    OPENAI_API_KEY: 'sk-never-leak-this-key',
+    tokens: { access_token: 'secret-jwt-token-xyz' },
+  }), 'utf8');
+  fs.writeFileSync(path.join(codexHome, 'config.toml'), 'model = "gpt-5.4"\n', 'utf8');
+
+  const nowMs = Date.UTC(2026, 11, 23, 8, 0, 0);
+  const futureReset5h = Math.floor((nowMs + 2 * 3600 * 1000) / 1000);
+  const pastResetWk = Math.floor((nowMs - 60 * 1000) / 1000);
+  fs.writeFileSync(path.join(sessDayDir, 'rollout-2026-12-23T08-00-00-test.jsonl'), [
+    JSON.stringify({ timestamp: '2026-12-23T07:55:00Z', type: 'session_meta', payload: { id: 'abc' } }),
+    JSON.stringify({
+      timestamp: '2026-12-23T07:59:00Z',
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        rate_limits: {
+          limit_id: 'codex_main',
+          limit_name: 'GPT-5.4-Codex',
+          plan_type: 'pro',
+          primary: { used_percent: 28.4, window_minutes: 300, resets_at: futureReset5h },
+          secondary: { used_percent: 65.0, window_minutes: 10080, resets_at: pastResetWk },
+        },
+      },
+    }),
+  ].join('\n') + '\n', 'utf8');
+
+  try {
+    const q = codexQuotaMod.readCodexQuotaStatus(codexHome, nowMs);
+    assert.equal(q.available, true);
+    assert.equal(q.signedIn, true);
+    assert.equal(q.authMode, 'chatgpt');
+    assert.equal(q.planType, 'pro');
+    assert.equal(q.model, 'gpt-5.4');
+    assert.equal(q.usageAvailable, true);
+    assert.equal(q.fiveHour.percent, 72);
+    assert.equal(q.fiveHour.resetExpired, false);
+    assert.equal(q.weekly.percent, 100, 'expired weekly window should report 100% reset');
+    assert.equal(q.weekly.resetExpired, true);
+    const serialized = JSON.stringify(q);
+    assert.equal(serialized.includes('sk-never-leak-this-key'), false);
+    assert.equal(serialized.includes('secret-jwt-token-xyz'), false);
+
+    // Verify /ag/api/account/status exposes codex without breaking AGY fields
+    const adapter = createAntigravityAdapter({
+      configFile: path.join(tmp, 'config.json'),
+      sessionsFile: path.join(tmp, 'ag_sessions.json'),
+      codexHome,
+      disableAutoDriverTimer: true,
+      disableAutoDriverCmdWatcher: true,
+      disableIdleInboxWatcher: true,
+      disableMemoryArchiveTimer: true,
+      disableReloadWatcher: true,
+      disableDshDiskScan: true,
+      disableExternalHarnessDiscovery: true,
+    });
+    try {
+      const res = await callApi(adapter, 'GET', '/ag/api/account/status');
+      assert.equal(res.status, 200);
+      const body = res.json();
+      assert.ok(body.codex && body.codex.planType === 'pro');
+      assert.equal(body.codex.fiveHour.percent, 72);
+    } finally {
+      adapter.shutdown();
+    }
+
+    // Verify frontend ArrowUp draft preservation guard + adaptive card ES5 contract
+    const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+    const acctJs = fs.readFileSync(path.join(__dirname, 'web', 'client', 'account-ui.js'), 'utf8');
+    assert.ok(clientJs.includes("var canEnterHist = (state.inputHistIdx === -1) && (val === '' || forceAlt)"), 'ArrowUp must not hijack non-empty draft without Alt');
+    assert.ok(clientJs.includes('state.inputHistIdx >= 0') && clientJs.includes('state.inputHistStash'), 'Escape/Down must restore stashed draft');
+    assert.ok(acctJs.includes("activeEng !== 'agy' && activeEng !== 'codex'"), 'non-subscription engines must hide quota rings');
+    assert.ok(acctJs.includes("activeEng === 'codex'"), 'Codex engine must render subscription rings');
+    assert.equal(/^\s*(?:const|let)\s+/m.test(acctJs), false);
+    assert.equal(/=>/.test(acctJs), false);
+    new Function(acctJs);
+    new Function(clientJs);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
