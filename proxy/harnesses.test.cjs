@@ -234,8 +234,9 @@ test('Multi-Harness API: default harness isolation, per-engine models & mid-sess
     assert.equal(hBody.experimentMode, true);
     assert.equal(hBody.experimentLabel, 'Multi-Harness 实验服 :3201');
     assert.equal(hBody.defaultHarness, 'agy');
-    assert.deepEqual(hBody.harnesses.map((x) => x.id), ['agy', 'dsh', 'codex', 'openai-compat']);
-    assert.equal(hBody.harnesses.filter((x) => x.id !== 'openai-compat').every((x) => x.available === true), true);
+    assert.deepEqual(hBody.harnesses.map((x) => x.id), ['agy', 'dsh', 'codex', 'openai-compat', 'openai-responses', 'anthropic']);
+    const directApiIds = new Set(['openai-compat', 'openai-responses', 'anthropic']);
+    assert.equal(hBody.harnesses.filter((x) => !directApiIds.has(x.id)).every((x) => x.available === true), true);
 
     // 2. Setting default harness in experiment mode persists to isolated harnessPrefsFile and NEVER mutates config.json
     const defRes = await callApi(adapter, 'POST', '/ag/api/harnesses/default', { engine: 'codex' });
@@ -310,16 +311,19 @@ test('Web AG Multi-Harness UI gates: HTML < 350 lines and client ES5-clean', () 
   assert.match(html, /id="btnHarnessPicker"/);
 
   const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
-  assert.match(clientJs, /switchActiveSessionHarness/);
-  assert.match(clientJs, /openNewSessionModal/);
-  assert.match(clientJs, /renderExperimentBanner/);
-  assert.match(clientJs, /切换 DSH 模型/);
-  assert.match(clientJs, /syncFilesPanelOnSessionChange/);
-  assert.match(clientJs, /loadedWorkspaceKey/);
+  const clientModDir = path.join(__dirname, 'web', 'client');
+  const modFiles = fs.readdirSync(clientModDir).filter((f) => f.endsWith('.js')).sort();
+  const allClientParts = [clientJs].concat(modFiles.map((f) => fs.readFileSync(path.join(clientModDir, f), 'utf8')));
+  const allClientSrc = allClientParts.join('\n');
+  assert.match(allClientSrc, /switchActiveSessionHarness/);
+  assert.match(allClientSrc, /openNewSessionModal/);
+  assert.match(allClientSrc, /renderExperimentBanner/);
+  assert.match(allClientSrc, /切换 DSH 模型/);
+  assert.match(allClientSrc, /syncFilesPanelOnSessionChange/);
+  assert.match(allClientSrc, /loadedWorkspaceKey/);
   // Strict ES5 check: no const/let/arrow declarations in client JS or modular subfiles
   assert.equal(/^\s*(?:const|let)\s+/m.test(clientJs), false, 'antigravity-client.js must remain strict ES5');
-  const clientModDir = path.join(__dirname, 'web', 'client');
-  for (const modFile of fs.readdirSync(clientModDir).filter((f) => f.endsWith('.js'))) {
+  for (const modFile of modFiles) {
     const modSrc = fs.readFileSync(path.join(clientModDir, modFile), 'utf8');
     assert.equal(/^\s*(?:const|let)\s+/m.test(modSrc), false, modFile + ' must remain strict ES5');
     assert.equal(/=>/.test(modSrc), false, modFile + ' must not contain arrow functions');
@@ -1028,8 +1032,12 @@ test('Phase 1+2 audit fixes: single dshSsePollers.clear, zero hardcoded paths, o
   const adSrc = fs.readFileSync(path.join(__dirname, 'auto-driver.js'), 'utf8');
   assert.equal(adSrc.includes('H:\\\\Works\\\\dsh-remote'), false, 'auto-driver.js must not hardcode H:\\Works\\dsh-remote');
   assert.equal(agSrc.includes('H:\\\\Works\\\\dsh-remote'), false, 'antigravity.js must not hardcode H:\\Works\\dsh-remote');
-  const clientSrc = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
-  assert.equal(clientSrc.includes('H:\\\\Works\\\\'), false, 'antigravity-client.js must not hardcode personal paths');
+  const clientDir = path.join(__dirname, 'web', 'client');
+  const clientSrc = [
+    fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8'),
+    ...fs.readdirSync(clientDir).filter((f) => f.endsWith('.js')).sort().map((f) => fs.readFileSync(path.join(clientDir, f), 'utf8')),
+  ].join('\n');
+  assert.equal(clientSrc.includes('H:\\\\Works\\\\'), false, 'frontend client modules must not hardcode personal paths');
   assert.match(clientSrc, /customModelInput/);
   assert.match(clientSrc, /openai-compat/);
 

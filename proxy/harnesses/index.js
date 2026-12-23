@@ -98,7 +98,9 @@ function normalizeHarnessId(raw, fallback, extraDrivers) {
   }
   if (extraDrivers && extraDrivers instanceof Map) {
     if (extraDrivers.has(s)) return s;
-    for (const drv of extraDrivers.values()) {
+    const vals = Array.from(extraDrivers.values());
+    for (let i = vals.length - 1; i >= 0; i--) {
+      const drv = vals[i];
       if (drv && Array.isArray(drv.aliases) && drv.aliases.some((a) => String(a || '').toLowerCase() === s)) {
         return drv.id;
       }

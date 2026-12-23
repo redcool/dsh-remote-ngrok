@@ -23,6 +23,7 @@ const agyAccountMod = require('./agy-account');
 const harnessesMod = require('./harnesses');
 const harnessDiscoveryMod = require('./harnesses/discovery');
 const openAiCompatMod = require('./harnesses/openai-compat');
+const anthropicApiMod = require('./harnesses/anthropic-api');
 const winHiddenSpawn = require('./win-hidden-spawn');
 const ttsMod = require('./tts');
 
@@ -36,8 +37,12 @@ const WEB_ASSETS_DIR = path.join(__dirname, 'web');
 const AG_WEB_ASSETS = Object.freeze({
   '/ag/assets/antigravity.css': { file: 'antigravity.css', contentType: 'text/css; charset=utf-8' },
   '/ag/assets/client/markdown-utils.js': { file: path.join('client', 'markdown-utils.js'), contentType: 'application/javascript; charset=utf-8' },
+  '/ag/assets/client/session-profile.js': { file: path.join('client', 'session-profile.js'), contentType: 'application/javascript; charset=utf-8' },
+  '/ag/assets/client/qa-rail.js': { file: path.join('client', 'qa-rail.js'), contentType: 'application/javascript; charset=utf-8' },
+  '/ag/assets/client/git-diff.js': { file: path.join('client', 'git-diff.js'), contentType: 'application/javascript; charset=utf-8' },
   '/ag/assets/client/file-tts.js': { file: path.join('client', 'file-tts.js'), contentType: 'application/javascript; charset=utf-8' },
   '/ag/assets/client/lightbox.js': { file: path.join('client', 'lightbox.js'), contentType: 'application/javascript; charset=utf-8' },
+  '/ag/assets/client/composer-pickers.js': { file: path.join('client', 'composer-pickers.js'), contentType: 'application/javascript; charset=utf-8' },
   '/ag/assets/client/account-ui.js': { file: path.join('client', 'account-ui.js'), contentType: 'application/javascript; charset=utf-8' },
   '/ag/assets/antigravity-client.js': { file: 'antigravity-client.js', contentType: 'application/javascript; charset=utf-8' },
   '/ag/assets/hub-client.js': { file: 'hub-client.js', contentType: 'application/javascript; charset=utf-8' },
@@ -108,6 +113,8 @@ const {
 const { createAgHttpHandler } = require('./ag/http-routes');
 const { createFederatedStudiosService } = require('./ag/federated-studios');
 const { createDriverSlotsManager } = require('./ag/driver-slots');
+const { createPersistenceManager } = require('./ag/persistence');
+const { createTurnRunners } = require('./ag/turn-runners');
 
 function createAntigravityAdapter(options) {
   const opts = options || {};
@@ -117,73 +124,40 @@ function createAntigravityAdapter(options) {
   const sessionProfilesDir = opts.sessionProfilesDir || (opts.sessionsFile ? path.join(path.dirname(opts.sessionsFile), 'session-profiles') : SESSION_PROFILES_DIR);
   const sessionProfileCache = new Map();
 
-  function getSessionProfileKey(s) {
-    if (!s || typeof s !== 'object') return '';
-    return sanitizeSessionProfileKey(s.conversationId) || sanitizeSessionProfileKey(s.id);
-  }
+  const sessions = new Map();
+  const {
+    getSessionProfileKey,
+    getSessionProfileFilePath,
+    readSessionProfileFromDisk,
+    readSessionProfile,
+    writeSessionProfile,
+    buildPersistedSessionsJson,
+    persistSessions,
+    persistReadState,
+    loadReadState,
+    getReadStatePayload,
+    acknowledgeConversationRead,
+    loadPersistedSessions,
+  } = createPersistenceManager({
+    opts,
+    sessionsFile,
+    readStateFile,
+    sessionProfilesDir,
+    sessionProfileCache,
+    sessions,
+    MAX_SESSIONS,
+    MAX_PERSISTED_MESSAGES,
+    MAX_MESSAGES_PER_SESSION,
+    ALLOWED_MODES,
+    getLog: () => log,
+    getHarnessRegistry: () => harnessRegistry,
+    getIsDshRole: () => isDshRole,
+    getIsSessionInternalGhost: () => isSessionInternalGhost,
+    getReadCliMetadataCache: () => readCliMetadataCache,
+    getNormalizePendingQueue: () => normalizePendingQueue,
+    getSerializeSession: () => serializeSession,
+  });
 
-  function getSessionProfileFilePath(safeKey) {
-    const k = sanitizeSessionProfileKey(safeKey);
-    if (!k) return '';
-    return path.join(sessionProfilesDir, k + '.json');
-  }
-
-  function readSessionProfileFromDisk(safeKey) {
-    const fp = getSessionProfileFilePath(safeKey);
-    if (!fp) return null;
-    try {
-      if (!fs.existsSync(fp)) return null;
-      const raw = fs.readFileSync(fp, 'utf8');
-      const parsed = JSON.parse(raw);
-      return normalizeSessionProfile(parsed, safeKey);
-    } catch (e) {
-      return null;
-    }
-  }
-
-  function readSessionProfile(s) {
-    const primaryKey = getSessionProfileKey(s);
-    if (!primaryKey) return normalizeSessionProfile(null, '');
-    if (sessionProfileCache.has(primaryKey)) {
-      return sessionProfileCache.get(primaryKey);
-    }
-    let loaded = opts.disablePersistence ? null : readSessionProfileFromDisk(primaryKey);
-    // 若会话刚绑定 conversationId，尝试兼容读取旧 sessionId 下的配置
-    if (!loaded && !opts.disablePersistence && s && s.id) {
-      const fallbackKey = sanitizeSessionProfileKey(s.id);
-      if (fallbackKey && fallbackKey !== primaryKey) {
-        const oldProf = readSessionProfileFromDisk(fallbackKey);
-        if (oldProf) {
-          loaded = normalizeSessionProfile(oldProf, primaryKey);
-        }
-      }
-    }
-    const prof = loaded || normalizeSessionProfile(null, primaryKey);
-    sessionProfileCache.set(primaryKey, prof);
-    return prof;
-  }
-
-  function writeSessionProfile(s, patch) {
-    const primaryKey = getSessionProfileKey(s);
-    if (!primaryKey) return normalizeSessionProfile(null, '');
-    const existing = readSessionProfile(s);
-    const next = mergeSessionProfilePatch(existing, patch, primaryKey);
-    sessionProfileCache.set(primaryKey, next);
-    if (!opts.disablePersistence) {
-      const fp = getSessionProfileFilePath(primaryKey);
-      if (fp) {
-        try {
-          if (!fs.existsSync(sessionProfilesDir)) fs.mkdirSync(sessionProfilesDir, { recursive: true });
-          atomicStore.atomicWriteFile(fp, JSON.stringify(next, null, 2), { encoding: 'utf8' }).catch((err) => {
-            log('[ag] writeSessionProfile error (' + primaryKey + '): ' + (err && err.message ? err.message : String(err)));
-          });
-        } catch (e) {
-          log('[ag] writeSessionProfile mkdir/write error: ' + e.message);
-        }
-      }
-    }
-    return next;
-  }
   const uiFile = opts.uiFile || UI_FILE;
   const desktopDataDir = opts.desktopDataDir || path.join(os.homedir(), '.gemini', 'antigravity');
   const cliDataDir = opts.cliDataDir || path.join(os.homedir(), '.gemini', 'antigravity-cli');
@@ -353,6 +327,23 @@ function createAntigravityAdapter(options) {
     env: opts.openAiEnv,
   });
 
+  const openAiResponsesDriver = opts.openAiResponsesDriver || openAiCompatMod.createOpenAiResponsesDriver({
+    getConfig: () => loadConfig(),
+    fetchFn: opts.openAiResponsesFetchFn || opts.openAiFetchFn,
+    env: opts.openAiResponsesEnv || opts.openAiEnv,
+  });
+
+  const anthropicDriver = opts.anthropicDriver || anthropicApiMod.createAnthropicHarnessDriver({
+    getConfig: () => loadConfig(),
+    fetchFn: opts.anthropicFetchFn || opts.openAiFetchFn,
+    env: opts.anthropicEnv || opts.openAiEnv,
+  });
+
+  const builtinProtocolDrivers = [openAiResponsesDriver, anthropicDriver];
+  const mergedCustomDrivers = builtinProtocolDrivers.concat(
+    Array.isArray(opts.customHarnessDrivers) ? opts.customHarnessDrivers : []
+  );
+
   const harnessRegistry = harnessesMod.createHarnessRegistry({
     getAgyVersion: () => getAgyVersion(),
     resolveAgyBin: () => resolveAgyBin(),
@@ -368,7 +359,7 @@ function createAntigravityAdapter(options) {
     resolveCodexSpec: () => codexHeadless.resolveCodexLaunchSpec(opts),
     getOpenAiCompatProviders: () => openAiCompatClient.getProviders(),
     listOpenAiCompatModels: (force) => openAiCompatClient.listModels(force),
-    customDrivers: opts.customHarnessDrivers,
+    customDrivers: mergedCustomDrivers,
   });
 
   let cachedHarnessGroups = null;
@@ -440,7 +431,6 @@ function createAntigravityAdapter(options) {
     return true;
   };
 
-  const sessions = new Map();
   let cachedConfig = null;
   let cachedConfigMtime = -1;
   let cachedModels = null;
@@ -1869,268 +1859,6 @@ function createAntigravityAdapter(options) {
     return false;
   }
 
-  function buildPersistedSessionsJson() {
-    const list = Array.from(sessions.values())
-      .sort((a, b) => b.updatedAt - a.updatedAt)
-      .slice(0, MAX_SESSIONS)
-      .map((s) => {
-        const obj = serializeSession(s);
-        if (Array.isArray(obj.messages) && obj.messages.length > MAX_PERSISTED_MESSAGES) {
-          obj.messages = obj.messages.slice(-MAX_PERSISTED_MESSAGES);
-        }
-        return obj;
-      });
-    return JSON.stringify(list);
-  }
-
-  function flushPersistAsync() {
-    if (opts.disablePersistence || persistInFlight) return;
-    persistInFlight = true;
-    persistDirty = false;
-    let payload = '';
-    try {
-      payload = buildPersistedSessionsJson();
-    } catch (e) {
-      persistInFlight = false;
-      log('[ag] persistSessions serialize error: ' + e.message);
-      return;
-    }
-    atomicStore.atomicWriteFile(sessionsFile, payload, { encoding: 'utf8' })
-      .catch((e) => {
-        log('[ag] persistSessions error: ' + (e && e.message));
-      })
-      .finally(() => {
-        persistInFlight = false;
-        if (persistDirty) {
-          persistDirty = false;
-          flushPersistAsync();
-        }
-      });
-  }
-
-  function persistSessions(immediate) {
-    if (opts.disablePersistence) return;
-    if (immediate) {
-      if (persistTimer) {
-        clearTimeout(persistTimer);
-        persistTimer = null;
-      }
-      persistDirty = false;
-      try {
-        atomicStore.atomicWriteFileSync(sessionsFile, buildPersistedSessionsJson(), { encoding: 'utf8' });
-      } catch (e) {
-        log('[ag] persistSessions error: ' + e.message);
-      }
-      return;
-    }
-    persistDirty = true;
-    if (persistTimer) return;
-    persistTimer = setTimeout(() => {
-      persistTimer = null;
-      flushPersistAsync();
-    }, 250);
-    if (persistTimer && typeof persistTimer.unref === 'function') persistTimer.unref();
-  }
-
-  const MAX_READ_STATE_KEYS = 500;
-  let readState = {
-    version: 1,
-    baselineTs: Number(opts.initialReadBaselineTs) > 0 ? Number(opts.initialReadBaselineTs) : Date.now(),
-    readAckTs: {},
-    warnAckTs: {},
-  };
-  let readStateTimer = null;
-  let readStateDirty = false;
-  let readStateInFlight = false;
-
-  function pruneAckMap(mapObj) {
-    const entries = Object.entries(mapObj || {}).filter((e) => e[0] && Number(e[1]) > 0);
-    if (entries.length <= MAX_READ_STATE_KEYS) return Object.fromEntries(entries.map((e) => [e[0], Number(e[1])]));
-    entries.sort((a, b) => Number(b[1]) - Number(a[1]));
-    return Object.fromEntries(entries.slice(0, MAX_READ_STATE_KEYS).map((e) => [e[0], Number(e[1])]));
-  }
-
-  function buildReadStateJson() {
-    return JSON.stringify({
-      version: 1,
-      baselineTs: Number(readState.baselineTs) || Date.now(),
-      readAckTs: pruneAckMap(readState.readAckTs),
-      warnAckTs: pruneAckMap(readState.warnAckTs),
-    });
-  }
-
-  function flushReadStateAsync() {
-    if (opts.disablePersistence || readStateInFlight) return;
-    readStateInFlight = true;
-    readStateDirty = false;
-    let payload = '';
-    try {
-      payload = buildReadStateJson();
-    } catch (e) {
-      readStateInFlight = false;
-      return;
-    }
-    atomicStore.atomicWriteFile(readStateFile, payload, { encoding: 'utf8' })
-      .catch((e) => {
-        log('[ag] persistReadState error: ' + (e && e.message));
-      })
-      .finally(() => {
-        readStateInFlight = false;
-        if (readStateDirty) {
-          readStateDirty = false;
-          flushReadStateAsync();
-        }
-      });
-  }
-
-  function persistReadState(immediate) {
-    if (opts.disablePersistence) return;
-    if (immediate) {
-      if (readStateTimer) {
-        clearTimeout(readStateTimer);
-        readStateTimer = null;
-      }
-      readStateDirty = false;
-      try {
-        atomicStore.atomicWriteFileSync(readStateFile, buildReadStateJson(), { encoding: 'utf8' });
-      } catch (e) {
-        log('[ag] persistReadState sync error: ' + e.message);
-      }
-      return;
-    }
-    readStateDirty = true;
-    if (readStateTimer) return;
-    readStateTimer = setTimeout(() => {
-      readStateTimer = null;
-      flushReadStateAsync();
-    }, 250);
-    if (readStateTimer && typeof readStateTimer.unref === 'function') readStateTimer.unref();
-  }
-
-  function loadReadState() {
-    if (opts.disablePersistence) return;
-    try {
-      if (fs.existsSync(readStateFile)) {
-        const parsed = JSON.parse(fs.readFileSync(readStateFile, 'utf8'));
-        if (parsed && typeof parsed === 'object') {
-          readState = {
-            version: 1,
-            baselineTs: Number(parsed.baselineTs) > 0 ? Number(parsed.baselineTs) : Date.now(),
-            readAckTs: parsed.readAckTs && typeof parsed.readAckTs === 'object' ? pruneAckMap(parsed.readAckTs) : {},
-            warnAckTs: parsed.warnAckTs && typeof parsed.warnAckTs === 'object' ? pruneAckMap(parsed.warnAckTs) : {},
-          };
-          return;
-        }
-      }
-      // 首次启用已读水位时将当前时刻固化为基线，避免把历史旧会话全部瞬间点亮成绿点
-      readState.baselineTs = Number(opts.initialReadBaselineTs) > 0 ? Number(opts.initialReadBaselineTs) : Date.now();
-      persistReadState(true);
-    } catch (e) {
-      log('[ag] loadReadState error: ' + e.message);
-    }
-  }
-
-  function getReadStatePayload() {
-    return {
-      baselineTs: Number(readState.baselineTs) || 0,
-      readAckTs: Object.assign({}, readState.readAckTs),
-      warnAckTs: Object.assign({}, readState.warnAckTs),
-    };
-  }
-
-  function acknowledgeConversationRead(keysInput, tsInput, ackWarn) {
-    const rawKeys = Array.isArray(keysInput) ? keysInput : (keysInput ? [keysInput] : []);
-    const cleanKeys = [];
-    for (const rawKey of rawKeys) {
-      const k = String(rawKey || '').trim();
-      if (k && k.length <= 160 && !cleanKeys.includes(k)) cleanKeys.push(k);
-    }
-    if (cleanKeys.length === 0) return getReadStatePayload();
-    const ackTs = Number(tsInput) > 0 ? Math.floor(Number(tsInput)) : Date.now();
-    const shouldAckWarn = ackWarn !== false;
-    let changed = false;
-    for (const k of cleanKeys) {
-      const prevRead = Number(readState.readAckTs[k]) || 0;
-      if (ackTs > prevRead) {
-        readState.readAckTs[k] = ackTs;
-        changed = true;
-      }
-      if (shouldAckWarn) {
-        const prevWarn = Number(readState.warnAckTs[k]) || 0;
-        if (ackTs > prevWarn) {
-          readState.warnAckTs[k] = ackTs;
-          changed = true;
-        }
-      }
-    }
-    if (changed) {
-      readState.readAckTs = pruneAckMap(readState.readAckTs);
-      readState.warnAckTs = pruneAckMap(readState.warnAckTs);
-      persistReadState(false);
-    }
-    return getReadStatePayload();
-  }
-
-  function loadPersistedSessions() {
-    if (opts.disablePersistence) return;
-    try {
-      if (!fs.existsSync(sessionsFile)) return;
-      const raw = fs.readFileSync(sessionsFile, 'utf8');
-      const arr = JSON.parse(raw);
-      if (!Array.isArray(arr)) return;
-      const metaMap = readCliMetadataCache();
-      let skippedInternal = 0;
-      for (const item of arr) {
-        if (!item || !item.id || !item.cwd) continue;
-        if (isSessionInternalGhost(item, metaMap)) {
-          skippedInternal++;
-          continue;
-        }
-        const s = {
-          id: String(item.id),
-          projectId: String(item.projectId || ''),
-          projectName: String(item.projectName || item.projectId || ''),
-          cwd: String(item.cwd),
-          conversationId: String(item.conversationId || ''),
-          engine: harnessRegistry.normalizeHarnessId(item.engine, isDshRole(item.projectId, null) ? 'dsh' : 'agy'),
-          harnessThreads: (item.harnessThreads && typeof item.harnessThreads === 'object') ? Object.assign({}, item.harnessThreads) : {},
-          originSource: String(item.originSource || 'cli'),
-          title: String(item.title || '新对话'),
-          model: String(item.model || ''),
-          effort: String(item.effort || ''),
-          mode: ALLOWED_MODES.has(item.mode) ? item.mode : 'auto',
-          status: 'idle',
-          processActive: false,
-          createdAt: Number(item.createdAt) || Date.now(),
-          updatedAt: Number(item.updatedAt) || Date.now(),
-          lastActivityAt: Number(item.updatedAt) || Date.now(),
-          lastCompletedTurnTs: Number(item.lastCompletedTurnTs) || 0,
-          usage: item.usage || null,
-          numTurns: Number(item.numTurns) || 0,
-          permissionMode: item.permissionMode || '',
-          historyLoaded: Boolean(item.historyLoaded) || (Array.isArray(item.messages) && item.messages.some((m) => m && m.role !== 'system')),
-          cliEnvHintSent: Boolean(item.cliEnvHintSent),
-          messages: sanitizePersistedMessages(Array.isArray(item.messages) ? item.messages.slice(-MAX_MESSAGES_PER_SESSION) : []),
-          pendingQueue: normalizePendingQueue(item.pendingQueue),
-          _queuePaused: Array.isArray(item.pendingQueue) && item.pendingQueue.length > 0,
-          _queueDrainPending: false,
-          sseClients: new Set(),
-          proc: null,
-          stdoutBuf: '',
-          currentAssistantMsg: null,
-        };
-        sessions.set(s.id, s);
-      }
-      if (skippedInternal > 0) {
-        log('[ag] purged ' + skippedInternal + ' internal/orphan ghost sessions on startup');
-        persistSessions(true);
-      }
-      log('[ag] restored ' + sessions.size + ' adapter sessions');
-    } catch (e) {
-      log('[ag] loadPersistedSessions error: ' + e.message);
-    }
-  }
-
   function getSyncFileForSession(s) {
     const projects = getProjects();
     const proj = projects.find((p) => p.id === s.projectId) || projects.find((p) => p.cwd === s.cwd);
@@ -2947,410 +2675,34 @@ function createAntigravityAdapter(options) {
     getProjectDriverSlots: () => projectDriverSlots,
   });
 
-  function spawnDshTurn(s, prompt, placeholderMsg) {
-    // 接管已有 DSH 会话时，确保启动 cwd 与该会话原记录的 cwd 一致
-    let runCwd = s.cwd;
-    const diskList = (!opts.disableDshDiskScan && (opts.dshHome || !opts.disablePersistence))
-      ? dshHeadless.listDshDiskSessions(opts)
-      : [];
-    if (s.conversationId && dshHeadless.DSH_SESSION_ID_RE.test(s.conversationId)) {
-      const hit = diskList.find((x) => x && x.id === s.conversationId);
-      if (hit && hit.cwd && fs.existsSync(hit.cwd)) {
-        runCwd = hit.cwd;
-        s.cwd = hit.cwd;
-      }
-    }
-
-    // 优先走本机 dsh web (127.0.0.1:3080) 原生 RPC：
-    // 1) 直接支持 standard preset 会话（如用户在 DSH 中建好的 Dev_FeiTuCart），绕开 headless assertAdoptable 拒绝；
-    // 2) 缺失席位经 workspace/create + session/create + session/rename 创建，用户在 DSH Web 侧边栏立即可见全部会话。
-    if (shouldUseDshWebRpc()) {
-      let targetSid = (s.conversationId && dshHeadless.DSH_SESSION_ID_RE.test(s.conversationId))
-        ? s.conversationId
-        : '';
-      if (targetSid) {
-        const wsSet = (!opts.disableDshDiskScan && (opts.dshHome || !opts.disablePersistence))
-          ? dshHeadless.loadDshWorkspaceSessionIdSet(opts)
-          : null;
-        if (wsSet && wsSet.size > 0 && !wsSet.has(targetSid)) {
-          log('[dsh-web] session ' + targetSid + ' is not attached to any DSH workspace (headless orphan); creating visible DSH Web session');
-          targetSid = '';
-        }
-      }
-      const desiredTitle = (s.projectId && /^[A-Za-z0-9_-]{2,64}$/.test(s.projectId))
-        ? s.projectId
-        : (s.title || '');
-      let rpcFinished = false;
-      const handle = dshWebClient.startDshWebTurn({
-        sessionId: targetSid,
-        cwd: runCwd,
-        title: desiredTitle,
-        prompt,
-        permissionMode: s.mode || 'bypass',
-        model: (s.model && s.model !== 'dsh-default' && s.model !== 'dsh-web') ? s.model : '',
-        reasoningEffort: s.effort || '',
-        mode: 'queue',
-        onInputRequired: (info) => {
-          const isWait = Boolean(info && info.active);
-          s._dshWaitingApproval = isWait
-            ? {
-                active: true,
-                sessionId: (info && info.sessionId) || s.conversationId || '',
-                pendingKinds: Array.isArray(info && info.pendingKinds) ? info.pendingKinds : ['approval'],
-                ts: Date.now(),
-              }
-            : null;
-          broadcast(s, 'input_required', {
-            active: isWait,
-            dshWaitingApproval: s._dshWaitingApproval,
-            session: serializeSessionSummary(s),
-          });
-          broadcast(s, 'status', {
-            status: s.status,
-            processActive: s.processActive,
-            session: serializeSessionSummary(s),
-          });
-        },
-        onAgEvent: (agEv) => {
-          if (agEv && agEv.event === 'result') {
-            rpcFinished = true;
-            s._dshWaitingApproval = null;
-          }
-          handleStreamEvent(s, agEv);
-        },
-        log,
-      });
-      s.proc = handle;
-      s.processActive = true;
-      handle.on('close', (code, signal) => {
-        log('[dsh-web] turn close [' + s.id + '] code=' + code + ' signal=' + signal);
-        if (s.proc === handle) {
-          s.proc = null;
-          s.processActive = false;
-        }
-        if (!rpcFinished) {
-          rpcFinished = true;
-          if (s._userCanceled) {
-            placeholderMsg.status = 'CANCELED';
-            s.currentAssistantMsg = null;
-            s.status = 'idle';
-            broadcast(s, 'status', { status: 'idle', processActive: false, canceled: true, assistantMessage: placeholderMsg, session: serializeSessionSummary(s) });
-            persistSessions();
-          } else {
-            handleStreamEvent(s, {
-              event: 'result',
-              result: {
-                conversation_id: s.conversationId || targetSid || '',
-                status: code === 0 ? 'SUCCESS' : 'ERROR',
-                response: placeholderMsg.text || '',
-                error: code === 0 ? '' : 'DSH Web 会话驱动异常中断',
-              },
-            });
-          }
-        }
-      });
-      return handle;
-    }
-
-    const launch = opts.dshSpawnFn
-      ? { command: opts.dshBin || 'dsh', prefixArgs: [], resolvedPath: opts.dshBin || 'dsh' }
-      : dshHeadless.resolveDshLaunchSpec(opts);
-    if (!launch) {
-      throw new Error('本机未找到 dsh 可执行文件，无法唤醒 DSH 会话');
-    }
-    const webPatchFile = dshHeadless.resolveDshHeadlessPatchFile(opts);
-    const extraDirs = getExtraDirs().slice();
-    if (s.cwd && extraDirs.indexOf(s.cwd) < 0) extraDirs.push(s.cwd);
-    const headlessArgs = dshHeadless.buildDshHeadlessArgs({
-      sessionId: s.conversationId || '',
-      permissionMode: s.mode === 'plan' ? 'read-only' : 'workspace-write',
-      approvalPolicy: 'never',
-      addDirs: extraDirs,
-      cwd: runCwd,
-      webPatchFile,
-    });
-    const fullArgs = launch.prefixArgs.concat(headlessArgs);
-    const wrappedDsh = wrapWorkerCommand(launch.command, fullArgs);
-    log('[dsh-turn] spawn ' + launch.command + ' ' + fullArgs.join(' ') + ' cwd=' + runCwd + (wrappedDsh.wrapped ? (' [hidden-desktop=' + wrappedDsh.desktopName + ']') : ''));
-    const proc = dshSpawnFn(wrappedDsh.command, wrappedDsh.args, {
-      cwd: runCwd,
-      env: buildCleanAgyEnv(process.env),
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-    const mapperState = dshHeadless.createDshTurnMapperState();
-    s.proc = proc;
-    s.processActive = true;
-    s.stdoutBuf = '';
-
-    proc.stdout.setEncoding('utf8');
-    proc.stdout.on('data', (chunk) => {
-      s.stdoutBuf += chunk;
-      let nl;
-      while ((nl = s.stdoutBuf.indexOf('\n')) >= 0) {
-        const line = s.stdoutBuf.slice(0, nl).trim();
-        s.stdoutBuf = s.stdoutBuf.slice(nl + 1);
-        if (!line) continue;
-        let ev;
-        try {
-          ev = JSON.parse(line);
-        } catch (e) {
-          log('[dsh-turn] non-json stdout [' + s.id + ']: ' + line.slice(0, 160));
-          continue;
-        }
-        const mapped = dshHeadless.mapDshEventToAgEvents(ev, mapperState);
-        for (const agEv of mapped) {
-          handleStreamEvent(s, agEv);
-        }
-      }
-    });
-
-    proc.stderr.setEncoding('utf8');
-    proc.stderr.on('data', (chunk) => {
-      const txt = String(chunk || '').trim();
-      if (!txt) return;
-      // 过滤 dsh headless 正常输出到 stderr 的 reasoning 头部，仅在异常诊断中保留真实错误尾段
-      if (!/^dsh:\s*reasoning:/i.test(txt)) {
-        s._lastStderr = ((s._lastStderr || '') + '\n' + txt).trim().slice(-1200);
-      }
-    });
-
-    proc.on('error', (err) => {
-      log('[dsh-turn] spawn error [' + s.id + ']: ' + err.message);
-      if (s.proc === proc) {
-        s.proc = null;
-        s.processActive = false;
-      }
-      if (!mapperState.finished) {
-        mapperState.finished = true;
-        handleStreamEvent(s, {
-          event: 'result',
-          result: {
-            conversation_id: mapperState.sessionId || s.conversationId || '',
-            status: 'ERROR',
-            response: '',
-            error: '启动 dsh headless 失败：' + err.message,
-          },
-        });
-      }
-    });
-
-    proc.on('close', (code, signal) => {
-      log('[dsh-turn] exit [' + s.id + '] code=' + code + ' signal=' + signal);
-      if (s.stdoutBuf && s.stdoutBuf.trim()) {
-        const tail = s.stdoutBuf.trim();
-        s.stdoutBuf = '';
-        try {
-          const ev = JSON.parse(tail);
-          const mapped = dshHeadless.mapDshEventToAgEvents(ev, mapperState);
-          for (const agEv of mapped) handleStreamEvent(s, agEv);
-        } catch (e) {}
-      }
-      if (s.proc === proc) {
-        s.proc = null;
-        s.processActive = false;
-      }
-      if (!mapperState.finished) {
-        mapperState.finished = true;
-        if (s._userCanceled) {
-          placeholderMsg.status = 'CANCELED';
-          s.currentAssistantMsg = null;
-          s.status = 'idle';
-          broadcast(s, 'status', { status: 'idle', processActive: false, canceled: true, assistantMessage: placeholderMsg, session: serializeSessionSummary(s) });
-          persistSessions();
-        } else if (code === 0) {
-          handleStreamEvent(s, {
-            event: 'result',
-            result: {
-              conversation_id: mapperState.sessionId || s.conversationId || '',
-              status: 'SUCCESS',
-              response: placeholderMsg.text || '',
-              error: '',
-              usage: mapperState.hasUsage ? Object.assign({}, mapperState.usage) : null,
-            },
-          });
-        } else {
-          handleStreamEvent(s, {
-            event: 'result',
-            result: {
-              conversation_id: mapperState.sessionId || s.conversationId || '',
-              status: 'ERROR',
-              response: '',
-              error: s._lastStderr || ('dsh headless 异常退出（code=' + code + ', signal=' + signal + '）'),
-            },
-          });
-        }
-      }
-    });
-
-    try {
-      proc.stdin.end(prompt);
-    } catch (writeErr) {
-      placeholderMsg.status = 'ERROR';
-      placeholderMsg.error = '写入 dsh 标准输入失败：' + (writeErr && writeErr.message ? writeErr.message : String(writeErr));
-      s.currentAssistantMsg = null;
-      s.status = 'error';
-      s.proc = null;
-      s.processActive = false;
-      broadcast(s, 'status', {
-        status: s.status,
-        processActive: false,
-        assistantMessage: placeholderMsg,
-        session: serializeSessionSummary(s),
-      });
-      persistSessions();
-      throw writeErr;
-    }
-    return proc;
-  }
-
-  function spawnCodexTurn(s, prompt, placeholderMsg) {
-    const launch = opts.codexSpawnFn
-      ? { command: opts.codexBin || 'codex', prefixArgs: [], resolvedPath: opts.codexBin || 'codex' }
-      : codexHeadless.resolveCodexLaunchSpec(opts);
-    if (!launch) {
-      throw new Error('本机未找到 codex 可执行文件，无法唤醒 Codex 会话（请安装 Codex CLI/桌面版或设置 CODEX_BIN）');
-    }
-    const execArgs = codexHeadless.buildCodexExecArgs({
-      sessionId: s.conversationId || '',
-      mode: s.mode || 'auto',
-      permissionMode: s.permissionMode || (s.mode === 'bypass' ? 'bypass' : 'workspace-write'),
-      model: (s.model && s.model !== 'codex-default') ? s.model : '',
-      effort: s.effort || '',
-      addDirs: getExtraDirs(),
-      cwd: s.cwd,
-    });
-    const fullArgs = launch.prefixArgs.concat(execArgs);
-    const wrappedCodex = wrapWorkerCommand(launch.command, fullArgs);
-    log('[codex-turn] spawn ' + launch.command + ' ' + fullArgs.join(' ') + ' cwd=' + s.cwd + (wrappedCodex.wrapped ? (' [hidden-desktop=' + wrappedCodex.desktopName + ']') : ''));
-    const proc = codexSpawnFn(wrappedCodex.command, wrappedCodex.args, {
-      cwd: s.cwd,
-      env: buildCleanAgyEnv(process.env),
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-    const mapperState = codexHeadless.createCodexTurnMapperState();
-    s.proc = proc;
-    s.processActive = true;
-    s.stdoutBuf = '';
-
-    proc.stdout.setEncoding('utf8');
-    proc.stdout.on('data', (chunk) => {
-      s.stdoutBuf += chunk;
-      let nl;
-      while ((nl = s.stdoutBuf.indexOf('\n')) >= 0) {
-        const line = s.stdoutBuf.slice(0, nl).trim();
-        s.stdoutBuf = s.stdoutBuf.slice(nl + 1);
-        if (!line) continue;
-        let ev;
-        try {
-          ev = JSON.parse(line);
-        } catch (e) {
-          log('[codex-turn] non-json stdout [' + s.id + ']: ' + line.slice(0, 160));
-          continue;
-        }
-        const mapped = codexHeadless.mapCodexEventToAgEvents(ev, mapperState);
-        for (const agEv of mapped) {
-          handleStreamEvent(s, agEv);
-        }
-      }
-    });
-
-    proc.stderr.setEncoding('utf8');
-    proc.stderr.on('data', (chunk) => {
-      const txt = String(chunk || '').trim();
-      if (!txt) return;
-      s._lastStderr = ((s._lastStderr || '') + '\n' + txt).trim().slice(-1200);
-    });
-
-    proc.on('error', (err) => {
-      log('[codex-turn] spawn error [' + s.id + ']: ' + err.message);
-      if (s.proc === proc) {
-        s.proc = null;
-        s.processActive = false;
-      }
-      if (!mapperState.finished) {
-        mapperState.finished = true;
-        handleStreamEvent(s, {
-          event: 'result',
-          result: {
-            conversation_id: mapperState.sessionId || s.conversationId || '',
-            status: 'ERROR',
-            response: '',
-            error: '启动 codex headless 失败：' + err.message,
-          },
-        });
-      }
-    });
-
-    proc.on('close', (code, signal) => {
-      log('[codex-turn] exit [' + s.id + '] code=' + code + ' signal=' + signal);
-      if (s.stdoutBuf && s.stdoutBuf.trim()) {
-        const tail = s.stdoutBuf.trim();
-        s.stdoutBuf = '';
-        try {
-          const ev = JSON.parse(tail);
-          const mapped = codexHeadless.mapCodexEventToAgEvents(ev, mapperState);
-          for (const agEv of mapped) handleStreamEvent(s, agEv);
-        } catch (e) {}
-      }
-      if (s.proc === proc) {
-        s.proc = null;
-        s.processActive = false;
-      }
-      if (!mapperState.finished) {
-        mapperState.finished = true;
-        if (s._userCanceled) {
-          placeholderMsg.status = 'CANCELED';
-          s.currentAssistantMsg = null;
-          s.status = 'idle';
-          broadcast(s, 'status', { status: 'idle', processActive: false, canceled: true, assistantMessage: placeholderMsg, session: serializeSessionSummary(s) });
-          persistSessions();
-        } else if (code === 0) {
-          handleStreamEvent(s, {
-            event: 'result',
-            result: {
-              conversation_id: mapperState.sessionId || s.conversationId || '',
-              status: 'SUCCESS',
-              response: placeholderMsg.text || mapperState.lastEmittedText || '',
-              error: '',
-              usage: mapperState.hasUsage ? Object.assign({}, mapperState.usage) : null,
-            },
-          });
-        } else {
-          handleStreamEvent(s, {
-            event: 'result',
-            result: {
-              conversation_id: mapperState.sessionId || s.conversationId || '',
-              status: 'ERROR',
-              response: '',
-              error: s._lastStderr || ('codex headless 异常退出（code=' + code + ', signal=' + signal + '）'),
-            },
-          });
-        }
-      }
-    });
-
-    try {
-      proc.stdin.end(prompt);
-    } catch (writeErr) {
-      placeholderMsg.status = 'ERROR';
-      placeholderMsg.error = '写入 codex 标准输入失败：' + (writeErr && writeErr.message ? writeErr.message : String(writeErr));
-      s.currentAssistantMsg = null;
-      s.status = 'error';
-      s.proc = null;
-      s.processActive = false;
-      broadcast(s, 'status', {
-        status: s.status,
-        processActive: false,
-        assistantMessage: placeholderMsg,
-        session: serializeSessionSummary(s),
-      });
-      persistSessions();
-      throw writeErr;
-    }
-    return proc;
-  }
+  const {
+    spawnDshTurn,
+    spawnCodexTurn,
+    spawnOpenAiCompatTurn,
+    spawnPluginHarnessTurn,
+    switchSessionHarness,
+  } = createTurnRunners({
+    opts,
+    log,
+    dshSpawnFn,
+    dshWebClient,
+    codexSpawnFn,
+    openAiCompatClient,
+    harnessRegistry,
+    wrapWorkerCommand,
+    shouldUseDshWebRpc,
+    getExtraDirs,
+    getSyncFileForSession,
+    handleStreamEvent,
+    appendMessage,
+    broadcast,
+    serializeSessionSummary,
+    persistSessions,
+    releaseProcess,
+    ensureDshSsePoller,
+    stopDshSsePoller,
+    schedulePendingQueueDrain,
+  });
 
   function createSession(params) {
     const cfg = loadConfig();
@@ -3527,153 +2879,6 @@ function createAntigravityAdapter(options) {
     sessions.set(s.id, s);
     persistSessions();
     return s;
-  }
-
-  function spawnOpenAiCompatTurn(s, prompt, placeholderMsg) {
-    const handle = openAiCompatClient.startTurn({
-      session: s,
-      conversationId: s.conversationId || ('oai_' + s.id),
-      prompt,
-      model: s.model || '',
-      effort: s.effort || '',
-      onAgEvent: (agEv) => handleStreamEvent(s, agEv),
-    });
-    s.proc = handle;
-    s.processActive = true;
-    handle.on('close', () => {
-      if (s.proc === handle) {
-        s.proc = null;
-        s.processActive = false;
-      }
-      if (s.status === 'running') {
-        s.status = s._userCanceled ? 'idle' : 'error';
-        if (placeholderMsg && placeholderMsg.status === 'RUNNING') {
-          placeholderMsg.status = s._userCanceled ? 'CANCELED' : 'ERROR';
-          if (!s._userCanceled && !placeholderMsg.error) {
-            placeholderMsg.error = 'OpenAI-Compatible 请求异常中断';
-          }
-        }
-        s.currentAssistantMsg = null;
-        broadcast(s, 'status', {
-          status: s.status,
-          processActive: false,
-          assistantMessage: placeholderMsg,
-          session: serializeSessionSummary(s),
-        });
-        persistSessions();
-        schedulePendingQueueDrain(s);
-      }
-    });
-    return handle;
-  }
-
-  function spawnPluginHarnessTurn(driver, s, prompt, placeholderMsg) {
-    if (!driver || typeof driver.startTurn !== 'function') {
-      throw new Error('插件 Harness 驱动缺少 startTurn 实现：' + (driver && driver.id));
-    }
-    const handle = driver.startTurn({
-      session: s,
-      conversationId: s.conversationId || (driver.id + '_' + s.id),
-      prompt,
-      model: s.model || '',
-      effort: s.effort || '',
-      mode: s.mode || 'bypass',
-      cwd: s.cwd,
-      onAgEvent: (agEv) => handleStreamEvent(s, agEv),
-    });
-    s.proc = handle || null;
-    s.processActive = Boolean(handle);
-    if (handle && typeof handle.on === 'function') {
-      handle.on('close', () => {
-        if (s.proc === handle) {
-          s.proc = null;
-          s.processActive = false;
-        }
-        if (s.status === 'running') {
-          s.status = s._userCanceled ? 'idle' : 'error';
-          if (placeholderMsg && placeholderMsg.status === 'RUNNING') {
-            placeholderMsg.status = s._userCanceled ? 'CANCELED' : 'ERROR';
-          }
-          s.currentAssistantMsg = null;
-          broadcast(s, 'status', {
-            status: s.status,
-            processActive: false,
-            assistantMessage: placeholderMsg,
-            session: serializeSessionSummary(s),
-          });
-          persistSessions();
-          schedulePendingQueueDrain(s);
-        }
-      });
-    }
-    return handle;
-  }
-
-  function switchSessionHarness(s, targetEngineRaw) {
-    const nextEngine = harnessRegistry.normalizeHarnessId(targetEngineRaw, '');
-    if (!nextEngine) {
-      const err = new Error('不支持的 Harness 引擎：' + String(targetEngineRaw || '(空)'));
-      err.statusCode = 400;
-      throw err;
-    }
-    if (s.status === 'running') {
-      const err = new Error('当前回合执行中，请等待完成或先点击停止后再切换后端引擎');
-      err.statusCode = 409;
-      throw err;
-    }
-    const prevEngine = harnessRegistry.normalizeHarnessId(s.engine, 'agy');
-    if (nextEngine === prevEngine) {
-      return { changed: false, message: null, session: serializeSessionSummary(s) };
-    }
-    if (!s.harnessThreads || typeof s.harnessThreads !== 'object') s.harnessThreads = {};
-    if (s.conversationId) {
-      s.harnessThreads[prevEngine] = String(s.conversationId);
-    }
-    releaseProcess(s, false);
-    if (prevEngine === 'dsh') {
-      stopDshSsePoller(s.id);
-    }
-    s.engine = nextEngine;
-    s.conversationId = String(s.harnessThreads[nextEngine] || '');
-    s.model = '';
-    s.effort = '';
-    s.permissionMode = '';
-    s.updatedAt = Date.now();
-    s.lastActivityAt = s.updatedAt;
-
-    const hasHistory = Array.isArray(s.messages) && s.messages.some((m) => m && (m.role === 'user' || m.role === 'assistant'));
-    const syncFile = getSyncFileForSession(s);
-    const handoffSummary = hasHistory
-      ? harnessRegistry.buildHandoffSummary(s, prevEngine, nextEngine, { syncFile })
-      : '';
-    s._pendingHandoff = handoffSummary
-      ? { fromEngine: prevEngine, toEngine: nextEngine, summary: handoffSummary }
-      : null;
-
-    const prevDef = harnessRegistry.getHarnessDef(prevEngine);
-    const nextDef = harnessRegistry.getHarnessDef(nextEngine);
-    const resumedThread = Boolean(s.conversationId);
-    const noticeMsg = {
-      id: 'm_' + crypto.randomBytes(6).toString('hex'),
-      role: 'system',
-      text: '🔄 已切换后端 Harness：' + prevDef.icon + ' ' + prevDef.shortLabel + ' → ' + nextDef.icon + ' ' + nextDef.shortLabel
-        + (resumedThread
-          ? '（已恢复该引擎原线程 ' + s.conversationId.slice(0, 8) + '…' + (handoffSummary ? '，下轮将附带跨引擎变更摘要' : '') + '）'
-          : (handoffSummary ? '（下轮对话将自动携带近期上下文交接摘要，时间线保持连续）' : '（新引擎线程就绪）')),
-      ts: Date.now(),
-    };
-    appendMessage(s, noticeMsg);
-    if (nextEngine === 'dsh' && s.sseClients && s.sseClients.size > 0) {
-      ensureDshSsePoller(s);
-    }
-    persistSessions();
-    broadcast(s, 'status', {
-      status: s.status,
-      processActive: s.processActive,
-      message: noticeMsg,
-      session: serializeSessionSummary(s),
-    });
-    return { changed: true, message: noticeMsg, session: serializeSessionSummary(s) };
   }
 
   function sendUserMessage(s, text, sendOpts) {

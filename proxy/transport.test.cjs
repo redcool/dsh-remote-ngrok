@@ -2,6 +2,13 @@
 const test=require('node:test'), assert=require('node:assert/strict'), vm=require('node:vm');
 const {EventEmitter}=require('node:events');
 const fs=require('node:fs'), path=require('node:path');
+function readAllClientJs() {
+  const modDir = path.join(__dirname, 'web', 'client');
+  const modParts = fs.existsSync(modDir)
+    ? fs.readdirSync(modDir).filter((f) => f.endsWith('.js')).sort().map((f) => fs.readFileSync(path.join(modDir, f), 'utf8'))
+    : [];
+  return [fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8')].concat(modParts).join('\n');
+}
 const source=fs.readFileSync(path.join(__dirname,'server.js'),'utf8');
 test('WebSocket upgrade preserves raw bytes without injecting timer frames',()=>{
   let handler, calls=0, timers=[];
@@ -56,7 +63,7 @@ test('resolveListenHost defaults to 127.0.0.1 and honors config listen_lan and e
 });
 
 test('Web AG client preserves reading scroll on reconnect/reload and avoids false CLI unavailable on network errors', () => {
-  const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+  const clientJs = readAllClientJs();
   assert.ok(clientJs.includes('ag_chat_scroll_pos_v1'));
   assert.ok(clientJs.includes('preserveScroll: true'));
   assert.ok(clientJs.includes('ngrok-skip-browser-warning'));
@@ -210,7 +217,7 @@ test('QA rail highlight sync + auto-scroll, pending reload banner, and manual de
   assert.ok(css.includes('.qa-tick-hit.active .qa-tick-bar'));
   assert.ok(css.includes('#60a5fa'));
   assert.ok(css.includes('.reload-pending-banner'));
-  const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+  const clientJs = readAllClientJs();
   assert.ok(clientJs.includes('scrollTickIntoRailView'));
   assert.ok(clientJs.includes('applyActiveQaTickDom'));
   assert.ok(clientJs.includes('openDesktopImportModal'));
@@ -311,7 +318,7 @@ test('fs-explorer Git changes & unified diff work for modified and untracked fil
     assert.ok(agSrc.includes('reload aborted during settle window'));
 
     // 校验前端桌面平齐特性契约（无自动上下文长会话提示条，保留 /compact 手动入口与单轮耗时/Token 缩写）
-    const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+    const clientJs = readAllClientJs();
     for (const sym of ['switchFilesTab', 'openGitFileDiff', 'findFileGitInfo', 'updateFilePreviewGitControls', 'toggleCurrentFileDiff', 'openImgLightbox', 'openSlashPalette', 'renderStepProgressHtml', 'formatDurationSec', 'formatCompactTokens', 'SLASH_PRESETS']) {
       assert.ok(clientJs.includes(sym), 'missing ' + sym);
     }
@@ -323,9 +330,7 @@ test('fs-explorer Git changes & unified diff work for modified and untracked fil
     assert.ok(htmlStr.includes('class="composer-side-acts"'), 'composer-side-acts wrapper must exist');
     assert.ok(htmlStr.indexOf('id="input"') < htmlStr.indexOf('id="btnUploadImg"'), 'textarea must come before upload button');
     assert.ok(htmlStr.indexOf('id="btnUploadImg"') < htmlStr.indexOf('id="btnSend"'), 'upload button must be above send button');
-    const startIdx = clientJs.indexOf('// ===== 1. Git 改动 / Diff 预览面板');
-    const endIdx = clientJs.indexOf('function initFilesPanel(', startIdx);
-    const gitSection = clientJs.slice(startIdx, endIdx);
+    const gitSection = fs.readFileSync(path.join(__dirname, 'web', 'client', 'git-diff.js'), 'utf8');
     assert.equal(/\b(const|let)\s+/.test(gitSection), false, 'git UI section must be ES5');
     assert.equal(/=>/.test(gitSection), false, 'git UI section must not use arrow functions');
   } finally {
@@ -550,13 +555,11 @@ test('per-session profile JSON store, API isolation, stale-timestamp protection 
     assert.equal(snapB.json.profile.draft, 'draft for B');
 
     // 校验前端逐会话独立 Profile 与 4 道防串台门禁均存在且严格 ES5
-    const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
+    const clientJs = readAllClientJs();
     for (const sym of ['SESSION_PROFILE_KEY_PREFIX', 'resolveSessionProfileKey', 'mergeServerSessionProfile', 'updateSessionProfile', 'renderedSessionId', 'switchingLock', 'cancelPendingScrollPosSave']) {
       assert.ok(clientJs.includes(sym), 'missing ' + sym);
     }
-    const pStart = clientJs.indexOf('// ===== 逐会话独立配置文件管理');
-    const pEnd = clientJs.indexOf('function clearSearchMarks(', pStart);
-    const profSec = clientJs.slice(pStart, pEnd);
+    const profSec = fs.readFileSync(path.join(__dirname, 'web', 'client', 'session-profile.js'), 'utf8');
     assert.equal(/\b(const|let)\s+/.test(profSec), false, 'profile manager must be ES5');
     assert.equal(/=>/.test(profSec), false, 'profile manager must not use arrow functions');
   } finally {
@@ -656,11 +659,8 @@ test('workspace @ file search, /files/search HTTP endpoint, planMode tag, circul
     for (const id of ['btnChatSearch', 'btnBus', 'btnHandoff']) {
       assert.ok(settingsHtml.includes('id="' + id + '"'), 'settingsBar missing #' + id);
     }
-    const clientJs = fs.readFileSync(path.join(__dirname, 'web', 'antigravity-client.js'), 'utf8');
-    const secStart = clientJs.indexOf('// ===== 4. 输入框底栏：分组模型+深度+额度联动选单');
-    const secEnd = clientJs.indexOf('elInput.addEventListener(\'keydown\'', secStart);
-    assert.ok(secStart > 0 && secEnd > secStart);
-    const addedJs = clientJs.slice(secStart, secEnd);
+    const addedJs = fs.readFileSync(path.join(__dirname, 'web', 'client', 'composer-pickers.js'), 'utf8');
+    assert.ok(addedJs.includes('// ===== 4. 输入框底栏：分组模型+深度+额度联动选单'));
     assert.equal(/\b(const|let)\s+/.test(addedJs), false, 'new composer picker/mention section must be ES5');
     assert.equal(/=>/.test(addedJs), false, 'new composer picker/mention section must not use arrow functions');
     assert.equal(/`/.test(addedJs), false, 'new composer picker/mention section must not use template literals');
