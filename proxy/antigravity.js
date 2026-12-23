@@ -2975,6 +2975,35 @@ function createAntigravityAdapter(options) {
   }
 
   const webAssetCache = new Map();
+  const WEB_ASSET_MIME_BY_EXT = Object.freeze({
+    '.js': 'application/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.svg': 'image/svg+xml; charset=utf-8',
+    '.png': 'image/png',
+    '.json': 'application/json; charset=utf-8',
+  });
+  const WEB_ASSETS_ROOT_RESOLVED = path.resolve(WEB_ASSETS_DIR);
+
+  function resolveWebAssetSpec(assetPath) {
+    if (!assetPath || typeof assetPath !== 'string') return null;
+    if (AG_WEB_ASSETS[assetPath]) {
+      return {
+        fullPath: path.join(WEB_ASSETS_DIR, AG_WEB_ASSETS[assetPath].file),
+        contentType: AG_WEB_ASSETS[assetPath].contentType,
+      };
+    }
+    if (!assetPath.startsWith('/ag/assets/')) return null;
+    const rel = assetPath.slice('/ag/assets/'.length);
+    if (!rel || rel.includes('..') || rel.includes('\\') || rel.startsWith('/') || !/^[A-Za-z0-9._/-]+$/.test(rel)) {
+      return null;
+    }
+    const ext = path.extname(rel).toLowerCase();
+    const contentType = WEB_ASSET_MIME_BY_EXT[ext];
+    if (!contentType) return null;
+    const fullPath = path.resolve(WEB_ASSETS_ROOT_RESOLVED, rel);
+    if (!fullPath.startsWith(WEB_ASSETS_ROOT_RESOLVED + path.sep)) return null;
+    return { fullPath, contentType };
+  }
 
   function getWebAssetVersionStamp() {
     let stamp = 0;
@@ -2984,15 +3013,26 @@ function createAntigravityAdapter(options) {
         stamp = Math.max(stamp, Math.floor(st.mtimeMs));
       } catch (e) {}
     }
+    try {
+      const clientDir = path.join(WEB_ASSETS_DIR, 'client');
+      if (fs.existsSync(clientDir)) {
+        for (const name of fs.readdirSync(clientDir)) {
+          if (!name.endsWith('.js') && !name.endsWith('.css')) continue;
+          const st = fs.statSync(path.join(clientDir, name));
+          stamp = Math.max(stamp, Math.floor(st.mtimeMs));
+        }
+      }
+    } catch (e) {}
     return stamp > 0 ? stamp.toString(36) : '0';
   }
 
   function readWebAssetBundle(assetPath) {
-    const spec = AG_WEB_ASSETS[assetPath];
+    const spec = resolveWebAssetSpec(assetPath);
     if (!spec) return null;
-    const fullPath = path.join(WEB_ASSETS_DIR, spec.file);
+    const fullPath = spec.fullPath;
     try {
       const st = fs.statSync(fullPath);
+      if (!st.isFile()) return null;
       const cached = webAssetCache.get(fullPath);
       if (cached && cached.mtimeMs === st.mtimeMs) return cached;
       const rawBuf = fs.readFileSync(fullPath);

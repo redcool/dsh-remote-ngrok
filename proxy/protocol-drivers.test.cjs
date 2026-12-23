@@ -68,7 +68,9 @@ function callApi(adapter, method, url, body) {
         });
       },
     };
-    Promise.resolve(adapter.handleRequest(req, res)).catch(reject);
+    Promise.resolve(adapter.handleRequest(req, res)).then((handled) => {
+      if (handled === false) resolve({ status: 404, headers: {}, raw: '', json: () => ({}) });
+    }).catch(reject);
   });
 }
 
@@ -348,6 +350,13 @@ test('Modular frontend web/client/*.js assets: all 8 modules serve HTTP 200 + ET
       assert.equal(/=>/.test(r.raw), false, f + ' must not use arrow functions');
       new Function(r.raw);
     }
+    // Dynamic asset resolver blocks path traversal and non-whitelisted extensions cleanly with 404
+    const trav = await callApi(adapter, 'GET', '/ag/assets/client/..%2f..%2fconfig.json');
+    assert.equal(trav.status, 404);
+    const badExt = await callApi(adapter, 'GET', '/ag/assets/antigravity.html');
+    assert.equal(badExt.status, 404);
+    const missing = await callApi(adapter, 'GET', '/ag/assets/client/nonexistent-mod.js');
+    assert.equal(missing.status, 404);
   } finally {
     adapter.shutdown();
     fs.rmSync(tmp, { recursive: true, force: true });

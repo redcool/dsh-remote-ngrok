@@ -94,7 +94,7 @@ async function handleSystemRoutes(req, res, u, p, ctx) {
     return true;
   }
 
-  if (AG_WEB_ASSETS[p] && req.method === 'GET') {
+  if (p.startsWith('/ag/assets/') && req.method === 'GET') {
     res.__tag = 'ag-asset';
     const assetBundle = readWebAssetBundle(p);
     if (!assetBundle) {
