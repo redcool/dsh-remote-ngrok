@@ -251,6 +251,7 @@
     }
 
     var signedIn = !!d.signedIn;
+    var groups = Array.isArray(d.groups) ? d.groups : [];
     var avatarLetter = formatAccountAvatarLetter(d.email, signedIn);
     var emailText = signedIn ? (d.email || '已登录（未返回邮箱）') : '尚未登录账号';
     var providerText = signedIn

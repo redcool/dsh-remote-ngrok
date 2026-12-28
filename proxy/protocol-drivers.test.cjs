@@ -376,7 +376,7 @@ test('Codex subscription quota reader & adaptive bottom-left card + ArrowUp draf
   }), 'utf8');
   fs.writeFileSync(path.join(codexHome, 'config.toml'), 'model = "gpt-5.4"\n', 'utf8');
 
-  const nowMs = Date.UTC(2026, 11, 23, 8, 0, 0);
+  const nowMs = Date.now();
   const futureReset5h = Math.floor((nowMs + 2 * 3600 * 1000) / 1000);
   const pastResetWk = Math.floor((nowMs - 60 * 1000) / 1000);
   fs.writeFileSync(path.join(sessDayDir, 'rollout-2026-12-23T08-00-00-test.jsonl'), [

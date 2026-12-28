@@ -19,6 +19,12 @@
     var syncActiveSessionIntoList = deps.syncActiveSessionIntoList;
     var lightboxState = deps.lightboxState;
     var closeImgLightbox = deps.closeImgLightbox;
+    var getQuotaLevelClass = deps.getQuotaLevelClass || function(pct) {
+      if (pct === null || pct === undefined || isNaN(pct)) return '';
+      if (pct <= 15) return 'danger';
+      if (pct <= 35) return 'warn';
+      return '';
+    };
     var elInput = deps.elInput;
     var elSelMode = deps.elSelMode;
     var elSelModel = deps.elSelModel;

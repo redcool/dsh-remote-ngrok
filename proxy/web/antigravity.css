@@ -731,7 +731,7 @@ mark.file-hit.cur{background:#fde047;color:#0f172a;box-shadow:0 0 0 1.5px #f59e0
 .acct-oauth-status.ok{color:#6ee7b7}
 
 /* ===== 模型分组选单、@文件补全浮层与 Plan 一键审批条 ===== */
-.model-pop,.mention-pop{display:none;position:absolute;left:12px;right:12px;bottom:calc(100% + 6px);max-width:460px;max-height:360px;overflow-y:auto;background:#141a28;border:1px solid #2f4062;border-radius:12px;box-shadow:0 12px 30px rgba(0,0,0,.55);padding:6px;z-index:48}
+.model-pop,.mention-pop{display:none;position:absolute;left:12px;right:12px;bottom:calc(100% + 6px);max-width:460px;max-height:min(360px,60vh);max-height:min(360px,60dvh);overflow-y:auto;-webkit-overflow-scrolling:touch;background:#141a28;border:1px solid #2f4062;border-radius:12px;box-shadow:0 12px 30px rgba(0,0,0,.55);padding:6px;z-index:48}
 .model-pop.open,.mention-pop.open{display:block}
 .model-pop-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 6px 6px;border-bottom:1px solid #222d44;margin-bottom:4px;font-size:12px;color:#dce6f8;font-weight:600}
 .model-grp-hdr{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 6px 3px;font-size:10.5px;font-weight:700;color:#7fa3e6;letter-spacing:.03em}
@@ -763,7 +763,7 @@ mark.file-hit.cur{background:#fde047;color:#0f172a;box-shadow:0 0 0 1.5px #f59e0
 .harness-pill.is-agy{border-color:#3556a3;color:#c7ddff}
 .harness-pill.is-dsh{border-color:#26697d;color:#a5f3fc;background:#102531}
 .harness-pill.is-codex{border-color:#7c5b1e;color:#fde68a;background:#2a2110}
-.harness-pop{display:none;position:absolute;left:12px;right:12px;bottom:calc(100% + 6px);max-width:420px;max-height:360px;overflow-y:auto;background:#141a28;border:1px solid #2f4062;border-radius:12px;box-shadow:0 12px 30px rgba(0,0,0,.55);padding:6px;z-index:49}
+.harness-pop{display:none;position:absolute;left:12px;right:12px;bottom:calc(100% + 6px);max-width:420px;max-height:min(360px,60vh);max-height:min(360px,60dvh);overflow-y:auto;-webkit-overflow-scrolling:touch;background:#141a28;border:1px solid #2f4062;border-radius:12px;box-shadow:0 12px 30px rgba(0,0,0,.55);padding:6px;z-index:49}
 .harness-pop.open{display:block}
 .harness-opt{width:100%;display:flex;align-items:flex-start;justify-content:space-between;gap:8px;padding:8px 9px;border:1px solid transparent;border-radius:9px;background:transparent;color:#dce6f8;text-align:left;cursor:pointer;margin-bottom:3px}
 .harness-opt:hover{background:#1b263d;border-color:#2c3f66}

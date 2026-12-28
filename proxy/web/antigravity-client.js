@@ -7663,6 +7663,7 @@
     syncActiveSessionIntoList: syncActiveSessionIntoList,
     lightboxState: lightboxState, closeImgLightbox: closeImgLightbox,
     getAccountState: function() { return accountState; },
+    getQuotaLevelClass: function(pct) { return (_acctCtrl && _acctCtrl.getQuotaLevelClass) ? _acctCtrl.getQuotaLevelClass(pct) : ''; },
     elInput: elInput, elSelMode: elSelMode, elSelModel: elSelModel,
     elBtnHarnessPicker: elBtnHarnessPicker, elBtnModeToggle: elBtnModeToggle, elBtnModelPicker: elBtnModelPicker
   });
@@ -8256,7 +8257,15 @@
           return;
         }
       }
-      var deskMatch = findLatestDesktopForProject(reqProj);
+      var deskMatch = null;
+      if (Array.isArray(state.desktopConversations)) {
+        for (var di = 0; di < state.desktopConversations.length; di++) {
+          if (state.desktopConversations[di] && state.desktopConversations[di].projectId === reqProj) {
+            deskMatch = state.desktopConversations[di];
+            break;
+          }
+        }
+      }
       if (deskMatch) {
         createAndOpenSession({
           projectId: reqProj,
