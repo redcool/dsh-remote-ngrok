@@ -158,10 +158,19 @@
         }
       }
     }
-    if (!lbl) lbl = id ? id : '默认模型';
-    lbl = lbl.replace(/^Gemini 4\s+/i, '').replace(/^Claude\s+/i, 'Claude ');
-    if (effort) lbl += ' · ' + effort;
+    if (!lbl) lbl = id ? id : 'CLI 默认';
+    lbl = lbl.replace(/^Gemini 4\s+/i, '').replace(/^Gemini\s+/i, '').replace(/^Claude\s+/i, 'Claude ');
+    if (effort && lbl.toLowerCase().indexOf('(' + String(effort).toLowerCase() + ')') < 0) {
+      lbl += ' · ' + effort;
+    }
     return lbl;
+  }
+
+  function formatModelSourceLabel(src) {
+    if (src === 'session') return '会话指定';
+    if (src === 'role') return '角色默认';
+    if (src === 'global') return '全局默认';
+    return 'CLI 默认';
   }
 
   function classifyModelFamily(m) {
@@ -171,6 +180,7 @@
     if (id.indexOf('orchestrator') >= 0 || lbl.indexOf('orchestrator') >= 0) return { family: 'Orchestrator', quotaHint: 'gemini' };
     if (id.indexOf('neon') >= 0) return { family: 'Gemini 4 Neon', quotaHint: 'gemini' };
     if (id.indexOf('carbon') >= 0) return { family: 'Gemini 4 Carbon', quotaHint: 'gemini' };
+    if (id.indexOf('helium') >= 0 || lbl.indexOf('helium') >= 0) return { family: 'Gemini Helium', quotaHint: 'gemini' };
     if (id.indexOf('hydrogen') >= 0) return { family: 'Gemini 4 Hydrogen', quotaHint: 'gemini' };
     return { family: '其他模型', quotaHint: 'gemini' };
   }
@@ -343,8 +353,11 @@
         elBtnModelPicker.textContent = (hMeta.icon || '🌐') + ' ' + engShort + (curEffort ? (' · ' + curEffort) : '') + ' ▾';
         elBtnModelPicker.title = '当前 ' + hMeta.label + ' 模型：' + (rawEngM || '默认') + '（点击切换或自定义输入）';
       } else {
-        elBtnModelPicker.textContent = '✦ ' + formatShortModelLabel(curModel, curEffort) + ' ▾';
-        elBtnModelPicker.title = '当前模型：' + (curModel || 'CLI 默认') + (curEffort ? (' · 深度 ' + curEffort) : '') + '（点击切换）';
+        var effAgyModel = (s && (s.model || s.effectiveModel)) ? (s.model || s.effectiveModel) : curModel;
+        var srcAgy = (s && s.modelSource) ? s.modelSource : (effAgyModel ? 'session' : 'cli');
+        var agyShort = formatShortModelLabel(effAgyModel, curEffort);
+        elBtnModelPicker.textContent = '✦ ' + agyShort + (srcAgy === 'role' ? ' · 角色' : '') + ' ▾';
+        elBtnModelPicker.title = '当前生效模型：' + (effAgyModel || 'CLI 默认') + '（来源：' + formatModelSourceLabel(srcAgy) + (curEffort ? (' · 深度 ' + curEffort) : '') + '，点击切换或设为角色默认）';
       }
     }
     if (elBtnModeToggle) {
@@ -534,7 +547,6 @@
             projectId: newSessModalState.projId,
             title: titleVal,
             engine: chosenEngine,
-            model: chosenEngine === 'agy' ? (elSelModel ? elSelModel.value : '') : '',
             mode: elSelMode ? elSelMode.value : 'bypass'
           });
           return;
@@ -595,30 +607,58 @@
         if (t.getAttribute) {
           var pickModel = t.getAttribute('data-pick-model');
           if (pickModel !== null) {
+            var chkEl = pop.querySelector('#chkSaveAsRoleDefault');
+            var saveRoleDef = Boolean(chkEl && chkEl.checked);
             closeModelPicker();
             if (state.activeId) {
-              applySessionSettingsPatch({ model: pickModel }, '已切换模型：' + formatShortModelLabel(pickModel, ''));
+              var patchObj = { model: pickModel };
+              if (saveRoleDef) patchObj.saveAsRoleDefault = true;
+              var roleLbl = (state.activeSession && (state.activeSession.projectName || state.activeSession.projectId)) || '当前角色';
+              var msgTxt = saveRoleDef
+                ? (pickModel ? ('已切换并设为「' + roleLbl + '」默认模型：' + formatShortModelLabel(pickModel, '')) : ('已清除「' + roleLbl + '」角色默认模型'))
+                : (pickModel ? ('已切换模型：' + formatShortModelLabel(pickModel, '')) : '已恢复跟随角色 / CLI 默认模型');
+              applySessionSettingsPatch(patchObj, msgTxt);
             } else {
               elSelModel.value = pickModel;
               updateComposerMetaBar();
             }
             return;
           }
+          if (t.id === 'btnSaveCurAsRoleDefault') {
+            var actS = state.activeSession;
+            if (!state.activeId || !actS || !actS.projectId) return;
+            var modelToPin = String(actS.model || actS.effectiveModel || '').trim();
+            var pinRoleLbl = actS.projectName || actS.projectId;
+            closeModelPicker();
+            applySessionSettingsPatch(
+              { model: modelToPin, saveAsRoleDefault: true },
+              modelToPin ? ('📌 已将「' + formatShortModelLabel(modelToPin, '') + '」设为「' + pinRoleLbl + '」默认模型') : ('已清除「' + pinRoleLbl + '」角色默认模型')
+            );
+            return;
+          }
           var pickEffort = t.getAttribute('data-pick-effort');
           if (pickEffort !== null) {
+            var chkEf = pop.querySelector('#chkSaveAsRoleDefault');
+            var saveEfRole = Boolean(chkEf && chkEf.checked);
             closeModelPicker();
             if (state.activeId) {
-              applySessionSettingsPatch({ effort: pickEffort }, '已更新思考深度：' + (pickEffort || '默认'));
+              var efPatch = { effort: pickEffort };
+              if (saveEfRole) efPatch.saveAsRoleDefault = true;
+              applySessionSettingsPatch(efPatch, '已更新思考深度：' + (pickEffort || '默认'));
             }
             return;
           }
           if (t.id === 'btnApplyCustomModel') {
             var inp = pop.querySelector('#customModelInput');
             var customVal = inp ? String(inp.value || '').trim() : '';
+            var chkCustom = pop.querySelector('#chkSaveAsRoleDefault');
+            var saveCustomRole = Boolean(chkCustom && chkCustom.checked);
             if (customVal) {
               closeModelPicker();
               if (state.activeId) {
-                applySessionSettingsPatch({ model: customVal }, '已切换自定义模型：' + customVal);
+                var cPatch = { model: customVal };
+                if (saveCustomRole) cPatch.saveAsRoleDefault = true;
+                applySessionSettingsPatch(cPatch, (saveCustomRole ? '📌 已切换并设为角色默认模型：' : '已切换自定义模型：') + customVal);
               } else {
                 updateComposerMetaBar();
               }
@@ -658,6 +698,20 @@
       out += '<button class="effort-chip' + (curEffort === ef.id ? ' active' : '') + '" type="button" data-pick-effort="' + escHtml(ef.id) + '">' + escHtml(ef.label) + '</button>';
     }
     return out + '</div>';
+  }
+
+  function buildRoleDefaultBarHtml(s) {
+    if (!s || !s.projectId) return '';
+    var roleName = s.projectName || s.projectId;
+    var curRoleDef = s.roleDefaultModel ? formatShortModelLabel(s.roleDefaultModel, '') : '未设';
+    var effM = s.model || s.effectiveModel || '';
+    return '<div class="model-role-def-bar">' +
+      '<label class="model-role-def-chk" title="勾选后，点击上方任意模型将同步保存到 config.json 作为该角色默认模型">' +
+        '<input type="checkbox" id="chkSaveAsRoleDefault">' +
+        '<span>📌 同时设为「' + escHtml(roleName) + '」默认（当前：' + escHtml(curRoleDef) + '）</span>' +
+      '</label>' +
+      (effM ? '<button class="btn sm" id="btnSaveCurAsRoleDefault" type="button" title="将当前生效模型持久化为本角色默认模型">存为默认</button>' : '') +
+    '</div>';
   }
 
   function renderModelPicker() {
@@ -705,6 +759,7 @@
       }
       dHtml += buildEffortBarHtml(curEffort);
       dHtml += buildCustomModelInputHtml(curModel, '自定义 DSH 模型（如 provider::model）');
+      dHtml += buildRoleDefaultBarHtml(s);
       pop.innerHTML = dHtml;
       return;
     }
@@ -726,6 +781,7 @@
       }
       cHtml += buildEffortBarHtml(curEffort);
       cHtml += buildCustomModelInputHtml(curModel, '输入任意 Codex 模型名（回车生效）');
+      cHtml += buildRoleDefaultBarHtml(s);
       pop.innerHTML = cHtml;
       return;
     }
@@ -765,13 +821,17 @@
         pHtml += buildEffortBarHtml(curEffort);
       }
       pHtml += buildCustomModelInputHtml(curModel, '输入任意模型 ID（如 provider::model 或 deepseek-chat）');
+      pHtml += buildRoleDefaultBarHtml(s);
       pop.innerHTML = pHtml;
       return;
     }
 
     var list = Array.isArray(state.models) ? state.models : [];
+    var effModel = (s && (s.model || s.effectiveModel)) ? (s.model || s.effectiveModel) : curModel;
+    var modelSrc = (s && s.modelSource) ? s.modelSource : (curModel ? 'session' : 'cli');
+    var roleDefM = (s && s.roleDefaultModel) ? s.roleDefaultModel : '';
 
-    var groupOrder = ['Gemini 4 Neon', 'Gemini 4 Carbon', 'Gemini 4 Hydrogen', 'Orchestrator', 'Claude 5.5', '其他模型'];
+    var groupOrder = ['Gemini 4 Neon', 'Gemini 4 Carbon', 'Gemini Helium', 'Gemini 4 Hydrogen', 'Orchestrator', 'Claude 5.5', '其他模型'];
     var buckets = {};
     var hintByGrp = {};
     for (var i = 0; i < list.length; i++) {
@@ -783,8 +843,14 @@
       hintByGrp[cls.family] = cls.quotaHint;
     }
 
-    var html = '<div class="model-pop-head"><span>✦ 切换会话模型</span><span style="font-size:11px;color:#8a9ab8">下轮对话立即生效</span></div>';
-    html += '<button class="model-opt' + (!curModel ? ' active' : '') + '" type="button" data-pick-model=""><span>CLI 默认模型</span><span class="model-opt-id">' + (!curModel ? '✓' : 'auto') + '</span></button>';
+    var headSub = effModel
+      ? ('当前：' + formatShortModelLabel(effModel, '') + ' · ' + formatModelSourceLabel(modelSrc))
+      : '下轮对话立即生效';
+    var html = '<div class="model-pop-head"><span>✦ 切换会话模型</span><span class="model-src-badge">' + escHtml(headSub) + '</span></div>';
+    var inheritTitle = roleDefM
+      ? ('📌 跟随角色默认（' + formatShortModelLabel(roleDefM, '') + '）')
+      : '跟随 CLI / 全局默认';
+    html += '<button class="model-opt' + (!curModel ? ' active' : '') + '" type="button" data-pick-model=""><span>' + escHtml(inheritTitle) + '</span><span class="model-opt-id">' + (!curModel ? '✓' : 'inherit') + '</span></button>';
 
     for (var gi = 0; gi < groupOrder.length; gi++) {
       var gName = groupOrder[gi];
@@ -796,20 +862,18 @@
       for (var mi = 0; mi < items.length; mi++) {
         var it = items[mi];
         var isAct = curModel === it.id;
-        html += '<button class="model-opt' + (isAct ? ' active' : '') + '" type="button" data-pick-model="' + escHtml(it.id) + '">' +
+        var isInheritedEff = !curModel && effModel === it.id;
+        var rowCls = 'model-opt' + (isAct ? ' active' : (isInheritedEff ? ' is-inherited' : ''));
+        var idTag = isAct ? '✓ 当前' : (isInheritedEff ? '📌 生效中' : escHtml(it.id));
+        html += '<button class="' + rowCls + '" type="button" data-pick-model="' + escHtml(it.id) + '">' +
           '<span>' + escHtml(it.label || it.id) + '</span>' +
-          '<span class="model-opt-id">' + (isAct ? '✓' : escHtml(it.id)) + '</span>' +
+          '<span class="model-opt-id">' + idTag + '</span>' +
         '</button>';
       }
     }
 
-    html += '<div class="model-effort-bar"><span class="model-effort-lbl">思考深度</span>';
-    for (var ei = 0; ei < EFFORT_OPTIONS.length; ei++) {
-      var ef = EFFORT_OPTIONS[ei];
-      var efAct = curEffort === ef.id;
-      html += '<button class="effort-chip' + (efAct ? ' active' : '') + '" type="button" data-pick-effort="' + escHtml(ef.id) + '">' + escHtml(ef.label) + '</button>';
-    }
-    html += '</div>';
+    html += buildEffortBarHtml(curEffort);
+    html += buildRoleDefaultBarHtml(s);
     pop.innerHTML = html;
   }
 
@@ -1058,6 +1122,7 @@
       updateComposerMetaBar: updateComposerMetaBar,
       closeHarnessPicker: closeHarnessPicker,
       openNewSessionModal: openNewSessionModal,
+      formatShortModelLabel: formatShortModelLabel,
       renderModelPicker: renderModelPicker,
       closeModelPicker: closeModelPicker,
       closeMentionPalette: closeMentionPalette,

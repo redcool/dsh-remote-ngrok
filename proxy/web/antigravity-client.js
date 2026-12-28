@@ -452,6 +452,11 @@
     else if (s.engine === 'openai-responses') parts.push('🧩 Resp');
     else if (s.engine === 'anthropic') parts.push('🧠 Claude');
     else parts.push('✦ AGY');
+    var hdrModelId = (s.model || s.effectiveModel || '');
+    if (hdrModelId) {
+      var hdrModelShort = (typeof formatShortModelLabel === 'function') ? formatShortModelLabel(hdrModelId, s.effort || '') : hdrModelId;
+      parts.push(hdrModelShort + (s.modelSource === 'role' ? '·角色默认' : ''));
+    }
     if (s.status === 'running') parts.push('执行中...');
     else if (s.processActive) parts.push('常驻就绪');
     else parts.push('待机');
@@ -3926,7 +3931,6 @@
         engine: (rec.engine === 'codex' || /codex/i.test(rec.platform || '')) ? 'codex' : ((rec.engine === 'dsh' || /dsh/i.test(rec.platform || '')) ? 'dsh' : undefined),
         source: targetSrc === 'app' ? 'app' : 'cli',
         title: targetTitle,
-        model: elSelModel.value,
         mode: elSelMode.value
       }).then(function(sess) {
         if (sess) fillRecoveryPromptIntoInput(promptText, label);
@@ -4039,13 +4043,14 @@
       if (eng === 'agy') {
         state.models = list;
         var cur = state.activeSession ? (state.activeSession.model || '') : '';
-        var html = '<option value="">CLI 默认</option>';
+        var html = '<option value="">继承角色 / CLI 默认</option>';
         for (var i = 0; i < state.models.length; i++) {
           var m = state.models[i];
           html += '<option value="' + escHtml(m.id) + '">' + escHtml(m.label + ' (' + m.id + ')') + '</option>';
         }
         elSelModel.innerHTML = html;
         elSelModel.value = cur;
+        updateHeader();
       }
       if (typeof updateComposerMetaBar === 'function') updateComposerMetaBar();
       if (typeof cb === 'function') cb(state.modelsByEngine[eng]);
@@ -6287,7 +6292,6 @@
             syncFromDesktop: isSync,
             cwd: cwd || undefined,
             title: title,
-            model: elSelModel.value,
             mode: elSelMode.value
           });
           showToast(isSync ? ('正在同步桌面会话「' + (title || cid.slice(0, 8)) + '」...') : ('正在导入桌面会话「' + (title || cid.slice(0, 8)) + '」...'));
@@ -6591,7 +6595,6 @@
               source: 'app',
               syncFromDesktop: true,
               title: curT,
-              model: elSelModel.value,
               mode: elSelMode.value
             });
           } else if (sAct === 'delete' && sId) {
@@ -7437,11 +7440,26 @@
     if (patch && typeof patch.model === 'string') body.model = patch.model;
     if (patch && typeof patch.mode === 'string') body.mode = patch.mode;
     if (patch && typeof patch.effort === 'string') body.effort = patch.effort;
+    if (patch && patch.saveAsRoleDefault === true) body.saveAsRoleDefault = true;
     return api('POST', '/ag/api/sessions/' + encodeURIComponent(state.activeId) + '/settings', body).then(function(d) {
       if (d && d.session && state.activeSession) {
         if (typeof d.session.model === 'string') state.activeSession.model = d.session.model;
         if (typeof d.session.mode === 'string') state.activeSession.mode = d.session.mode;
         if (typeof d.session.effort === 'string') state.activeSession.effort = d.session.effort;
+        if (typeof d.session.effectiveModel === 'string') state.activeSession.effectiveModel = d.session.effectiveModel;
+        if (typeof d.session.modelSource === 'string') state.activeSession.modelSource = d.session.modelSource;
+        if (typeof d.session.effectiveEffort === 'string') state.activeSession.effectiveEffort = d.session.effectiveEffort;
+        if (typeof d.session.roleDefaultModel === 'string') state.activeSession.roleDefaultModel = d.session.roleDefaultModel;
+        if (typeof d.session.roleDefaultEffort === 'string') state.activeSession.roleDefaultEffort = d.session.roleDefaultEffort;
+        if (d.roleDefaultSaved && state.activeSession.projectId && Array.isArray(state.projects)) {
+          for (var pi = 0; pi < state.projects.length; pi++) {
+            if (state.projects[pi] && state.projects[pi].id === state.activeSession.projectId) {
+              state.projects[pi].defaultModel = state.activeSession.roleDefaultModel || '';
+              state.projects[pi].defaultEffort = state.activeSession.roleDefaultEffort || '';
+              break;
+            }
+          }
+        }
         elSelModel.value = state.activeSession.model || '';
         elSelMode.value = state.activeSession.mode || 'bypass';
         updateHeader();
@@ -7681,6 +7699,7 @@
   var updateComposerMetaBar = _cpCtrl.updateComposerMetaBar;
   var closeHarnessPicker = _cpCtrl.closeHarnessPicker;
   var openNewSessionModal = _cpCtrl.openNewSessionModal;
+  var formatShortModelLabel = _cpCtrl.formatShortModelLabel;
   var renderModelPicker = _cpCtrl.renderModelPicker;
   var closeModelPicker = _cpCtrl.closeModelPicker;
   var closeMentionPalette = _cpCtrl.closeMentionPalette;
@@ -7971,7 +7990,6 @@
               engine: /codex/i.test(fPlat) ? 'codex' : (/dsh/i.test(fPlat) ? 'dsh' : undefined),
               source: fSrc === 'app' ? 'app' : 'cli',
               title: fTitle,
-              model: elSelModel.value,
               mode: elSelMode.value
             });
           }
@@ -8002,7 +8020,6 @@
             source: 'app',
             syncFromDesktop: true,
             title: t.getAttribute('data-title') || '',
-            model: elSelModel.value,
             mode: elSelMode.value
           });
           return;
@@ -8015,7 +8032,6 @@
             conversationId: openDesk,
             source: 'app',
             title: t.getAttribute('data-title') || '',
-            model: elSelModel.value,
             mode: elSelMode.value
           });
           return;
@@ -8028,7 +8044,6 @@
             conversationId: openCli,
             source: 'cli',
             title: t.getAttribute('data-title') || '',
-            model: elSelModel.value,
             mode: elSelMode.value
           });
           return;

@@ -741,6 +741,12 @@ mark.file-hit.cur{background:#fde047;color:#0f172a;box-shadow:0 0 0 1.5px #f59e0
 .model-opt{width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border:0;border-radius:8px;background:transparent;color:#d8e3f8;font-size:12.5px;text-align:left;cursor:pointer}
 .model-opt:hover{background:#1d2840;color:#fff}
 .model-opt.active{background:#1e3057;color:#fff;font-weight:600}
+.model-opt.is-inherited{background:rgba(30,48,87,.52);color:#e6f0ff;border:1px solid rgba(91,136,255,.35)}
+.model-src-badge{font-size:11px;color:#93c5fd;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:62%;text-align:right}
+.model-role-def-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 6px 3px;margin-top:5px;border-top:1px solid #222d44}
+.model-role-def-chk{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:#b8c8e6;cursor:pointer;min-width:0;flex:1}
+.model-role-def-chk input{margin:0;accent-color:#4b77f5;flex:0 0 auto}
+.model-role-def-chk span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .model-opt-id{font-family:ui-monospace,Menlo,monospace;font-size:10.5px;color:#7f92b4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .model-effort-bar{display:flex;align-items:center;flex-wrap:wrap;gap:5px;padding:7px 6px 3px;margin-top:5px;border-top:1px solid #222d44}
 .model-effort-lbl{font-size:11px;color:#8a9ab8;margin-right:2px}

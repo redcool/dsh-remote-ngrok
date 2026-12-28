@@ -1011,9 +1011,181 @@ function createAntigravityAdapter(options) {
           cwd: String(p.cwd),
           syncFile: p.sync_file ? String(p.sync_file) : '',
           defaultConversationId: p.default_conversation_id ? String(p.default_conversation_id) : '',
+          defaultModel: p.default_model ? String(p.default_model).trim() : '',
+          defaultEffort: (p.default_effort && ALLOWED_EFFORTS.has(String(p.default_effort).trim())) ? String(p.default_effort).trim() : '',
           exists,
         };
       });
+  }
+
+  function resolveRoleDefaultModel(roleId, projHint, cfgHint) {
+    const cleanRoleId = String(roleId || '').trim();
+    const cfg = cfgHint || loadConfig();
+    let proj = projHint || null;
+    if (!proj && cleanRoleId) {
+      proj = getProjects().find((p) => p.id === cleanRoleId) || null;
+    }
+    let model = '';
+    let effort = '';
+    if (proj) {
+      model = String(proj.defaultModel || proj.default_model || '').trim();
+      const pe = String(proj.defaultEffort || proj.default_effort || '').trim();
+      if (ALLOWED_EFFORTS.has(pe)) effort = pe;
+    }
+    if (cleanRoleId && cfg && cfg.role_models && typeof cfg.role_models === 'object') {
+      const rm = cfg.role_models[cleanRoleId];
+      if (!model && typeof rm === 'string') {
+        model = rm.trim();
+      } else if (rm && typeof rm === 'object') {
+        if (!model && typeof rm.model === 'string') model = rm.model.trim();
+        const re = typeof rm.effort === 'string' ? rm.effort.trim() : '';
+        if (!effort && ALLOWED_EFFORTS.has(re)) effort = re;
+      }
+    }
+    return { model, effort };
+  }
+
+  function resolveEffectiveSessionModel(s, projHint) {
+    const cfg = loadConfig();
+    const engine = (s && s.engine) ? String(s.engine) : 'agy';
+    const roleId = (s && s.projectId) ? String(s.projectId) : (projHint && projHint.id ? String(projHint.id) : '');
+    const roleDef = resolveRoleDefaultModel(roleId, projHint, cfg);
+    const sessionModel = String((s && s.model) || '').trim();
+    const sessionEffort = String((s && s.effort) || '').trim();
+    const globalModel = engine === 'agy' ? String((cfg && cfg.default_model) || '').trim() : '';
+    let effectiveModel = '';
+    let modelSource = 'cli';
+    if (sessionModel) {
+      effectiveModel = sessionModel;
+      modelSource = 'session';
+    } else if (roleDef.model) {
+      effectiveModel = roleDef.model;
+      modelSource = 'role';
+    } else if (globalModel) {
+      effectiveModel = globalModel;
+      modelSource = 'global';
+    }
+    const effectiveEffort = sessionEffort || roleDef.effort || '';
+    return {
+      effectiveModel,
+      modelSource,
+      effectiveEffort,
+      roleDefaultModel: roleDef.model,
+      roleDefaultEffort: roleDef.effort,
+      globalDefaultModel: globalModel,
+    };
+  }
+
+  function saveRoleDefaultModel(roleId, rawModel, rawEffort) {
+    const cleanRoleId = String(roleId || '').trim();
+    if (!cleanRoleId || !/^[A-Za-z0-9_-]+$/.test(cleanRoleId)) {
+      const err = new Error('角色 ID 非法或为空');
+      err.statusCode = 400;
+      throw err;
+    }
+    const cleanModel = typeof rawModel === 'string' ? rawModel.trim() : '';
+    const hasEffort = typeof rawEffort === 'string';
+    const cleanEffort = hasEffort ? rawEffort.trim() : '';
+    if (hasEffort && !ALLOWED_EFFORTS.has(cleanEffort)) {
+      const err = new Error('不支持的思考深度：' + cleanEffort);
+      err.statusCode = 400;
+      throw err;
+    }
+
+    let matchedProject = false;
+    mutateAntigravityConfig((ag) => {
+      const projList = Array.isArray(ag.projects) ? ag.projects : [];
+      const projEntry = projList.find((p) => p && String(p.id) === cleanRoleId);
+      if (projEntry) {
+        matchedProject = true;
+        projEntry.default_model = cleanModel;
+        if (hasEffort) {
+          if (cleanEffort) projEntry.default_effort = cleanEffort;
+          else delete projEntry.default_effort;
+        }
+        if (ag.role_models && typeof ag.role_models === 'object' && Object.prototype.hasOwnProperty.call(ag.role_models, cleanRoleId)) {
+          delete ag.role_models[cleanRoleId];
+        }
+      } else {
+        if (!ag.role_models || typeof ag.role_models !== 'object') ag.role_models = {};
+        if (!cleanModel && (!hasEffort || !cleanEffort)) {
+          delete ag.role_models[cleanRoleId];
+        } else if (hasEffort && cleanEffort) {
+          ag.role_models[cleanRoleId] = { model: cleanModel, effort: cleanEffort };
+        } else {
+          ag.role_models[cleanRoleId] = cleanModel;
+        }
+      }
+    });
+
+    const updatedSessions = [];
+    for (const sess of sessions.values()) {
+      if (!sess || sess.projectId !== cleanRoleId) continue;
+      if (!sess.model) {
+        const nextInfo = resolveEffectiveSessionModel(sess);
+        if (sess.processActive && sess.status !== 'running' && (sess.engine || 'agy') === 'agy') {
+          if ((sess._spawnedModel || '') !== nextInfo.effectiveModel || (sess._spawnedEffort || '') !== nextInfo.effectiveEffort) {
+            releaseProcess(sess, false);
+          }
+        }
+        broadcast(sess, 'status', { status: sess.status, processActive: sess.processActive, session: serializeSessionSummary(sess) });
+        updatedSessions.push(sess.id);
+      }
+    }
+
+    const latestDef = resolveRoleDefaultModel(cleanRoleId, null, loadConfig());
+    return {
+      roleId: cleanRoleId,
+      matchedProject,
+      defaultModel: latestDef.model,
+      defaultEffort: latestDef.effort,
+      updatedSessions,
+    };
+  }
+
+  function listRolesModelBindings() {
+    const cfg = loadConfig();
+    const globalModel = String((cfg && cfg.default_model) || '').trim();
+    const projects = getProjects();
+    const seen = new Set();
+    const out = [];
+    const buildEntry = (roleId, name, proj) => {
+      const def = resolveRoleDefaultModel(roleId, proj, cfg);
+      let activeSess = null;
+      for (const s of sessions.values()) {
+        if (s.projectId === roleId && (!activeSess || s.updatedAt > activeSess.updatedAt)) activeSess = s;
+      }
+      const sessInfo = activeSess ? resolveEffectiveSessionModel(activeSess, proj) : null;
+      const effectiveModel = def.model || globalModel || '';
+      const modelSource = def.model ? 'role' : (globalModel ? 'global' : 'cli');
+      return {
+        roleId,
+        name: name || roleId,
+        defaultModel: def.model,
+        defaultEffort: def.effort,
+        effectiveModel,
+        modelSource,
+        sessionId: activeSess ? activeSess.id : '',
+        sessionModel: activeSess ? String(activeSess.model || '') : '',
+        sessionEffectiveModel: sessInfo ? sessInfo.effectiveModel : effectiveModel,
+        sessionModelSource: sessInfo ? sessInfo.modelSource : modelSource,
+      };
+    };
+    for (const proj of projects) {
+      seen.add(proj.id);
+      out.push(buildEntry(proj.id, proj.name, proj));
+    }
+    if (cfg && cfg.role_models && typeof cfg.role_models === 'object') {
+      for (const key of Object.keys(cfg.role_models)) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(buildEntry(key, key, null));
+      }
+    }
+    return {
+      defaultModel: globalModel,
+      roles: out,
+    };
   }
 
   function wrapWorkerCommand(command, args) {
@@ -1941,6 +2113,7 @@ function createAntigravityAdapter(options) {
         lastTurnStatus === 'INTERRUPTED' ||
         lastTurnStatus === 'CANCELED')
     );
+    const modelInfo = resolveEffectiveSessionModel(s);
     return {
       id: s.id,
       projectId: s.projectId,
@@ -1957,6 +2130,11 @@ function createAntigravityAdapter(options) {
       title: s.title,
       model: s.model,
       effort: s.effort,
+      effectiveModel: modelInfo.effectiveModel,
+      modelSource: modelInfo.modelSource,
+      effectiveEffort: modelInfo.effectiveEffort,
+      roleDefaultModel: modelInfo.roleDefaultModel,
+      roleDefaultEffort: modelInfo.roleDefaultEffort,
       mode: s.mode,
       permissionMode: s.permissionMode,
       status: s.status,
@@ -2485,7 +2663,30 @@ function createAntigravityAdapter(options) {
   }
 
   function ensureProcess(s) {
-    if (s.proc && !s.proc.killed && s.processActive) return s.proc;
+    const resolvedModelInfo = resolveEffectiveSessionModel(s);
+    if (s.proc && !s.proc.killed && s.processActive) {
+      if (
+        (s._spawnedModel || '') === resolvedModelInfo.effectiveModel &&
+        (s._spawnedEffort || '') === resolvedModelInfo.effectiveEffort
+      ) {
+        return s.proc;
+      }
+      const staleProc = s.proc;
+      s.proc = null;
+      s.processActive = false;
+      try {
+        if (staleProc.stdin && !staleProc.stdin.destroyed) staleProc.stdin.end();
+        setTimeout(() => {
+          try {
+            if (!staleProc.killed) staleProc.kill();
+          } catch (killErr) {
+            log('[ag] stale agy proc kill skipped [' + s.id + ']: ' + (killErr && killErr.message));
+          }
+        }, 1500).unref();
+      } catch (relErr) {
+        log('[ag] stale agy proc release error [' + s.id + ']: ' + (relErr && relErr.message));
+      }
+    }
     // 如果会话来自桌面端且 CLI 目录尚无副本，启动前自动只读导入
     if (s.conversationId && UUID_RE.test(s.conversationId)) {
       const cliDb = path.join(cliDataDir, 'conversations', s.conversationId + '.db');
@@ -2497,12 +2698,14 @@ function createAntigravityAdapter(options) {
     const bin = resolveAgyBin();
     const args = buildAgyArgs({
       conversationId: s.conversationId,
-      model: s.model,
-      effort: s.effort,
+      model: resolvedModelInfo.effectiveModel,
+      effort: resolvedModelInfo.effectiveEffort,
       mode: s.mode,
       cwd: s.cwd,
       extraDirs: getExtraDirs(),
     });
+    s._spawnedModel = resolvedModelInfo.effectiveModel;
+    s._spawnedEffort = resolvedModelInfo.effectiveEffort;
     const wrapped = wrapWorkerCommand(bin, args);
     log('[ag] spawn ' + bin + ' ' + args.join(' ') + ' cwd=' + s.cwd + (wrapped.wrapped ? (' [hidden-desktop=' + wrapped.desktopName + ']') : ''));
     const proc = spawnFn(wrapped.command, wrapped.args, {
@@ -2752,8 +2955,15 @@ function createAntigravityAdapter(options) {
     }
 
     const mode = ALLOWED_MODES.has(params.mode) ? params.mode : (ALLOWED_MODES.has(cfg.default_mode) ? cfg.default_mode : 'auto');
-    const model = typeof params.model === 'string' ? params.model.trim() : String(cfg.default_model || '').trim();
-    const effort = typeof params.effort === 'string' && ALLOWED_EFFORTS.has(params.effort.trim()) ? params.effort.trim() : '';
+    const overrideModel = Boolean(params && params.overrideModel);
+    const hasExplicitModel = typeof params.model === 'string' && params.model.trim() !== '';
+    const explicitModel = typeof params.model === 'string' ? params.model.trim() : '';
+    const explicitEffort = typeof params.effort === 'string' && ALLOWED_EFFORTS.has(params.effort.trim()) ? params.effort.trim() : '';
+    const roleDefault = resolveRoleDefaultModel(proj ? proj.id : params.projectId, proj, cfg);
+    // 四级优先级：显式 overrideModel/model 传参 -> 角色默认模型 -> 全局默认模型 -> CLI 默认
+    // 新建会话若未显式指定 model，保留空串以动态继承角色/全局默认，由 resolveEffectiveSessionModel 与 ensureProcess 解析
+    const model = overrideModel ? explicitModel : (hasExplicitModel ? explicitModel : '');
+    const effort = explicitEffort;
 
     // 如果是桌面端历史会话，确保已只读导入到 CLI store（首次自动导入；若指定 syncFromDesktop 则强制同步最新）
     const hasDesktopDb = conversationId && UUID_RE.test(conversationId) &&
@@ -2765,13 +2975,28 @@ function createAntigravityAdapter(options) {
       importDesktopConversationToCli(conversationId, syncFromDesktop);
     }
 
-    // 复用同一 conversationId 的已有远程会话
+    // 复用同一 conversationId 的已有远程会话（未传 overrideModel:true 时严禁覆写已有会话模型，根治跨会话串模型）
     if (conversationId) {
       for (const existing of sessions.values()) {
         if (existing.conversationId === conversationId) {
-          if (model) existing.model = model;
-          if (mode) existing.mode = mode;
-          if (effort) existing.effort = effort;
+          if (overrideModel) {
+            const prevEff = resolveEffectiveSessionModel(existing).effectiveModel;
+            existing.model = explicitModel;
+            if (typeof params.effort === 'string' && ALLOWED_EFFORTS.has(params.effort.trim())) {
+              existing.effort = params.effort.trim();
+            }
+            const nextEff = resolveEffectiveSessionModel(existing).effectiveModel;
+            if (existing.processActive && existing.status !== 'running' && prevEff !== nextEff) {
+              releaseProcess(existing, false);
+            }
+          } else {
+            if (!existing.model && !roleDefault.model && hasExplicitModel) {
+              // 仅当会话与角色均无默认模型且调用方显式指定了模型时保留兼容性，但绝不覆盖已有 existing.model 或角色默认
+              existing.model = explicitModel;
+            }
+            if (!existing.effort && explicitEffort) existing.effort = explicitEffort;
+          }
+          if (ALLOWED_MODES.has(params.mode)) existing.mode = params.mode;
           if (title && (!existing.title || existing.title === existing.projectName)) existing.title = title;
           if (syncFromDesktop) {
             hydrateSessionFromTranscript(existing, 'app-only');
@@ -3516,6 +3741,7 @@ function createAntigravityAdapter(options) {
     resolveVirtualDshRoleProject,
     hasMappedRoleSession,
     resolveOrCreateRoleSession,
+    resolveEffectiveSessionModel,
     sendUserMessage,
     releaseProcess,
     broadcast,
@@ -3899,6 +4125,7 @@ function createAntigravityAdapter(options) {
     listCliConversations,
     listCliDiskConversations,
     listDesktopConversations,
+    listRolesModelBindings,
     loadConfig,
     loadTranscriptMessages,
     log,
@@ -3918,11 +4145,14 @@ function createAntigravityAdapter(options) {
     removeWorkspaceProject,
     renderHubHtml,
     resolveAgyBin,
+    resolveEffectiveSessionModel,
     resolveFederatedRoleEntry,
     resolveOrCreateRoleSession,
+    resolveRoleDefaultModel,
     resolveSessionFileRoot,
     resolveSkillScript,
     resolveVirtualDshRoleProject,
+    saveRoleDefaultModel,
     schedulePendingQueueDrain,
     sendUserMessage,
     serializePendingQueue,
@@ -4001,6 +4231,10 @@ function createAntigravityAdapter(options) {
       handleStreamEvent,
       createSession,
       sendUserMessage,
+      resolveEffectiveSessionModel,
+      resolveRoleDefaultModel,
+      saveRoleDefaultModel,
+      listRolesModelBindings,
       listDesktopConversations,
       listCliDiskConversations,
       findBestConversationForProject,

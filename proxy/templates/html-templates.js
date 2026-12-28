@@ -55,9 +55,12 @@ function renderHubProjectCard({ project, matched }) {
   const subLine = matched
     ? ('继续' + (matched.source === 'cli' ? ' CLI ' : '桌面') + '会话：' + matched.title + '（' + matched.modified + '）')
     : (project.id + ' · 新建对话');
+  const modelPill = project.defaultModel
+    ? ('<span class="pill" style="background:#1c2b4a;color:#93c5fd;margin-left:6px">✦ ' + escapeHtml(project.defaultModel) + '</span>')
+    : '';
   return (
     '<a class="card ag" href="' + href + '">' +
-    '<div class="row"><strong>' + escapeHtml(project.name) + '</strong>' + srcBadge + '</div>' +
+    '<div class="row"><strong>' + escapeHtml(project.name) + '</strong><span>' + srcBadge + modelPill + '</span></div>' +
     '<div class="sub">' + escapeHtml(subLine) + '</div>' +
     '<div class="path">' + escapeHtml(project.cwd) + '</div>' +
     '</a>'

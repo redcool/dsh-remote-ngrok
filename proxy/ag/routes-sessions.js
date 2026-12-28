@@ -33,6 +33,8 @@ async function handleSessionRoutes(req, res, u, p, ctx) {
     persistSessions,
     readSessionProfile,
     releaseProcess,
+    resolveEffectiveSessionModel,
+    saveRoleDefaultModel,
     schedulePendingQueueDrain,
     sendUserMessage,
     serializePendingQueue,
@@ -566,6 +568,7 @@ async function handleSessionRoutes(req, res, u, p, ctx) {
         sendJson(res, 409, { error: '当前回合执行中，完成后再切换模型或模式' });
         return true;
       }
+      const prevModelInfo = resolveEffectiveSessionModel(s);
       let harnessSwitched = null;
       if (typeof body.engine === 'string' && body.engine.trim()) {
         const normEng = harnessRegistry.normalizeHarnessId(body.engine, '');
@@ -589,12 +592,31 @@ async function handleSessionRoutes(req, res, u, p, ctx) {
       if (typeof body.title === 'string' && body.title.trim()) {
         s.title = body.title.trim().slice(0, 60);
       }
+
+      let roleDefaultSaved = false;
+      let roleDefaultResult = null;
+      if (body && body.saveAsRoleDefault === true && s.projectId) {
+        const modelToPersist = typeof body.model === 'string'
+          ? body.model.trim()
+          : (resolveEffectiveSessionModel(s).effectiveModel || '');
+        const effortToPersist = typeof body.effort === 'string' ? body.effort.trim() : undefined;
+        roleDefaultResult = saveRoleDefaultModel(s.projectId, modelToPersist, effortToPersist);
+        roleDefaultSaved = true;
+      }
+
+      const nextModelInfo = resolveEffectiveSessionModel(s);
+      if (
+        prevModelInfo.effectiveModel !== nextModelInfo.effectiveModel ||
+        prevModelInfo.effectiveEffort !== nextModelInfo.effectiveEffort
+      ) {
+        needRestart = true;
+      }
       if (needRestart && s.processActive) {
-        releaseProcess(s, false);
+        await releaseProcess(s, false);
       }
       if (s.engine === 'dsh' && s.conversationId && shouldUseDshWebRpc()) {
-        if (s.model && typeof dshWebClient.selectModel === 'function') {
-          dshWebClient.selectModel(s.conversationId, s.model, s.effort || '').catch((err) => {
+        if (nextModelInfo.effectiveModel && typeof dshWebClient.selectModel === 'function') {
+          dshWebClient.selectModel(s.conversationId, nextModelInfo.effectiveModel, nextModelInfo.effectiveEffort || '').catch((err) => {
             log('[dsh-web] settings selectModel non-fatal error [' + s.id + ']: ' + (err && err.message));
           });
         }
@@ -606,12 +628,19 @@ async function handleSessionRoutes(req, res, u, p, ctx) {
       }
       writeSessionProfile(s, { ui: { model: s.model, effort: s.effort, mode: s.mode } });
       persistSessions();
-      broadcast(s, 'status', { status: s.status, processActive: s.processActive, session: serializeSessionSummary(s) });
+      const summary = serializeSessionSummary(s);
+      broadcast(s, 'status', { status: s.status, processActive: s.processActive, session: summary });
       sendJson(res, 200, {
         ok: true,
         switchedHarness: Boolean(harnessSwitched && harnessSwitched.changed),
         message: harnessSwitched ? harnessSwitched.message : null,
-        session: serializeSessionSummary(s),
+        effectiveModel: nextModelInfo.effectiveModel,
+        modelSource: nextModelInfo.modelSource,
+        effectiveEffort: nextModelInfo.effectiveEffort,
+        roleDefaultModel: nextModelInfo.roleDefaultModel,
+        roleDefaultSaved,
+        roleDefault: roleDefaultResult,
+        session: summary,
       });
       return true;
     }

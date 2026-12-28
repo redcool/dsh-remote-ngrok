@@ -25,6 +25,7 @@ function createDriverSlotsManager(ctx) {
     resolveVirtualDshRoleProject,
     hasMappedRoleSession,
     resolveOrCreateRoleSession,
+    resolveEffectiveSessionModel,
     sendUserMessage,
     releaseProcess,
     broadcast,
@@ -363,16 +364,24 @@ function createDriverSlotsManager(ctx) {
           targetSession.effort = reqEffort;
           settingsChanged = true;
         }
+        const resolved = typeof resolveEffectiveSessionModel === 'function'
+          ? resolveEffectiveSessionModel(targetSession, targetProj)
+          : { effectiveModel: targetSession.model || targetProj.defaultModel || '', effectiveEffort: targetSession.effort || '' };
+        const needsProcessRefresh = Boolean(
+          targetSession.processActive &&
+          (targetSession.engine || 'agy') === 'agy' &&
+          (settingsChanged || (targetSession._spawnedModel || '') !== resolved.effectiveModel || (targetSession._spawnedEffort || '') !== resolved.effectiveEffort)
+        );
+        if (needsProcessRefresh) {
+          releaseProcess(targetSession, false);
+        }
         if (settingsChanged) {
-          if (targetSession.processActive && (targetSession.engine || 'agy') === 'agy') {
-            releaseProcess(targetSession, false);
-          }
           writeSessionProfile(targetSession, { ui: { model: targetSession.model, effort: targetSession.effort, mode: targetSession.mode } });
           broadcast(targetSession, 'status', { status: targetSession.status, processActive: targetSession.processActive, session: serializeSessionSummary(targetSession) });
           persistSessions();
         }
         sendUserMessage(targetSession, prompt);
-        return { sessionId: targetSession.id, cwd: targetSession.cwd, session: targetSession, model: targetSession.model || '' };
+        return { sessionId: targetSession.id, cwd: targetSession.cwd, session: targetSession, model: resolved.effectiveModel || '' };
       },
       getSessionById: (sid) => sessions.get(sid) || null,
       cancelSession: (sid) => {

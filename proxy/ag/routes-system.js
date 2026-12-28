@@ -39,6 +39,7 @@ async function handleSystemRoutes(req, res, u, p, ctx) {
     listAllDriverSlots,
     listCliDiskConversations,
     listDesktopConversations,
+    listRolesModelBindings,
     loadConfig,
     log,
     memoryArchiver,
@@ -50,6 +51,7 @@ async function handleSystemRoutes(req, res, u, p, ctx) {
     resolveFederatedRoleEntry,
     resolveOrCreateRoleSession,
     resolveVirtualDshRoleProject,
+    saveRoleDefaultModel,
     sendUserMessage,
     serializeSessionSummary,
     sessions,
@@ -439,6 +441,8 @@ async function handleSystemRoutes(req, res, u, p, ctx) {
         platform: 'antigravity',
         cwd: proj.cwd,
         syncFile: proj.syncFile || '',
+        defaultModel: proj.defaultModel || '',
+        defaultEffort: proj.defaultEffort || '',
         inboxFile: getInboxDir() ? path.join(getInboxDir(), 'inbox-' + proj.id + '.md') : '',
         conversationId: (activeSess && activeSess.conversationId) || (matched && matched.id) || proj.defaultConversationId || '',
         source: (matched && matched.source) || (activeSess && activeSess.originSource) || 'cli',
@@ -461,6 +465,25 @@ async function handleSystemRoutes(req, res, u, p, ctx) {
       });
     }
     sendJson(res, 200, { roles: map, total: map.length });
+    return true;
+  }
+
+  if (p === '/ag/api/roles/models' && req.method === 'GET') {
+    res.__tag = 'ag-api';
+    const bindings = listRolesModelBindings();
+    sendJson(res, 200, Object.assign({ ok: true }, bindings));
+    return true;
+  }
+
+  if (p === '/ag/api/roles/models' && req.method === 'POST') {
+    res.__tag = 'ag-api';
+    const body = await readJsonBody(req);
+    const roleId = String((body && body.roleId) || '').trim();
+    const model = body && typeof body.model === 'string' ? body.model : '';
+    const effort = body && typeof body.effort === 'string' ? body.effort : undefined;
+    const saved = saveRoleDefaultModel(roleId, model, effort);
+    const bindings = listRolesModelBindings();
+    sendJson(res, 200, Object.assign({ ok: true }, saved, { roles: bindings.roles, globalDefaultModel: bindings.defaultModel }));
     return true;
   }
 
