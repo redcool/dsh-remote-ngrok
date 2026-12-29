@@ -294,16 +294,20 @@ function createFederatedStudiosService(ctx) {
             const sf = path.join(subInboxDir, 'auto-driver-state.json');
             if (fs.existsSync(sf)) {
               const diskState = JSON.parse(fs.readFileSync(sf, 'utf8'));
-              // 服务重启后内存无活跃槽位时，自动将磁盘残留的 RUNNING 修正为安全暂停，避免项目长期误报「工作中」
+              // 服务重启后内存无活跃槽位时，自动将磁盘残留的 RUNNING 修正为 PAUSED_BY_RESTART（不再冒充 STOPPED_BY_HUMAN），避免项目长期误报「工作中」
               if (diskState && diskState.status === 'RUNNING') {
-                diskState.status = 'STOPPED_BY_HUMAN';
+                diskState.status = 'PAUSED_BY_RESTART';
                 diskState.stoppedAt = Date.now();
+                diskState.lastRestartPausedAt = diskState.stoppedAt;
                 diskState.updatedAt = diskState.stoppedAt;
-                diskState.stopReason = '服务重启，已自动安全暂停，等待 PM 或人类按需重新启动';
+                diskState.restartRecoveryPending = true;
+                diskState.stopReason = '服务重启中断运行中槽位，已标为 PAUSED_BY_RESTART 等待稳态自愈续跑或 PM 接管';
                 diskState.activeDispatches = [];
                 try {
                   atomicStore.atomicWriteFileSync(sf, JSON.stringify(diskState, null, 2), { encoding: 'utf8' });
-                } catch (e) {}
+                } catch (writeErr) {
+                  // 忽略磁盘只读/并发写冲突，仍返回内存态修正结果
+                }
               }
               slotState = diskState;
             }

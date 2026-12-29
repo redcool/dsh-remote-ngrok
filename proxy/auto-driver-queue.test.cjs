@@ -295,7 +295,7 @@ test('4. CANCEL_QUEUED（单条撤销、* 全部清空与不存在 ID 报错）+
     const cMiss = env.writeCmdAndConsume({ action: 'CANCEL_QUEUED', queueId: 'q_nonexistent' });
     assert.equal(cMiss.result.ok, false);
 
-    // 模拟重启加载：保留剩余 2 条队列且安全置 queuePaused=true
+    // 模拟重启加载：保留剩余 2 条队列，状态标为 PAUSED_BY_RESTART（不再冒充 STOPPED_BY_HUMAN）且暂置 queuePaused=true 等待自愈
     const driverReloaded = autoDriverMod.createAutoDriver({
       projectName: '',
       getInboxDir: () => env.inboxDir,
@@ -305,12 +305,13 @@ test('4. CANCEL_QUEUED（单条撤销、* 全部清空与不存在 ID 报错）+
       rootDir: env.tmpDir,
       disableTimer: true,
       disableCommandWatcher: true,
+      disableRestartAutoResumeTimer: true,
       deferFirstTick: true,
       log: () => {},
     });
     try {
       const reloadedState = driverReloaded.getStatus().state;
-      assert.equal(reloadedState.status, 'STOPPED_BY_HUMAN');
+      assert.equal(reloadedState.status, 'PAUSED_BY_RESTART');
       assert.equal(reloadedState.queuePaused, true);
       assert.equal(reloadedState.pendingRuns.length, 2);
       assert.deepEqual(reloadedState.pendingRuns.map((x) => x.queueId), [q1.result.queueId, q3.result.queueId]);

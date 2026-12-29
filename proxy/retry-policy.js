@@ -2,6 +2,9 @@
 
 const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_RETRY_DELAYS_MS = [15000, 30000, 60000];
+const DEFAULT_INTERRUPTED_TOOL_MAX_RETRIES = 3;
+const DEFAULT_INTERRUPTED_TOOL_DELAYS_MS = [5000, 10000, 15000];
+const TRUNCATED_STOP_REASONS = new Set(['max_tokens', 'length', 'incomplete', 'max_output_tokens']);
 
 function cleanErrorDetail(rawText) {
   const s = String(rawText || '').replace(/\s+/g, ' ').trim();
@@ -30,6 +33,22 @@ function classifyFailureReason(errorText, opts) {
       label: '用户主动取消',
       retryable: false,
       detail: detail || '用户主动取消执行',
+    };
+  }
+
+  if (o.code === 'TURN_INTERRUPTED_MID_TOOLS' || (o.interruptedToolTurn && o.interruptedToolTurn.interrupted)) {
+    const info = o.interruptedToolTurn || o;
+    return {
+      code: 'TURN_INTERRUPTED_MID_TOOLS',
+      label: '工具调用半途静默断尾',
+      retryable: true,
+      toolCount: Number(info.toolCount) || 0,
+      lastToolName: String(info.lastToolName || ''),
+      unclosedCount: Number(info.unclosedCount) || 0,
+      unclosedToolNames: Array.isArray(info.unclosedToolNames) ? info.unclosedToolNames.slice() : [],
+      stopReason: String(info.stopReason || ''),
+      reason: String(info.reason || ''),
+      detail: detail || String(info.detail || '工具调用未闭合或调用后空回复静默断尾'),
     };
   }
 
@@ -198,12 +217,102 @@ function evaluateRetryDecision(prevFailures, classification, policy) {
   };
 }
 
+/**
+ * 检测「工具调用半途静默断尾」：
+ * - 判据 A：已调用 >=1 次工具，但最终回复文本为空；
+ * - 判据 B：存在仍停留在 ACTIVE/PENDING 未闭合的工具；
+ * - 判据 C：原始 result 含明确截断标记（stop_reason/finish_reason 为 max_tokens/length/incomplete）。
+ * 护栏：严格排除用户主动取消、纯斜杠指令、以及 429 额度耗尽/认证/配置硬错误。
+ */
+function detectInterruptedToolTurn(msg, rawResult, opts) {
+  const o = opts || {};
+  if (o.userCanceled === true) {
+    return { interrupted: false, skippedReason: 'user_canceled' };
+  }
+  const lastUserText = String(o.lastUserText || '').trim();
+  const tools = Array.isArray(msg && msg.tools) ? msg.tools : [];
+  if (lastUserText && /^\/[a-z0-9_-]+(?:\s|$)/i.test(lastUserText) && tools.length === 0) {
+    return { interrupted: false, skippedReason: 'slash_command' };
+  }
+
+  const errText = String((msg && msg.error) || (rawResult && rawResult.error) || '').trim();
+  if (errText) {
+    const cls = classifyFailureReason(errText, { canceled: Boolean(o.userCanceled) });
+    if (!cls.retryable) {
+      return { interrupted: false, skippedReason: cls.code };
+    }
+  }
+
+  const rawRes = (rawResult && typeof rawResult === 'object') ? rawResult : {};
+  const textTrimmed = String((msg && msg.text) || rawRes.response || '').trim();
+  const unclosedTools = tools.filter((t) => {
+    if (!t || typeof t !== 'object') return false;
+    const st = String(t.state || '').toUpperCase();
+    return st === 'ACTIVE' || st === 'PENDING';
+  });
+  const rawStopReason = String(
+    rawRes.stop_reason || rawRes.finish_reason || rawRes.stopReason || rawRes.finishReason || ''
+  ).trim().toLowerCase();
+  const isTruncatedStop = Boolean(rawStopReason && TRUNCATED_STOP_REASONS.has(rawStopReason));
+
+  let reason = '';
+  if (unclosedTools.length > 0) {
+    reason = 'unclosed_tools';
+  } else if (isTruncatedStop) {
+    reason = 'truncated_stop_reason';
+  } else if (tools.length > 0 && !textTrimmed) {
+    reason = 'empty_reply_after_tools';
+  }
+
+  if (!reason) {
+    return { interrupted: false };
+  }
+
+  const toolCount = tools.length;
+  const lastTool = toolCount > 0 ? tools[toolCount - 1] : null;
+  const lastToolName = lastTool && lastTool.name ? String(lastTool.name) : '';
+  const unclosedToolNames = unclosedTools.map((t) => String((t && t.name) || 'unknown'));
+  let detail = '';
+  if (reason === 'unclosed_tools') {
+    detail = '已调用 ' + toolCount + ' 次工具，但仍有 ' + unclosedTools.length + ' 个工具停留在未闭合状态（' + unclosedToolNames.join(', ') + '）';
+  } else if (reason === 'truncated_stop_reason') {
+    detail = '输出触发截断标记 stop_reason=' + rawStopReason + (toolCount > 0 ? ('（已调用 ' + toolCount + ' 次工具，最后工具：' + (lastToolName || 'unknown') + '）') : '');
+  } else {
+    detail = '已调用 ' + toolCount + ' 次工具（最后工具：' + (lastToolName || 'unknown') + '），但回合静默结束且无任何最终文字答复';
+  }
+
+  return {
+    interrupted: true,
+    code: 'TURN_INTERRUPTED_MID_TOOLS',
+    reason,
+    toolCount,
+    lastToolName,
+    unclosedCount: unclosedTools.length,
+    unclosedToolNames,
+    stopReason: rawStopReason,
+    detail,
+  };
+}
+
 function buildRetryResumePrompt(opts) {
   const o = opts || {};
   const attempt = Number(o.retryAttempt) || 1;
   const maxRetries = Number(o.maxRetries) || DEFAULT_MAX_RETRIES;
   const cls = o.classification || { label: '执行异常', detail: '上一轮意外中断', code: 'PROCESS_INTERRUPTED' };
   const ticketPart = o.ticketId ? ('（工单 `' + o.ticketId + '`）') : '';
+  if (cls.code === 'TURN_INTERRUPTED_MID_TOOLS') {
+    const toolCount = Number(cls.toolCount) || 0;
+    const lastToolPart = cls.lastToolName ? ('，最后工具：`' + cls.lastToolName + '`') : '';
+    const stopPart = cls.stopReason ? ('，截断标记：`' + cls.stopReason + '`') : '';
+    const unclosedPart = (Array.isArray(cls.unclosedToolNames) && cls.unclosedToolNames.length > 0)
+      ? ('，未闭合工具：`' + cls.unclosedToolNames.join('`, `') + '`')
+      : '';
+    return [
+      '【工具半途静默断尾 · 自动断点续接（第 ' + attempt + '/' + maxRetries + ' 次）】' + ticketPart,
+      '- **断尾诊断**：上一回合在调用 ' + toolCount + ' 次工具后意外中断/未输出最终答复' + lastToolPart + unclosedPart + stopPart + '（' + cls.detail + '）。',
+      '- **续接要求**：请先快速核对工作区已落盘的文件与已完成进度，**绝不重复执行已完成的步骤**，直接从断点继续完成剩余收尾工作并输出清晰完整的最终结论！',
+    ].join('\n');
+  }
   const streakNote = (o.sameReasonCount && o.sameReasonCount >= 2)
     ? ('\n- **注意**：同类异常已连续出现 ' + o.sameReasonCount + ' 次（`' + cls.code + '`），请优先规避触发该异常的操作路径，不要重复卡死。')
     : '';
@@ -217,8 +326,11 @@ function buildRetryResumePrompt(opts) {
 module.exports = {
   DEFAULT_MAX_RETRIES,
   DEFAULT_RETRY_DELAYS_MS,
+  DEFAULT_INTERRUPTED_TOOL_MAX_RETRIES,
+  DEFAULT_INTERRUPTED_TOOL_DELAYS_MS,
   extractQuotaResetHint,
   classifyFailureReason,
+  detectInterruptedToolTurn,
   evaluateRetryDecision,
   buildRetryResumePrompt,
 };

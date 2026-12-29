@@ -34,6 +34,7 @@ async function handleSystemRoutes(req, res, u, p, ctx) {
     getProjects,
     getProjectsForSlot,
     getReadStatePayload,
+    getRestartRecoverySummary,
     harnessRegistry,
     idleInboxWatcher,
     listAllDriverSlots,
@@ -263,7 +264,11 @@ async function handleSystemRoutes(req, res, u, p, ctx) {
   if (p === '/ag/api/auto-driver/status' && req.method === 'GET') {
     res.__tag = 'ag-api';
     const prj = u.searchParams.get('project') || '';
-    sendJson(res, 200, getDriverSlot(prj).getStatus());
+    const slotStatus = getDriverSlot(prj).getStatus();
+    const summary = typeof getRestartRecoverySummary === 'function' ? getRestartRecoverySummary() : null;
+    sendJson(res, 200, Object.assign({}, slotStatus, {
+      restartRecovery: Object.assign({}, slotStatus.restartRecovery || {}, summary ? { summary } : {}),
+    }));
     return true;
   }
   if (p === '/ag/api/auto-driver/start' && req.method === 'POST') {

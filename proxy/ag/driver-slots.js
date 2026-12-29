@@ -321,6 +321,120 @@ function createDriverSlotsManager(ctx) {
     return fedRoles.concat(base.filter((p) => !seen.has(p.id)));
   }
 
+  function buildRestartPausedPmWakePrompt(info) {
+    const noticeId = String((info && info.noticeId) || '');
+    const slotLabel = String((info && info.slotId) || 'core');
+    return [
+      '【服务重启自愈告警 · 必唤醒 PM】槽位 `' + slotLabel + '` 因服务重启处于 `PAUSED_BY_RESTART` 且未自动续跑：',
+      '- **通知编号**：`' + noticeId + '`（已原子写入 `SimpleFileBrain/Agent_Inbox/inbox-PM.md`）',
+      '- **runId**：`' + ((info && info.runId) || '') + '` · **自动续跑计数**：`' + ((info && info.restartAutoResumeCount) || 0) + '/' + ((info && info.maxRestartAutoResumes) || autoDriverMod.DEFAULT_MAX_RESTART_AUTO_RESUMES) + '`',
+      '- **暂停原因**：' + String((info && info.reason) || '重启中断').replace(/[\r\n]+/g, ' '),
+      (info && info.mission) ? ('- **原任务目标**：' + String(info.mission).replace(/[\r\n]+/g, ' ').slice(0, 200)) : '',
+      '',
+      '请你作为顶层 `PM` 立刻审阅 `SimpleFileBrain/Agent_Inbox/inbox-PM.md` 中 `' + noticeId + '` 及槽位未完 `[DISPATCHED]`/`[PENDING]` 工单，决定重新点火续跑或向人类汇报，处理后将 `' + noticeId + '` 标为 `[DONE]`。',
+    ].filter(Boolean).join('\n');
+  }
+
+  function handleRestartRecoveryPaused(info) {
+    if (!info) return { written: false, woken: false, skipped: 'empty' };
+    const coreInbox = getInboxDir();
+    if (!coreInbox) return { written: false, woken: false, skipped: 'no-core-inbox' };
+    const slotLabel = String(info.slotId || info.projectName || 'core').trim() || 'core';
+    const runId = String(info.runId || 'unknown').trim() || 'unknown';
+    const noticeId = String(info.noticeId || ('P-RESTART-PAUSED-' + slotLabel + '-' + runId)).trim();
+    const reasonText = String(info.reason || '服务重启中断，槽位保持 PAUSED_BY_RESTART').replace(/[\r\n]+/g, ' ');
+    const nowTs = info.pausedAt || (typeof opts.nowFn === 'function' ? opts.nowFn() : Date.now());
+    const nowStr = formatLocalTime(nowTs).slice(0, 16);
+    const title = '[重启自愈暂停告警] 槽位 ' + slotLabel + '（' + runId + '）暂停待 PM 接管';
+    const block = [
+      '### [PENDING] ' + noticeId + ' | ' + title,
+      '- **from**: AutoDriver',
+      '- **to**: PM',
+      '- **priority**: P1',
+      '- **created**: ' + nowStr,
+      '- **ref**: `SimpleFileBrain/Agent_Inbox/auto-driver-state.json`',
+      '- **detail**: 槽位 `' + slotLabel + '`（`runId=' + runId + '`）重启前处于 `RUNNING`，重启后保持 `PAUSED_BY_RESTART`。原因：' + reasonText + (info.mission ? ('；原目标：' + String(info.mission).replace(/[\r\n]+/g, ' ').slice(0, 180)) : ''),
+      '- **reply**: （请顶层 PM 核查未完工单与待审回执后决定恢复续跑或汇报人类，完成后置为 [DONE]）',
+    ].join('\n') + '\n';
+
+    const pmInboxFile = path.join(coreInbox, 'inbox-PM.md');
+    let written = false;
+    let alreadyExists = false;
+    try {
+      const updRes = atomicStore.atomicUpdateFileSync(pmInboxFile, (existing, exists) => {
+        const cur = exists && existing ? existing : '# 收件箱 — PM\n\n> 协议说明：见 `./README.md`\n';
+        const dupRe = new RegExp('^###\\s+\\[(?:PENDING|DISPATCHED|DONE|REJECTED)\\]\\s+' + noticeId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*\\|', 'm');
+        if (dupRe.test(cur)) {
+          alreadyExists = true;
+          return undefined;
+        }
+        const eol = cur.includes('\r\n') ? '\r\n' : '\n';
+        const normBlock = eol === '\r\n' ? block.replace(/\n/g, '\r\n') : block;
+        const prefix = cur.length === 0 ? '' : (cur.endsWith(eol + eol) ? '' : (cur.endsWith(eol) ? eol : (eol + eol)));
+        return cur + prefix + normBlock;
+      });
+      written = Boolean(updRes && updRes.written);
+      if (written) {
+        flowLogger.appendEvent({
+          ts: nowTs,
+          scope: slotLabel === 'core' ? '中台' : slotLabel,
+          action: '重启告警',
+          project: info.projectName || '',
+          summary: '槽位 ' + slotLabel + ' 重启暂停已通知 PM：' + noticeId,
+        }).catch((err) => {
+          log('[ag] restart alert flowLogger error: ' + (err && err.message));
+        });
+      }
+    } catch (err) {
+      log('[ag] handleRestartRecoveryPaused write failed: ' + (err && err.message));
+      return { written: false, woken: false, noticeId, error: err && err.message };
+    }
+
+    if (opts.disableRestartPmWake || alreadyExists) {
+      return { written, alreadyExists, woken: false, noticeId };
+    }
+    if (!hasMappedRoleSession('PM')) {
+      log('[ag] restart recovery PM wake skipped: PM role not mapped (notice ' + noticeId + ' persisted)');
+      return { written, alreadyExists, woken: false, noticeId, wakeSkipped: 'unmapped' };
+    }
+
+    const wakePrompt = buildRestartPausedPmWakePrompt(Object.assign({}, info, { noticeId }));
+    const watcher = typeof getIdleInboxWatcher === 'function' ? getIdleInboxWatcher() : null;
+    if (watcher && typeof watcher.wakeRole === 'function') {
+      try {
+        const wakeRes = watcher.wakeRole({
+          roleId: 'PM',
+          project: '',
+          ticketId: noticeId,
+          priority: 'P1',
+          status: 'PENDING',
+          from: 'AutoDriver',
+          title,
+          inboxDisplayPath: 'SimpleFileBrain/Agent_Inbox/inbox-PM.md',
+          prompt: wakePrompt,
+          source: 'restart-recovery-paused',
+          flowScope: '中台',
+          flowAction: '唤醒',
+          flowSummary: '服务重启暂停已唤醒顶层 PM 接管 ' + noticeId,
+        });
+        return { written, alreadyExists, woken: Boolean(wakeRes && wakeRes.status === 'woken'), wakeStatus: wakeRes && wakeRes.status, noticeId };
+      } catch (wakeErr) {
+        log('[ag] restart recovery PM wake error: ' + (wakeErr && wakeErr.message));
+        return { written, alreadyExists, woken: false, noticeId, error: wakeErr && wakeErr.message };
+      }
+    }
+    try {
+      const { targetSession } = resolveOrCreateRoleSession('PM');
+      if (targetSession && targetSession.status !== 'running') {
+        sendUserMessage(targetSession, wakePrompt);
+        return { written, alreadyExists, woken: true, noticeId };
+      }
+    } catch (wakeErr) {
+      log('[ag] restart recovery direct PM wake error: ' + (wakeErr && wakeErr.message));
+    }
+    return { written, alreadyExists, woken: false, noticeId };
+  }
+
   function createSlotDriverInstance(projectName) {
     const prj = String(projectName || '').trim();
     return autoDriverMod.createAutoDriver({
@@ -330,6 +444,11 @@ function createDriverSlotsManager(ctx) {
       getProjects: () => getProjectsForSlot(prj),
       hasRoleSession: hasMappedRoleSession,
       flowLogger,
+      onRestartRecoveryPaused: handleRestartRecoveryPaused,
+      restartResumeDelayMs: opts.restartResumeDelayMs,
+      maxRestartAutoResumes: opts.maxRestartAutoResumes,
+      autoResumeOnRestart: opts.autoResumeOnRestart,
+      disableRestartAutoResumeTimer: Boolean(opts.disableRestartAutoResumeTimer),
       onStop: (info) => {
         memoryArchiver.onAutoDriverStop(info);
         if (prj) {
@@ -408,6 +527,51 @@ function createDriverSlotsManager(ctx) {
   }
 
   const autoDriver = createSlotDriverInstance('');
+
+  function bootstrapSubprojectRestartRecovery() {
+    const coreInbox = getInboxDir();
+    const studioRoot = memoryArchiveMod.resolveStudioDirFromInbox(coreInbox);
+    if (!studioRoot || !fs.existsSync(studioRoot)) return;
+    const subBrains = memoryArchiveMod.discoverStudioBrains(studioRoot).filter((b) => !b.isCore);
+    for (const sb of subBrains) {
+      const sf = path.join(sb.dir, 'Agent_Inbox', 'auto-driver-state.json');
+      if (!fs.existsSync(sf)) continue;
+      try {
+        const disk = JSON.parse(fs.readFileSync(sf, 'utf8'));
+        const st = String((disk && disk.status) || '');
+        if (st === 'RUNNING' || (st === 'PAUSED_BY_RESTART' && disk.restartRecoveryPending === true)) {
+          getDriverSlot(sb.project);
+        }
+      } catch (err) {
+        log('[ag] bootstrapSubprojectRestartRecovery skip [' + sb.project + ']: ' + (err && err.message));
+      }
+    }
+  }
+  if (!opts.disableRestartAutoResumeTimer) {
+    bootstrapSubprojectRestartRecovery();
+  }
+
+  function getRestartRecoverySummary() {
+    const entries = [];
+    const collectFrom = (slot) => {
+      if (!slot || typeof slot.getStatus !== 'function') return;
+      const st = slot.getStatus();
+      if (st && st.restartRecovery && st.restartRecovery.triggeredOnStartup) {
+        entries.push(st.restartRecovery);
+      }
+    };
+    collectFrom(autoDriver);
+    for (const slot of projectDriverSlots.values()) {
+      collectFrom(slot);
+    }
+    return {
+      totalRecoveredOrPaused: entries.length,
+      autoResumed: entries.filter((x) => x.action === 'auto_resumed'),
+      pausedNeedsHuman: entries.filter((x) => x.action === 'paused_notify_pm'),
+      scheduled: entries.filter((x) => x.action === 'scheduled'),
+      slots: entries,
+    };
+  }
 
   function getDriverSlot(projectName) {
     const prj = String(projectName || '').trim();
@@ -498,6 +662,8 @@ function createDriverSlotsManager(ctx) {
     handleSubprojectDriverStop,
     buildCoreStopWakePrompt,
     handleCoreDriverStop,
+    handleRestartRecoveryPaused,
+    getRestartRecoverySummary,
     getProjectsForSlot,
     createSlotDriverInstance,
     getDriverSlot,

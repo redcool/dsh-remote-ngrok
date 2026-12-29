@@ -451,6 +451,12 @@ function createAntigravityAdapter(options) {
   const autoRetryDelaysMs = Array.isArray(opts.autoRetryDelaysMs) && opts.autoRetryDelaysMs.length
     ? opts.autoRetryDelaysMs
     : retryPolicy.DEFAULT_RETRY_DELAYS_MS;
+  const interruptedToolMaxRetries = opts.interruptedToolMaxRetries != null
+    ? Number(opts.interruptedToolMaxRetries)
+    : retryPolicy.DEFAULT_INTERRUPTED_TOOL_MAX_RETRIES;
+  const interruptedToolDelaysMs = Array.isArray(opts.interruptedToolDelaysMs) && opts.interruptedToolDelaysMs.length
+    ? opts.interruptedToolDelaysMs
+    : retryPolicy.DEFAULT_INTERRUPTED_TOOL_DELAYS_MS;
 
   function isSessionManagedByAutoDriver(sid) {
     if (!sid) return false;
@@ -494,15 +500,18 @@ function createAntigravityAdapter(options) {
   }
 
   function maybeScheduleDirectAutoRetry(s, rawErrorText, ctx) {
-    if (!s || disableAutoRetry || autoRetryMaxRetries <= 0) return null;
+    const c = ctx || {};
+    const effMaxRetries = c.maxRetries != null ? Number(c.maxRetries) : autoRetryMaxRetries;
+    const effDelaysMs = Array.isArray(c.delaysMs) && c.delaysMs.length ? c.delaysMs : autoRetryDelaysMs;
+    if (!s || disableAutoRetry || effMaxRetries <= 0) return null;
     if (!s._hasUserTurn || s._userCanceled) return null;
     if (isSessionManagedByAutoDriver(s.id)) return null;
     const rs = ensureRetryState(s);
     if (rs.timer) return null;
-    const cls = retryPolicy.classifyFailureReason(rawErrorText || s._lastStderr || '', ctx || {});
+    const cls = retryPolicy.classifyFailureReason(rawErrorText || s._lastStderr || '', c);
     const decision = retryPolicy.evaluateRetryDecision(rs.failures, cls, {
-      maxRetries: autoRetryMaxRetries,
-      delaysMs: autoRetryDelaysMs,
+      maxRetries: effMaxRetries,
+      delaysMs: effDelaysMs,
     });
     rs.failures = decision.history;
 
@@ -2617,8 +2626,9 @@ function createAntigravityAdapter(options) {
       if (r.usage) {
         s.usage = r.usage;
       }
+      const turnLastUserText = s._turnLastUserText || '';
       if (!String(msg.text || '').trim() && msg.status !== 'ERROR' && (!Array.isArray(msg.tools) || msg.tools.length === 0)) {
-        let lastUserText = s._turnLastUserText || '';
+        let lastUserText = turnLastUserText;
         if (!lastUserText && Array.isArray(s.messages)) {
           for (let i = s.messages.length - 1; i >= 0; i--) {
             if (s.messages[i] && s.messages[i].role === 'user') {
@@ -2630,7 +2640,26 @@ function createAntigravityAdapter(options) {
         const synthReply = buildSlashCommandReply(lastUserText, msg.durationSeconds, msg.usage, msg.status);
         if (synthReply) msg.text = synthReply;
       }
-      if (msg.status !== 'ERROR' && String(msg.text || '').trim() && s.mode === 'plan') {
+      const midToolCheck = msg.status !== 'ERROR'
+        ? retryPolicy.detectInterruptedToolTurn(msg, r, {
+            userCanceled: Boolean(s._userCanceled),
+            lastUserText: turnLastUserText,
+          })
+        : { interrupted: false };
+      if (midToolCheck.interrupted) {
+        msg.status = 'INTERRUPTED';
+        if (Array.isArray(msg.tools) && msg.tools.length) {
+          msg.tools = msg.tools.map((t) => {
+            if (!t || typeof t !== 'object') return t;
+            const st = String(t.state || '').toUpperCase();
+            if (!t.error && (st === 'ACTIVE' || st === 'PENDING')) {
+              return Object.assign({}, t, { state: 'INTERRUPTED' });
+            }
+            return t;
+          });
+        }
+      }
+      if (msg.status !== 'ERROR' && msg.status !== 'INTERRUPTED' && String(msg.text || '').trim() && s.mode === 'plan') {
         msg.planMode = true;
       }
       s._turnStartTs = 0;
@@ -2652,6 +2681,18 @@ function createAntigravityAdapter(options) {
           broadcastQueue(s);
         }
         maybeScheduleDirectAutoRetry(s, msg.error || s._lastStderr, { exitCode: null });
+      } else if (midToolCheck.interrupted) {
+        s._queueDrainPending = false;
+        if (Array.isArray(s.pendingQueue) && s.pendingQueue.length > 0) {
+          s._queuePaused = true;
+          broadcastQueue(s);
+        }
+        maybeScheduleDirectAutoRetry(s, midToolCheck.detail, {
+          code: 'TURN_INTERRUPTED_MID_TOOLS',
+          interruptedToolTurn: midToolCheck,
+          maxRetries: interruptedToolMaxRetries,
+          delaysMs: interruptedToolDelaysMs,
+        });
       } else {
         cancelPendingAutoRetry(s, true);
         s._queuePaused = false;
@@ -2774,16 +2815,24 @@ function createAntigravityAdapter(options) {
       if (s.proc === proc) s.proc = null;
       const wasRunning = s.status === 'running';
       let closedAssistantMsg = null;
+      let closeMidToolCheck = { interrupted: false };
       if (wasRunning) {
         if (s.currentAssistantMsg) {
           closedAssistantMsg = s.currentAssistantMsg;
-          closedAssistantMsg.status = code === 0 ? 'DONE' : 'INTERRUPTED';
+          if (!code && !s._userCanceled) {
+            closeMidToolCheck = retryPolicy.detectInterruptedToolTurn(closedAssistantMsg, {}, {
+              userCanceled: false,
+              lastUserText: s._turnLastUserText || '',
+            });
+          }
+          const isCleanZero = code === 0 && !closeMidToolCheck.interrupted;
+          closedAssistantMsg.status = isCleanZero ? 'DONE' : 'INTERRUPTED';
           if (Array.isArray(closedAssistantMsg.tools) && closedAssistantMsg.tools.length) {
             closedAssistantMsg.tools = closedAssistantMsg.tools.map((t) => {
               if (!t || typeof t !== 'object') return t;
               const st = String(t.state || '').toUpperCase();
               if (!t.error && st && st !== 'DONE' && st !== 'INTERRUPTED' && st !== 'CANCELED') {
-                return Object.assign({}, t, { state: code === 0 ? 'DONE' : 'INTERRUPTED' });
+                return Object.assign({}, t, { state: isCleanZero ? 'DONE' : 'INTERRUPTED' });
               }
               return t;
             });
@@ -2808,6 +2857,13 @@ function createAntigravityAdapter(options) {
       persistSessions();
       if (wasRunning && code && code !== 0 && !s._userCanceled) {
         maybeScheduleDirectAutoRetry(s, (closedAssistantMsg && closedAssistantMsg.error) || s._lastStderr || ('进程退出 code=' + code), { exitCode: code });
+      } else if (wasRunning && closeMidToolCheck.interrupted && !s._userCanceled) {
+        maybeScheduleDirectAutoRetry(s, closeMidToolCheck.detail, {
+          code: 'TURN_INTERRUPTED_MID_TOOLS',
+          interruptedToolTurn: closeMidToolCheck,
+          maxRetries: interruptedToolMaxRetries,
+          delaysMs: interruptedToolDelaysMs,
+        });
       }
     });
 
@@ -3720,6 +3776,8 @@ function createAntigravityAdapter(options) {
     handleSubprojectDriverStop,
     buildCoreStopWakePrompt,
     handleCoreDriverStop,
+    handleRestartRecoveryPaused,
+    getRestartRecoverySummary,
     getProjectsForSlot,
     createSlotDriverInstance,
     getDriverSlot,
@@ -4113,6 +4171,7 @@ function createAntigravityAdapter(options) {
     getProjects,
     getProjectsForSlot,
     getReadStatePayload,
+    getRestartRecoverySummary,
     getSessionFileRoots,
     getSyncFileForSession,
     harnessRegistry,
@@ -4215,6 +4274,8 @@ function createAntigravityAdapter(options) {
       agyAccount,
       handleCoreDriverStop,
       handleSubprojectDriverStop,
+      handleRestartRecoveryPaused,
+      getRestartRecoverySummary,
       readSessionProfile,
       writeSessionProfile,
       getSessionProfileKey,

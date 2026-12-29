@@ -3624,15 +3624,16 @@ test('修复项目残留 RUNNING 误报「工作中」、中台去重项目角�
     deferAutoDriverFirstTick: true,
     disableMemoryArchiveTimer: true,
     disableMemoryArchiveStartupCheck: true,
+    disableRestartAutoResumeTimer: true,
   });
 
-  // 1. 磁盘残留 RUNNING 必须自动修正为 STOPPED_BY_HUMAN，且项目 state 不得误报 running
+  // 1. 磁盘残留 RUNNING 必须自动修正为 PAUSED_BY_RESTART（不再冒充 STOPPED_BY_HUMAN），且项目 state 不得误报 running
   const studios = adapter._internal.discoverFederatedStudios();
   const sp = studios[0].subprojects[0];
-  assert.equal(sp.slotStatus, 'STOPPED_BY_HUMAN');
+  assert.equal(sp.slotStatus, 'PAUSED_BY_RESTART');
   assert.notEqual(sp.state, 'running');
   const healedDisk = JSON.parse(fs.readFileSync(staleStatePath, 'utf8'));
-  assert.equal(healedDisk.status, 'STOPPED_BY_HUMAN');
+  assert.equal(healedDisk.status, 'PAUSED_BY_RESTART');
   assert.deepEqual(healedDisk.activeDispatches, []);
 
   // 2. DELETE /ag/api/sessions/:id?hide=1 删除内存会话并同步隐藏底层 conversationId，刷新不再复活

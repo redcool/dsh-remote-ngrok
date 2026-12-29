@@ -22,11 +22,13 @@ const DEFAULT_MAX_TOTAL_DISPATCHES = 10;
 const DEFAULT_MAX_CONCURRENCY = 2;
 const DEFAULT_MAX_CONSECUTIVE_FAILURES = 4;
 const DEFAULT_MAX_SAME_PENDING_RECEIPT_REVIEWS = 2;
+const DEFAULT_RESTART_RESUME_DELAY_MS = 15000;
+const DEFAULT_MAX_RESTART_AUTO_RESUMES = 2;
 const MAX_PENDING_RUNS = 10;
 const DEFAULT_QUEUE_DRAIN_DELAY_MS = 50;
 
 const ACTIVE_STATES = new Set(['RUNNING']);
-const TERMINAL_STATES = new Set(['IDLE', 'GOAL_SATISFIED', 'PAUSED_WAITING_HUMAN', 'STOPPED_BY_HUMAN', 'FUSE_TRIPPED', 'REDLINE_STOP', 'LIMIT_REACHED']);
+const TERMINAL_STATES = new Set(['IDLE', 'GOAL_SATISFIED', 'PAUSED_WAITING_HUMAN', 'PAUSED_BY_RESTART', 'STOPPED_BY_HUMAN', 'FUSE_TRIPPED', 'REDLINE_STOP', 'LIMIT_REACHED']);
 const VALID_PRIORITY_FILTERS = new Set(['ALL', 'P0_ONLY', 'P0_P1']);
 const DEFAULT_PREFERRED_REVIEW_ROLE = 'PM_Ops';
 const FALLBACK_REVIEW_ROLE = 'PM';
@@ -294,9 +296,37 @@ function createAutoDriver(deps) {
   const queueDrainDelayMs = deps.queueDrainDelayMs != null
     ? Math.max(0, Number(deps.queueDrainDelayMs) || 0)
     : DEFAULT_QUEUE_DRAIN_DELAY_MS;
+  const restartResumeDelayMs = deps.restartResumeDelayMs != null
+    ? Math.max(0, Number(deps.restartResumeDelayMs) || 0)
+    : DEFAULT_RESTART_RESUME_DELAY_MS;
+  const maxRestartAutoResumes = clampInt(
+    deps.maxRestartAutoResumes,
+    DEFAULT_MAX_RESTART_AUTO_RESUMES,
+    0,
+    10
+  );
+  const autoResumeOnRestart = deps.autoResumeOnRestart !== false;
   let drainTimer = null;
+  let restartResumeTimer = null;
+  let pendingRestartResumedBanner = false;
   let shuttingDown = false;
   const cmdPollMs = clampInt(deps.cmdPollMs, DEFAULT_CMD_POLL_MS, 500, 15000);
+  let restartRecovery = {
+    triggeredOnStartup: false,
+    action: 'none',
+    slotId,
+    projectName,
+    runId: '',
+    previousStatus: '',
+    currentStatus: 'IDLE',
+    autoResumeCount: 0,
+    maxAutoResumes: maxRestartAutoResumes,
+    pausedAt: 0,
+    scheduledResumeAt: 0,
+    resumedAt: 0,
+    pmNoticeId: '',
+    reason: '',
+  };
 
   let pollTimer = null;
   let cmdTimer = null;
@@ -468,10 +498,161 @@ function createAutoDriver(deps) {
       pendingRuns: [],      // 槽位级下一波任务排队列表（FIFO，上限 MAX_PENDING_RUNS）
       queuePaused: false,
       queuePauseReason: '',
+      restartAutoResumeCount: 0,
+      lastRestartPausedAt: 0,
+      lastRestartResumedAt: 0,
+      restartRecoveryPending: false,
     };
   }
 
   let state = makeInitialState();
+
+  function clearRestartResumeTimer() {
+    if (restartResumeTimer) {
+      clearTimeout(restartResumeTimer);
+      restartResumeTimer = null;
+    }
+  }
+
+  function writeStandaloneRestartPausedPmNotice(noticeId, reasonText) {
+    const inboxDir = getInboxDir();
+    if (!inboxDir) return { written: false, alreadyExists: false, file: '' };
+    const pmInboxFile = path.join(inboxDir, 'inbox-PM.md');
+    const nowStr = formatDateTime(nowFn()).slice(0, 16);
+    const block = [
+      '### [PENDING] ' + noticeId + ' | [重启自愈暂停告警] 槽位 ' + slotId + '（' + (state.runId || 'unknown') + '）因服务重启暂停待 PM 接管',
+      '- **from**: AutoDriver',
+      '- **to**: PM',
+      '- **priority**: P1',
+      '- **created**: ' + nowStr,
+      '- **ref**: `' + brainFolder + '/Agent_Inbox/auto-driver-state.json`',
+      '- **detail**: 槽位 `' + slotId + '`（`runId=' + (state.runId || '') + '`）重启前处于 `RUNNING`，重启后已标为 `PAUSED_BY_RESTART`。原因：' + String(reasonText || '').replace(/[\r\n]+/g, ' ') + (state.mission ? ('；原目标：' + String(state.mission).replace(/[\r\n]+/g, ' ').slice(0, 180)) : ''),
+      '- **reply**: （请 PM 核查未完工单与收件箱回执后决定续跑或收官，处理完毕改为 [DONE]）',
+    ].join('\n') + '\n';
+    let alreadyExists = false;
+    try {
+      const updRes = atomicStore.atomicUpdateFileSync(pmInboxFile, (existing, exists) => {
+        const cur = exists && existing ? existing : '# 收件箱 — PM\n\n> 协议说明：见 `./README.md`\n';
+        const dupRe = new RegExp('^###\\s+\\[(?:PENDING|DISPATCHED|DONE|REJECTED)\\]\\s+' + escapeRegExp(noticeId) + '\\s*\\|', 'm');
+        if (dupRe.test(cur)) {
+          alreadyExists = true;
+          return undefined;
+        }
+        const eol = cur.includes('\r\n') ? '\r\n' : '\n';
+        const normBlock = eol === '\r\n' ? block.replace(/\n/g, '\r\n') : block;
+        const prefix = cur.length === 0 ? '' : (cur.endsWith(eol + eol) ? '' : (cur.endsWith(eol) ? eol : (eol + eol)));
+        return cur + prefix + normBlock;
+      });
+      return { written: Boolean(updRes && updRes.written), alreadyExists, file: pmInboxFile };
+    } catch (err) {
+      log('[auto-driver] writeStandaloneRestartPausedPmNotice error: ' + (err && err.message));
+      return { written: false, alreadyExists: false, file: pmInboxFile, error: err && err.message };
+    }
+  }
+
+  function performRestartRecovery() {
+    clearRestartResumeTimer();
+    if (shuttingDown || state.status !== 'PAUSED_BY_RESTART') {
+      return Object.assign({}, restartRecovery);
+    }
+    const now = nowFn();
+    state.restartRecoveryPending = false;
+    const prevCount = Math.max(0, Number(state.restartAutoResumeCount) || 0);
+    const effectiveMode = resolveEffectiveMode(state.mode, now);
+    state.effectiveMode = effectiveMode;
+    const eligiblePolicy = autoResumeOnRestart || effectiveMode === 'night';
+    const allowAuto = autoResumeOnRestart && eligiblePolicy && prevCount < maxRestartAutoResumes;
+
+    if (allowAuto) {
+      state.restartAutoResumeCount = prevCount + 1;
+      state.status = 'RUNNING';
+      state.stopReason = '';
+      state.stoppedAt = 0;
+      state.lastRestartResumedAt = now;
+      state.queuePaused = false;
+      state.queuePauseReason = '';
+      state.humanNotice = '🔄 服务重启稳态后已自动自愈续跑（第 ' + state.restartAutoResumeCount + '/' + maxRestartAutoResumes + ' 次）';
+      pendingRestartResumedBanner = true;
+      restartRecovery = Object.assign({}, restartRecovery, {
+        action: 'auto_resumed',
+        currentStatus: 'RUNNING',
+        autoResumeCount: state.restartAutoResumeCount,
+        maxAutoResumes: maxRestartAutoResumes,
+        resumedAt: now,
+        reason: state.humanNotice,
+      });
+      persistState();
+      appendAudit('RESTART_AUTO_RESUMED', {
+        slotId,
+        runId: state.runId,
+        restartAutoResumeCount: state.restartAutoResumeCount,
+        maxRestartAutoResumes,
+      });
+      log('[auto-driver] auto-resumed PAUSED_BY_RESTART slot=' + slotId + ' runId=' + state.runId + ' (' + state.restartAutoResumeCount + '/' + maxRestartAutoResumes + ')');
+
+      clearTimer();
+      if (!deps.disableTimer) {
+        pollTimer = setInterval(() => {
+          try { tick(); } catch (e) { log('[auto-driver] tick error: ' + e.message); }
+        }, state.limits.pollIntervalMs || DEFAULT_POLL_MS);
+        if (typeof pollTimer.unref === 'function') pollTimer.unref();
+      }
+      tick();
+      return Object.assign({}, restartRecovery);
+    }
+
+    const pauseReason = !autoResumeOnRestart
+      ? ('已禁用重启自动续跑（autoResumeOnRestart=false），槽位 ' + slotId + ' 保持 PAUSED_BY_RESTART 并已通知 PM 接管')
+      : ('服务重启自动续跑已达熔断上限（' + prevCount + '/' + maxRestartAutoResumes + '），为防死循环已保持 PAUSED_BY_RESTART 并通知 PM 介入');
+    const noticeId = 'P-RESTART-PAUSED-' + slotId + '-' + (state.runId || 'unknown');
+    state.stopReason = pauseReason;
+    state.humanNotice = '⚠️ ' + pauseReason;
+    if (state.pendingRuns.length > 0) {
+      state.queuePaused = true;
+      state.queuePauseReason = pauseReason;
+    }
+    restartRecovery = Object.assign({}, restartRecovery, {
+      action: 'paused_notify_pm',
+      currentStatus: 'PAUSED_BY_RESTART',
+      autoResumeCount: prevCount,
+      maxAutoResumes: maxRestartAutoResumes,
+      pmNoticeId: noticeId,
+      reason: pauseReason,
+    });
+    persistState();
+    appendAudit('RESTART_RECOVERY_PAUSED', {
+      slotId,
+      runId: state.runId,
+      noticeId,
+      reason: pauseReason,
+      restartAutoResumeCount: prevCount,
+      maxRestartAutoResumes,
+    });
+    log('[auto-driver] restart recovery kept PAUSED_BY_RESTART (' + pauseReason + '), notifying PM via ' + noticeId);
+
+    const notifyPayload = {
+      slotId,
+      projectName,
+      runId: state.runId || '',
+      noticeId,
+      reason: pauseReason,
+      mission: state.mission || '',
+      reviewRoleId: getActiveReviewRoleId(),
+      restartAutoResumeCount: prevCount,
+      maxRestartAutoResumes,
+      pausedAt: state.lastRestartPausedAt || now,
+    };
+    if (typeof deps.onRestartRecoveryPaused === 'function') {
+      try {
+        deps.onRestartRecoveryPaused(notifyPayload);
+      } catch (err) {
+        log('[auto-driver] onRestartRecoveryPaused hook error: ' + (err && err.message));
+      }
+    } else {
+      writeStandaloneRestartPausedPmNotice(noticeId, pauseReason);
+    }
+    return Object.assign({}, restartRecovery);
+  }
 
   function loadPersistedState() {
     const disk = readJsonFileSafe(getStateFile());
@@ -489,16 +670,58 @@ function createAutoDriver(deps) {
       pendingRuns: persistedQueue,
       queuePaused: Boolean(disk.queuePaused),
       queuePauseReason: String(disk.queuePauseReason || ''),
+      restartAutoResumeCount: Math.max(0, Number(disk.restartAutoResumeCount) || 0),
+      lastRestartPausedAt: Number(disk.lastRestartPausedAt) || 0,
+      lastRestartResumedAt: Number(disk.lastRestartResumedAt) || 0,
+      restartRecoveryPending: Boolean(disk.restartRecoveryPending),
     });
-    if (prevStatus === 'RUNNING') {
-      state.status = 'STOPPED_BY_HUMAN';
-      state.stopReason = '服务重启，已自动安全暂停，等待 PM 或人类按需重新启动';
-      state.stoppedAt = nowFn();
+    const needsRecovery = prevStatus === 'RUNNING' || (prevStatus === 'PAUSED_BY_RESTART' && state.restartRecoveryPending);
+    if (needsRecovery) {
+      const now = nowFn();
+      state.status = 'PAUSED_BY_RESTART';
+      state.stopReason = '服务重启中断运行中槽位，已标为 PAUSED_BY_RESTART 等待稳态自愈续跑或 PM 接管';
+      state.stoppedAt = now;
+      state.lastRestartPausedAt = now;
+      state.restartRecoveryPending = true;
       if (state.pendingRuns.length > 0) {
         state.queuePaused = true;
         state.queuePauseReason = state.stopReason;
       }
+      restartRecovery = {
+        triggeredOnStartup: true,
+        action: 'scheduled',
+        slotId,
+        projectName,
+        runId: state.runId || '',
+        previousStatus: prevStatus,
+        currentStatus: 'PAUSED_BY_RESTART',
+        autoResumeCount: state.restartAutoResumeCount,
+        maxAutoResumes: maxRestartAutoResumes,
+        pausedAt: now,
+        scheduledResumeAt: now + restartResumeDelayMs,
+        resumedAt: 0,
+        pmNoticeId: '',
+        reason: state.stopReason,
+      };
       persistState();
+      appendAudit('PAUSED_BY_RESTART', {
+        slotId,
+        previousStatus: prevStatus,
+        restartAutoResumeCount: state.restartAutoResumeCount,
+        maxRestartAutoResumes,
+        scheduledDelayMs: restartResumeDelayMs,
+      });
+      if (!deps.disableRestartAutoResumeTimer) {
+        clearRestartResumeTimer();
+        restartResumeTimer = setTimeout(() => {
+          try {
+            performRestartRecovery();
+          } catch (err) {
+            log('[auto-driver] performRestartRecovery error: ' + (err && err.message));
+          }
+        }, restartResumeDelayMs);
+        if (typeof restartResumeTimer.unref === 'function') restartResumeTimer.unref();
+      }
     }
   }
 
@@ -577,6 +800,15 @@ function createAutoDriver(deps) {
       action = '暂停';
       const ids = Array.isArray(f.receiptIds) ? f.receiptIds.join(',') : '';
       summary = '同批待审回执复核达上限（' + (f.reviewCount || 0) + '/' + (f.maxReviews || DEFAULT_MAX_SAME_PENDING_RECEIPT_REVIEWS) + '）防死循环停机' + (ids ? ('：' + ids) : '');
+    } else if (event === 'PAUSED_BY_RESTART') {
+      action = '重启暂停';
+      summary = '服务重启中断运行槽位 ' + (f.slotId || slotId) + '，已标 PAUSED_BY_RESTART 等待自愈续跑';
+    } else if (event === 'RESTART_AUTO_RESUMED') {
+      action = '自愈续跑';
+      summary = '服务重启稳态后自动恢复续跑 ' + (f.slotId || slotId) + '（第 ' + (f.restartAutoResumeCount || 1) + '/' + (f.maxRestartAutoResumes || DEFAULT_MAX_RESTART_AUTO_RESUMES) + ' 次）';
+    } else if (event === 'RESTART_RECOVERY_PAUSED') {
+      action = '重启告警';
+      summary = '重启自愈保持暂停并通知 PM（' + (f.noticeId || '') + '）：' + String(f.reason || '');
     } else {
       return;
     }
@@ -706,10 +938,16 @@ function createAutoDriver(deps) {
   function transitionStop(newStatus, reason, notice, pmSummary) {
     clearTimer();
     clearDrainTimer();
+    clearRestartResumeTimer();
     state.status = newStatus;
     state.stopReason = reason || '';
     state.stoppedAt = nowFn();
     state.activeDispatches = [];
+    if (newStatus === 'GOAL_SATISFIED') {
+      state.restartAutoResumeCount = 0;
+      pendingRestartResumedBanner = false;
+    }
+    state.restartRecoveryPending = false;
     if (pmSummary) state.pmSummary = pmSummary;
     state.humanNotice = notice || reason || '';
     needsPmReview = false;
@@ -846,6 +1084,9 @@ function createAutoDriver(deps) {
     const reviewer = getActiveReviewRoleId();
     const inboxDisplay = brainFolder + '/Agent_Inbox/inbox-' + (ticket.to || ticket.inboxRole) + '.md';
     const reviewInboxDisplay = brainFolder + '/Agent_Inbox/inbox-' + reviewer + '.md';
+    const restartBanner = pendingRestartResumedBanner
+      ? ('【服务重启自动断点续接】服务重启中断了上一回合，请先核查工作区已有进度与已修改文件再继续收尾，严禁重复返工已完成的正确工作！\n\n')
+      : '';
     const retryBanner = (retryMeta && retryMeta.lastDecision && retryMeta.lastDecision.retryAttempt > 0)
       ? (retryPolicy.buildRetryResumePrompt({
           retryAttempt: retryMeta.lastDecision.retryAttempt,
@@ -856,7 +1097,7 @@ function createAutoDriver(deps) {
         }) + '\n\n')
       : '';
     return [
-      retryBanner + bus.buildDispatchPrompt(ticket, inboxDisplay, brainFolder),
+      restartBanner + retryBanner + bus.buildDispatchPrompt(ticket, inboxDisplay, brainFolder),
       '',
       '【有界自治模式附加约束】',
       '- 本任务由「有界自治驱动器」自动唤醒（驱动 ID：`' + state.runId + '` · 槽位：`' + slotId + '` · 验收执行角色：`' + reviewer + '`）。',
@@ -1023,6 +1264,8 @@ function createAutoDriver(deps) {
         const done = Boolean(ticket && ticket.status === 'DONE');
         if (done) {
           state.counters.consecutiveFailures = 0;
+          if (state.restartAutoResumeCount > 0) state.restartAutoResumeCount = 0;
+          pendingRestartResumedBanner = false;
           if (item.ticketId) delete state.counters.ticketRetryMeta[item.ticketId];
           needsPmReview = true;
           lastReviewHint = '角色 ' + item.roleId + ' 已完成工单 ' + item.ticketId + '（[DONE]），请立刻验收并决定下一波动作';
@@ -1130,6 +1373,8 @@ function createAutoDriver(deps) {
           }
         } else {
           state.counters.consecutiveFailures = 0;
+          if (state.restartAutoResumeCount > 0) state.restartAutoResumeCount = 0;
+          pendingRestartResumedBanner = false;
           appendAudit('PM_DONE', { role: revRole, durationMs, status: 'IDLE' });
         }
       }
@@ -1640,6 +1885,8 @@ function createAutoDriver(deps) {
       : (upInit === 'PM' ? 'PM' : (rawInit === preferredReviewRole ? preferredReviewRole : 'HUMAN'));
     const reviewRoleId = resolveEffectiveReviewRoleId(p.reviewRoleId || p.reviewRole);
     clearDrainTimer();
+    clearRestartResumeTimer();
+    pendingRestartResumedBanner = false;
     const preservedPendingRuns = Array.isArray(state.pendingRuns) ? state.pendingRuns.slice() : [];
 
     state = makeInitialState();
@@ -1950,6 +2197,11 @@ function createAutoDriver(deps) {
         effectiveMode: resolveEffectiveMode(state.mode, now),
         nightLogFile: nightFile,
       }),
+      restartRecovery: Object.assign({}, restartRecovery, {
+        currentStatus: state.status,
+        autoResumeCount: Math.max(0, Number(state.restartAutoResumeCount) || 0),
+        maxAutoResumes: maxRestartAutoResumes,
+      }),
       recentLogs: readRecentJsonl(logFile, 30).reverse(),
       nightLogExists,
       nightLogPreview,
@@ -1963,6 +2215,7 @@ function createAutoDriver(deps) {
     shuttingDown = true;
     clearTimer();
     clearDrainTimer();
+    clearRestartResumeTimer();
     if (cmdTimer) {
       clearInterval(cmdTimer);
       cmdTimer = null;
@@ -1981,6 +2234,7 @@ function createAutoDriver(deps) {
     emergencyStop,
     applySignal,
     processCommandFile,
+    performRestartRecovery,
     tick,
     getStatus,
     shutdown,
@@ -1998,6 +2252,8 @@ module.exports = {
   TERMINAL_STATES,
   MAX_PENDING_RUNS,
   DEFAULT_MAX_SAME_PENDING_RECEIPT_REVIEWS,
+  DEFAULT_RESTART_RESUME_DELAY_MS,
+  DEFAULT_MAX_RESTART_AUTO_RESUMES,
   isAckedOrDoneReceipt,
   receiptMatchesScopedId,
   buildPendingReceiptSignature,
