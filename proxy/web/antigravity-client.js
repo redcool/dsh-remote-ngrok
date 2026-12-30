@@ -7466,7 +7466,12 @@
         updateComposerMetaBar();
         syncActiveSessionIntoList();
       }
-      if (toastMsg) showToast(toastMsg);
+      if (toastMsg) {
+        var finalToast = (d && d.deferredUntilNextTurn)
+          ? (toastMsg + '（当前回合不受影响，下一回合生效）')
+          : toastMsg;
+        showToast(finalToast, (d && d.deferredUntilNextTurn) ? 3200 : undefined);
+      }
       return true;
     }).catch(function(err) {
       showToast(err && err.message ? err.message : '更新配置失败', 3200);

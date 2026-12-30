@@ -452,3 +452,93 @@ test('T-20261228-007 (5): Frontend static regression guard (zero elSelModel leak
   assert.ok(pickerSrc.includes('btnSaveCurAsRoleDefault'));
   assert.ok(pickerSrc.includes('saveAsRoleDefault: true'));
 });
+
+test('Allow switching model/effort/mode while session is running (deferred until next turn without disturbing current turn)', async () => {
+  const tmp = makeTempDir('ag-model-running-switch-');
+  const env = buildTestStudio(tmp);
+  const spawned = [];
+  const spawnFn = (command, args) => {
+    const proc = new EventEmitter();
+    proc.stdin = new PassThrough();
+    proc.stdout = new PassThrough();
+    proc.stderr = new PassThrough();
+    proc.killed = false;
+    proc.kill = () => {
+      proc.killed = true;
+      proc.emit('close', 0, 'SIGTERM');
+      return true;
+    };
+    proc.stdin.on('end', () => {
+      if (!proc.killed) {
+        proc.killed = true;
+        setImmediate(() => proc.emit('close', 0, null));
+      }
+    });
+    spawned.push({ command, args: Array.isArray(args) ? args.slice() : [], proc });
+    return proc;
+  };
+
+  const adapter = createAntigravityAdapter({
+    configFile: env.cfgFile,
+    sessionsFile: env.sessionsFile,
+    cliDataDir: env.cliDir,
+    desktopDataDir: env.deskDir,
+    spawnFn,
+    disablePersistence: false,
+    disableAutoDriverTimer: true,
+    disableAutoDriverCmdWatcher: true,
+    disableIdleInboxWatcher: true,
+    disableMemoryArchiveTimer: true,
+    disableReloadWatcher: true,
+    disableDshDiskScan: true,
+    disableExternalHarnessDiscovery: true,
+  });
+
+  try {
+    const s1 = adapter._internal.createSession({ projectId: 'FTEngineMaster', title: 'Running Switch Test' });
+    // Start Turn 1 and leave it actively running
+    adapter._internal.sendUserMessage(s1, 'turn 1 running');
+    assert.equal(s1.status, 'running');
+    assert.equal(spawned.length, 1);
+    const proc1 = spawned[0].proc;
+    assert.equal(spawned[0].args[spawned[0].args.indexOf('--model') + 1], 'gemini-4-carbon-high');
+
+    // Switch model & mode WHILE running -> must succeed 200 with deferredUntilNextTurn=true and NOT kill proc1!
+    const swRes = await callApi(adapter, 'POST', `/ag/api/sessions/${s1.id}/settings`, {
+      model: 'gemini-4-neon-xhigh',
+      mode: 'plan',
+    });
+    assert.equal(swRes.status, 200);
+    const swBody = swRes.json();
+    assert.equal(swBody.ok, true);
+    assert.equal(swBody.deferredUntilNextTurn, true);
+    assert.equal(swBody.effectiveModel, 'gemini-4-neon-xhigh');
+    assert.equal(swBody.session.mode, 'plan');
+    assert.equal(s1.status, 'running', 'current running turn must stay running');
+    assert.equal(proc1.killed, false, 'active process must NOT be killed mid-turn');
+
+    // Switching backend harness engine mid-turn must still be rejected with 409
+    const engRes = await callApi(adapter, 'POST', `/ag/api/sessions/${s1.id}/settings`, {
+      engine: 'codex',
+    });
+    assert.equal(engRes.status, 409);
+
+    // Complete Turn 1 cleanly
+    proc1.stdout.write(JSON.stringify({
+      event: 'result',
+      result: { status: 'SUCCESS', response: 'turn 1 finished cleanly' },
+    }) + '\n');
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(s1.status, 'idle');
+
+    // Start Turn 2 -> must spawn fresh agy process with NEW model & NEW mode!
+    adapter._internal.sendUserMessage(s1, 'turn 2 with new model');
+    assert.equal(spawned.length, 2, 'next turn must spawn a fresh process with updated settings');
+    const args2 = spawned[1].args;
+    assert.equal(args2[args2.indexOf('--model') + 1], 'gemini-4-neon-xhigh');
+    assert.equal(args2[args2.indexOf('--mode') + 1], 'plan');
+  } finally {
+    adapter.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

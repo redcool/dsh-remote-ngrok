@@ -1132,9 +1132,14 @@ function createAntigravityAdapter(options) {
       if (!sess || sess.projectId !== cleanRoleId) continue;
       if (!sess.model) {
         const nextInfo = resolveEffectiveSessionModel(sess);
-        if (sess.processActive && sess.status !== 'running' && (sess.engine || 'agy') === 'agy') {
-          if ((sess._spawnedModel || '') !== nextInfo.effectiveModel || (sess._spawnedEffort || '') !== nextInfo.effectiveEffort) {
-            releaseProcess(sess, false);
+        if (sess.processActive && (sess.engine || 'agy') === 'agy') {
+          const changed = (sess._spawnedModel || '') !== nextInfo.effectiveModel || (sess._spawnedEffort || '') !== nextInfo.effectiveEffort;
+          if (changed) {
+            if (sess.status === 'running') {
+              sess._pendingProcessRestart = true;
+            } else {
+              releaseProcess(sess, false);
+            }
           }
         }
         broadcast(sess, 'status', { status: sess.status, processActive: sess.processActive, session: serializeSessionSummary(sess) });
@@ -2695,6 +2700,11 @@ function createAntigravityAdapter(options) {
         });
       } else {
         cancelPendingAutoRetry(s, true);
+        if (s._pendingProcessRestart && s.processActive && (s.engine || 'agy') === 'agy') {
+          releaseProcess(s, false).catch((relErr) => {
+            log('[ag] post-turn deferred process release error [' + s.id + ']: ' + (relErr && relErr.message));
+          });
+        }
         s._queuePaused = false;
         if (Array.isArray(s.pendingQueue) && s.pendingQueue.length > 0) {
           schedulePendingQueueDrain(s);
@@ -2705,16 +2715,20 @@ function createAntigravityAdapter(options) {
 
   function ensureProcess(s) {
     const resolvedModelInfo = resolveEffectiveSessionModel(s);
+    const curMode = s.mode || '';
     if (s.proc && !s.proc.killed && s.processActive) {
       if (
+        !s._pendingProcessRestart &&
         (s._spawnedModel || '') === resolvedModelInfo.effectiveModel &&
-        (s._spawnedEffort || '') === resolvedModelInfo.effectiveEffort
+        (s._spawnedEffort || '') === resolvedModelInfo.effectiveEffort &&
+        (s._spawnedMode || '') === curMode
       ) {
         return s.proc;
       }
       const staleProc = s.proc;
       s.proc = null;
       s.processActive = false;
+      s._pendingProcessRestart = false;
       try {
         if (staleProc.stdin && !staleProc.stdin.destroyed) staleProc.stdin.end();
         setTimeout(() => {
@@ -2747,6 +2761,8 @@ function createAntigravityAdapter(options) {
     });
     s._spawnedModel = resolvedModelInfo.effectiveModel;
     s._spawnedEffort = resolvedModelInfo.effectiveEffort;
+    s._spawnedMode = curMode;
+    s._pendingProcessRestart = false;
     const wrapped = wrapWorkerCommand(bin, args);
     log('[ag] spawn ' + bin + ' ' + args.join(' ') + ' cwd=' + s.cwd + (wrapped.wrapped ? (' [hidden-desktop=' + wrapped.desktopName + ']') : ''));
     const proc = spawnFn(wrapped.command, wrapped.args, {

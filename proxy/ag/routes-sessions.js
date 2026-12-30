@@ -564,15 +564,16 @@ async function handleSessionRoutes(req, res, u, p, ctx) {
     if (action === 'settings' && req.method === 'POST') {
       res.__tag = 'ag-api';
       const body = await readJsonBody(req);
-      if (s.status === 'running') {
-        sendJson(res, 409, { error: '当前回合执行中，完成后再切换模型或模式' });
-        return true;
-      }
+      const isRunning = s.status === 'running';
       const prevModelInfo = resolveEffectiveSessionModel(s);
       let harnessSwitched = null;
       if (typeof body.engine === 'string' && body.engine.trim()) {
         const normEng = harnessRegistry.normalizeHarnessId(body.engine, '');
         if (normEng && normEng !== (s.engine || 'agy')) {
+          if (isRunning) {
+            sendJson(res, 409, { error: '当前回合执行中，请等待完成或停止后再切换后端 Harness' });
+            return true;
+          }
           harnessSwitched = switchSessionHarness(s, normEng);
         }
       }
@@ -611,10 +612,17 @@ async function handleSessionRoutes(req, res, u, p, ctx) {
       ) {
         needRestart = true;
       }
-      if (needRestart && s.processActive) {
-        await releaseProcess(s, false);
+      const deferredUntilNextTurn = Boolean(isRunning && needRestart);
+      if (needRestart) {
+        if (isRunning) {
+          // 当前回合执行中：绝不打断正在运行的子进程，标记待下回合自动按新模型/模式重建
+          s._pendingProcessRestart = true;
+        } else if (s.processActive) {
+          s._pendingProcessRestart = false;
+          await releaseProcess(s, false);
+        }
       }
-      if (s.engine === 'dsh' && s.conversationId && shouldUseDshWebRpc()) {
+      if (!isRunning && s.engine === 'dsh' && s.conversationId && shouldUseDshWebRpc()) {
         if (nextModelInfo.effectiveModel && typeof dshWebClient.selectModel === 'function') {
           dshWebClient.selectModel(s.conversationId, nextModelInfo.effectiveModel, nextModelInfo.effectiveEffort || '').catch((err) => {
             log('[dsh-web] settings selectModel non-fatal error [' + s.id + ']: ' + (err && err.message));
@@ -632,6 +640,7 @@ async function handleSessionRoutes(req, res, u, p, ctx) {
       broadcast(s, 'status', { status: s.status, processActive: s.processActive, session: summary });
       sendJson(res, 200, {
         ok: true,
+        deferredUntilNextTurn,
         switchedHarness: Boolean(harnessSwitched && harnessSwitched.changed),
         message: harnessSwitched ? harnessSwitched.message : null,
         effectiveModel: nextModelInfo.effectiveModel,
