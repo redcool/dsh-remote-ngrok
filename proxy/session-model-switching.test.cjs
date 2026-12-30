@@ -503,10 +503,11 @@ test('Allow switching model/effort/mode while session is running (deferred until
     const proc1 = spawned[0].proc;
     assert.equal(spawned[0].args[spawned[0].args.indexOf('--model') + 1], 'gemini-4-carbon-high');
 
-    // Switch model & mode WHILE running -> must succeed 200 with deferredUntilNextTurn=true and NOT kill proc1!
+    // Switch model, mode & title WHILE running -> must succeed 200 with deferredUntilNextTurn=true and NOT kill proc1!
     const swRes = await callApi(adapter, 'POST', `/ag/api/sessions/${s1.id}/settings`, {
       model: 'gemini-4-neon-xhigh',
       mode: 'plan',
+      title: '重命名测试标题',
     });
     assert.equal(swRes.status, 200);
     const swBody = swRes.json();
@@ -514,6 +515,7 @@ test('Allow switching model/effort/mode while session is running (deferred until
     assert.equal(swBody.deferredUntilNextTurn, true);
     assert.equal(swBody.effectiveModel, 'gemini-4-neon-xhigh');
     assert.equal(swBody.session.mode, 'plan');
+    assert.equal(swBody.session.title, '重命名测试标题');
     assert.equal(s1.status, 'running', 'current running turn must stay running');
     assert.equal(proc1.killed, false, 'active process must NOT be killed mid-turn');
 

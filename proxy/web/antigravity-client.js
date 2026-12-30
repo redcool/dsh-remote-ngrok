@@ -6581,12 +6581,20 @@
             var newT = prompt('重命名会话标题：', curT);
             if (!newT || !newT.trim() || newT.trim() === curT) return;
             api('POST', '/ag/api/sessions/' + encodeURIComponent(sId) + '/settings', { title: newT.trim() }).then(function(d) {
-              if (state.activeSession && state.activeId === sId && d && d.session) {
-                state.activeSession.title = d.session.title;
+              var nextTitle = (d && d.session && d.session.title) ? d.session.title : newT.trim();
+              if (state.activeSession && state.activeId === sId) {
+                state.activeSession.title = nextTitle;
                 updateHeader();
               }
+              for (var rsi = 0; rsi < state.sessions.length; rsi++) {
+                if (state.sessions[rsi] && state.sessions[rsi].id === sId) {
+                  state.sessions[rsi].title = nextTitle;
+                  break;
+                }
+              }
+              renderDrawerLists();
               refreshLists();
-              showToast('已重命名为「' + newT.trim() + '」');
+              showToast('已重命名为「' + nextTitle + '」');
             }).catch(function(err) { showToast('重命名失败：' + err.message, 3500); });
           } else if (sAct === 'sync-desktop' && cId) {
             createAndOpenSession({
@@ -8007,12 +8015,20 @@
           var newT = prompt('重命名会话标题：', oldT);
           if (!newT || !newT.trim() || newT.trim() === oldT) return;
           api('POST', '/ag/api/sessions/' + encodeURIComponent(renameSess) + '/settings', { title: newT.trim() }).then(function(d) {
-            if (state.activeSession && state.activeId === renameSess && d && d.session) {
-              state.activeSession.title = d.session.title;
+            var nextTitle2 = (d && d.session && d.session.title) ? d.session.title : newT.trim();
+            if (state.activeSession && state.activeId === renameSess) {
+              state.activeSession.title = nextTitle2;
               updateHeader();
             }
+            for (var rsi2 = 0; rsi2 < state.sessions.length; rsi2++) {
+              if (state.sessions[rsi2] && state.sessions[rsi2].id === renameSess) {
+                state.sessions[rsi2].title = nextTitle2;
+                break;
+              }
+            }
+            renderDrawerLists();
             refreshLists();
-            showToast('已重命名为「' + newT.trim() + '」');
+            showToast('已重命名为「' + nextTitle2 + '」');
           }).catch(function(err) { showToast('重命名失败：' + err.message, 3500); });
           return;
         }
