@@ -24,6 +24,7 @@ const DEFAULT_MAX_CONSECUTIVE_FAILURES = 4;
 const DEFAULT_MAX_SAME_PENDING_RECEIPT_REVIEWS = 2;
 const DEFAULT_RESTART_RESUME_DELAY_MS = 15000;
 const DEFAULT_MAX_RESTART_AUTO_RESUMES = 2;
+const DEFAULT_WORKER_STALL_WARN_MS = 15 * 60 * 1000;
 const MAX_PENDING_RUNS = 10;
 const DEFAULT_QUEUE_DRAIN_DELAY_MS = 50;
 
@@ -308,9 +309,13 @@ function createAutoDriver(deps) {
     10
   );
   const autoResumeOnRestart = deps.autoResumeOnRestart !== false;
+  const workerStallWarnMs = deps.workerStallWarnMs != null && Number.isFinite(Number(deps.workerStallWarnMs))
+    ? Math.max(0, Number(deps.workerStallWarnMs))
+    : DEFAULT_WORKER_STALL_WARN_MS;
   let drainTimer = null;
   let restartResumeTimer = null;
   let pendingRestartResumedBanner = false;
+  let stallAlertedKeys = new Set();
   let shuttingDown = false;
   const cmdPollMs = clampInt(deps.cmdPollMs, DEFAULT_CMD_POLL_MS, 500, 15000);
   let restartRecovery = {
@@ -496,7 +501,8 @@ function createAutoDriver(deps) {
         ticketAttempts: {},
         ticketRetryMeta: {},
       },
-      activeDispatches: [], // [{ sessionId, roleId, ticketId, cwd, startedAt, kind }]
+      activeDispatches: [], // [{ sessionId, roleId, ticketId, cwd, startedAt, kind, attempt }]
+      stallAlerts: [],      // 当前活跃 Worker 静默卡死告警摘要（完工自动清理）
       pendingRuns: [],      // 槽位级下一波任务排队列表（FIFO，上限 MAX_PENDING_RUNS）
       queuePaused: false,
       queuePauseReason: '',
@@ -548,6 +554,44 @@ function createAutoDriver(deps) {
       return { written: Boolean(updRes && updRes.written), alreadyExists, file: pmInboxFile };
     } catch (err) {
       log('[auto-driver] writeStandaloneRestartPausedPmNotice error: ' + (err && err.message));
+      return { written: false, alreadyExists: false, file: pmInboxFile, error: err && err.message };
+    }
+  }
+
+  function writeStandaloneWorkerStallPmNotice(alert) {
+    const inboxDir = getInboxDir();
+    if (!inboxDir || !alert) return { written: false, alreadyExists: false, file: '' };
+    const pmInboxFile = path.join(inboxDir, 'inbox-PM.md');
+    const nowStr = formatDateTime(alert.alertedAt || nowFn()).slice(0, 16);
+    const elapsedTxt = flowLoggerMod.formatDurationHuman(alert.elapsedMs);
+    const silentTxt = flowLoggerMod.formatDurationHuman(alert.silentMs);
+    const block = [
+      '### [PENDING] ' + alert.noticeId + ' | [Worker 静默卡死告警] ' + alert.roleId + ' 执行 ' + alert.ticketId + ' 已静默 ' + silentTxt,
+      '- **from**: AutoDriver',
+      '- **to**: PM',
+      '- **priority**: P1',
+      '- **created**: ' + nowStr,
+      '- **ref**: `' + brainFolder + '/Agent_Inbox/auto-driver-state.json`',
+      '- **detail**: 槽位 `' + alert.slotId + '`（`runId=' + alert.runId + '`）中角色 `' + alert.roleId + '` 执行工单 `' + alert.ticketId + '`（第 ' + alert.attempt + ' 次尝试，会话 `' + alert.sessionId + '`）已累计运行 ' + elapsedTxt + '，且已连续静默 ' + silentTxt + '（阈值 ' + flowLoggerMod.formatDurationHuman(workerStallWarnMs) + '）。哨兵遵循克制底线未强杀进程，请顶层 PM 第一时间排查是否子进程死锁/阻塞并决定介入方式。',
+      '- **reply**: （请顶层 PM 排查该 Worker 会话状态后决定继续等待、人工疏通或取消重派，处理完毕标为 [DONE]）',
+    ].join('\n') + '\n';
+    let alreadyExists = false;
+    try {
+      const updRes = atomicStore.atomicUpdateFileSync(pmInboxFile, (existing, exists) => {
+        const cur = exists && existing ? existing : '# 收件箱 — PM\n\n> 协议说明：见 `./README.md`\n';
+        const dupRe = new RegExp('^###\\s+\\[(?:PENDING|DISPATCHED|DONE|REJECTED)\\]\\s+' + escapeRegExp(alert.noticeId) + '\\s*\\|', 'm');
+        if (dupRe.test(cur)) {
+          alreadyExists = true;
+          return undefined;
+        }
+        const eol = cur.includes('\r\n') ? '\r\n' : '\n';
+        const normBlock = eol === '\r\n' ? block.replace(/\n/g, '\r\n') : block;
+        const prefix = cur.length === 0 ? '' : (cur.endsWith(eol + eol) ? '' : (cur.endsWith(eol) ? eol : (eol + eol)));
+        return cur + prefix + normBlock;
+      });
+      return { written: Boolean(updRes && updRes.written), alreadyExists, file: pmInboxFile };
+    } catch (err) {
+      log('[auto-driver] writeStandaloneWorkerStallPmNotice error: ' + (err && err.message));
       return { written: false, alreadyExists: false, file: pmInboxFile, error: err && err.message };
     }
   }
@@ -669,6 +713,7 @@ function createAutoDriver(deps) {
       limits: Object.assign(base.limits, disk.limits || {}),
       counters: Object.assign(base.counters, disk.counters || {}),
       activeDispatches: [],
+      stallAlerts: [],
       pendingRuns: persistedQueue,
       queuePaused: Boolean(disk.queuePaused),
       queuePauseReason: String(disk.queuePauseReason || ''),
@@ -811,6 +856,9 @@ function createAutoDriver(deps) {
     } else if (event === 'RESTART_RECOVERY_PAUSED') {
       action = '重启告警';
       summary = '重启自愈保持暂停并通知 PM（' + (f.noticeId || '') + '）：' + String(f.reason || '');
+    } else if (event === 'WORKER_STALL_ALERT') {
+      action = '卡死告警';
+      summary = (f.roleId || f.role || '') + ' 执行 ' + (f.ticketId || '') + ' 静默 ' + flowLoggerMod.formatDurationHuman(f.silentMs) + '（已通知 PM：' + (f.noticeId || '') + '）';
     } else {
       return;
     }
@@ -945,6 +993,8 @@ function createAutoDriver(deps) {
     state.stopReason = reason || '';
     state.stoppedAt = nowFn();
     state.activeDispatches = [];
+    state.stallAlerts = [];
+    stallAlertedKeys = new Set();
     if (newStatus === 'GOAL_SATISFIED') {
       state.restartAutoResumeCount = 0;
       pendingRestartResumedBanner = false;
@@ -1251,14 +1301,92 @@ function createAutoDriver(deps) {
     }
 
     const stillActive = [];
+    const now = nowFn();
+    if (!Array.isArray(state.stallAlerts)) state.stallAlerts = [];
+    let stallAlertsDirty = false;
     for (const item of state.activeDispatches) {
       const sess = getSessionById(item.sessionId);
       const isRunning = Boolean(sess && sess.status === 'running');
       if (isRunning) {
         stillActive.push(item);
+        if (workerStallWarnMs > 0 && item.kind === 'worker') {
+          const startedAt = Number(item.startedAt) || now;
+          const elapsedMs = Math.max(0, now - startedAt);
+          let extraLastAct = 0;
+          if (typeof deps.getSessionLastActivityAt === 'function') {
+            try {
+              extraLastAct = Number(deps.getSessionLastActivityAt(item.sessionId)) || 0;
+            } catch (actErr) {
+              log('[auto-driver] getSessionLastActivityAt error: ' + (actErr && actErr.message));
+            }
+          }
+          const sessLastAct = Math.max(
+            Number(sess && sess.lastActivityAt) || 0,
+            Number(sess && sess.updatedAt) || 0,
+            extraLastAct
+          );
+          const effectiveLastAct = sessLastAct >= startedAt ? sessLastAct : startedAt;
+          const silentMs = Math.max(0, now - effectiveLastAct);
+          const cleanTid = String(item.ticketId || item.roleId || 'worker').trim();
+          const attempt = Math.max(1, Number(item.attempt) || Number(state.counters.ticketAttempts[cleanTid]) || 1);
+          const stallKey = (state.runId || 'run') + ':' + cleanTid + ':a' + attempt;
+          if (silentMs >= workerStallWarnMs) {
+            const noticeId = 'P-STALL-' + slotId + '-' + cleanTid + '-a' + attempt;
+            if (!stallAlertedKeys.has(stallKey)) {
+              stallAlertedKeys.add(stallKey);
+              const alertEntry = {
+                key: stallKey,
+                noticeId,
+                runId: state.runId || '',
+                slotId,
+                projectName,
+                roleId: item.roleId,
+                ticketId: cleanTid,
+                sessionId: item.sessionId,
+                attempt,
+                startedAt,
+                lastActivityAt: effectiveLastAct,
+                elapsedMs,
+                silentMs,
+                alertedAt: now,
+              };
+              state.stallAlerts = state.stallAlerts.filter((a) => a && a.key !== stallKey);
+              state.stallAlerts.push(alertEntry);
+              stallAlertsDirty = true;
+              appendAudit('WORKER_STALL_ALERT', {
+                slotId,
+                role: item.roleId,
+                roleId: item.roleId,
+                ticketId: cleanTid,
+                sessionId: item.sessionId,
+                elapsedMs,
+                silentMs,
+                attempt,
+                noticeId,
+              });
+              log('[auto-driver] WORKER_STALL_ALERT [' + slotId + '] ' + item.roleId + ' ' + cleanTid + ' silentMs=' + silentMs + ' notice=' + noticeId);
+              if (typeof deps.onWorkerStallAlert === 'function') {
+                try {
+                  deps.onWorkerStallAlert(alertEntry);
+                } catch (hookErr) {
+                  log('[auto-driver] onWorkerStallAlert hook error: ' + (hookErr && hookErr.message));
+                }
+              } else {
+                writeStandaloneWorkerStallPmNotice(alertEntry);
+              }
+            } else {
+              const existingAlert = state.stallAlerts.find((a) => a && a.key === stallKey);
+              if (existingAlert) {
+                existingAlert.elapsedMs = elapsedMs;
+                existingAlert.silentMs = silentMs;
+                existingAlert.lastActivityAt = effectiveLastAct;
+              }
+            }
+          }
+        }
         continue;
       }
-      const durationMs = Math.max(0, nowFn() - (item.startedAt || nowFn()));
+      const durationMs = Math.max(0, now - (item.startedAt || now));
       const sessError = Boolean(sess && sess.status === 'error');
       const ticket = item.ticketId ? byId.get(item.ticketId) : null;
 
@@ -1382,6 +1510,12 @@ function createAutoDriver(deps) {
       }
     }
     state.activeDispatches = stillActive;
+    const activeSidSet = new Set(stillActive.map((a) => a.sessionId));
+    const prevAlertLen = state.stallAlerts.length;
+    state.stallAlerts = state.stallAlerts.filter((a) => a && activeSidSet.has(a.sessionId));
+    if (stallAlertsDirty || state.stallAlerts.length !== prevAlertLen) {
+      persistState();
+    }
   }
 
   function getBrainDirForDomain() {
@@ -1448,6 +1582,7 @@ function createAutoDriver(deps) {
       state.counters.pmReviewDispatches = (state.counters.pmReviewDispatches || 0) + 1;
     }
     const writeDomain = resolveRoleWriteDomain(roleId, res.cwd || '', getBrainDirForDomain(), getStudioRootForDomain(), ticketObj);
+    const attempt = (kind === 'worker' && ticketId) ? Math.max(1, Number(state.counters.ticketAttempts[ticketId]) || 1) : 1;
     state.activeDispatches.push({
       sessionId: res.sessionId,
       roleId,
@@ -1457,6 +1592,7 @@ function createAutoDriver(deps) {
       model: targetModel || '',
       startedAt: nowFn(),
       kind,
+      attempt,
     });
     appendAudit('DISPATCH', {
       role: roleId,
@@ -1889,6 +2025,7 @@ function createAutoDriver(deps) {
     clearDrainTimer();
     clearRestartResumeTimer();
     pendingRestartResumedBanner = false;
+    stallAlertedKeys = new Set();
     const preservedPendingRuns = Array.isArray(state.pendingRuns) ? state.pendingRuns.slice() : [];
 
     state = makeInitialState();
@@ -2204,6 +2341,10 @@ function createAutoDriver(deps) {
         autoResumeCount: Math.max(0, Number(state.restartAutoResumeCount) || 0),
         maxAutoResumes: maxRestartAutoResumes,
       }),
+      stallWatchdog: {
+        warnMs: workerStallWarnMs,
+        activeAlerts: Array.isArray(state.stallAlerts) ? state.stallAlerts.map((a) => Object.assign({}, a)) : [],
+      },
       recentLogs: readRecentJsonl(logFile, 30).reverse(),
       nightLogExists,
       nightLogPreview,
@@ -2256,6 +2397,7 @@ module.exports = {
   DEFAULT_MAX_SAME_PENDING_RECEIPT_REVIEWS,
   DEFAULT_RESTART_RESUME_DELAY_MS,
   DEFAULT_MAX_RESTART_AUTO_RESUMES,
+  DEFAULT_WORKER_STALL_WARN_MS,
   isAckedOrDoneReceipt,
   receiptMatchesScopedId,
   buildPendingReceiptSignature,

@@ -35,6 +35,7 @@ async function handleSystemRoutes(req, res, u, p, ctx) {
     getProjectsForSlot,
     getReadStatePayload,
     getRestartRecoverySummary,
+    getStallWatchdogSummary,
     harnessRegistry,
     idleInboxWatcher,
     listAllDriverSlots,
@@ -266,8 +267,10 @@ async function handleSystemRoutes(req, res, u, p, ctx) {
     const prj = u.searchParams.get('project') || '';
     const slotStatus = getDriverSlot(prj).getStatus();
     const summary = typeof getRestartRecoverySummary === 'function' ? getRestartRecoverySummary() : null;
+    const stallSummary = typeof getStallWatchdogSummary === 'function' ? getStallWatchdogSummary() : null;
     sendJson(res, 200, Object.assign({}, slotStatus, {
       restartRecovery: Object.assign({}, slotStatus.restartRecovery || {}, summary ? { summary } : {}),
+      stallWatchdog: Object.assign({}, slotStatus.stallWatchdog || {}, stallSummary ? { summary: stallSummary } : {}),
     }));
     return true;
   }

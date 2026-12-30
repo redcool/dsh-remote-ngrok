@@ -5,6 +5,7 @@ const path = require('path');
 const bus = require('../bus');
 const autoDriverMod = require('../auto-driver');
 const memoryArchiveMod = require('../memory-archive');
+const flowLoggerMod = require('../flow-logger');
 const atomicStore = require('../atomic-file-store');
 const { ALLOWED_EFFORTS, formatLocalTime } = require('./http-utils');
 
@@ -435,6 +436,124 @@ function createDriverSlotsManager(ctx) {
     return { written, alreadyExists, woken: false, noticeId };
   }
 
+  function buildWorkerStallPmWakePrompt(alert) {
+    const noticeId = String((alert && alert.noticeId) || '');
+    const slotLabel = String((alert && alert.slotId) || 'core');
+    const elapsedTxt = flowLoggerMod.formatDurationHuman(alert && alert.elapsedMs);
+    const silentTxt = flowLoggerMod.formatDurationHuman(alert && alert.silentMs);
+    return [
+      '【Worker 静默卡死巡检告警 · 必唤醒 PM】槽位 `' + slotLabel + '` 检测到在途 Worker 长时间无输出静默：',
+      '- **告警编号**：`' + noticeId + '`（已原子写入 `SimpleFileBrain/Agent_Inbox/inbox-PM.md`）',
+      '- **卡死角色 / 工单**：`' + ((alert && alert.roleId) || '') + '` · `' + ((alert && alert.ticketId) || '') + '`（第 ' + ((alert && alert.attempt) || 1) + ' 次尝试）',
+      '- **会话 ID**：`' + ((alert && alert.sessionId) || '') + '` · **已运行**：' + elapsedTxt + ' · **连续静默**：' + silentTxt,
+      '- **克制保护**：哨兵未强杀任何 Worker 进程或 Chrome，避免误伤正常长编译/大推理任务。',
+      '',
+      '请你作为顶层 `PM` 立刻排查该会话状态（确认是否子进程死锁/等待输入），决定继续等待、人工疏通或取消重派；处理后将 `' + noticeId + '` 标为 `[DONE]`。',
+    ].join('\n');
+  }
+
+  function handleWorkerStallAlert(alert) {
+    if (!alert) return { written: false, woken: false, skipped: 'empty' };
+    const coreInbox = getInboxDir();
+    if (!coreInbox) return { written: false, woken: false, skipped: 'no-core-inbox' };
+    const slotLabel = String(alert.slotId || alert.projectName || 'core').trim() || 'core';
+    const ticketId = String(alert.ticketId || alert.roleId || 'worker').trim();
+    const attempt = Math.max(1, Number(alert.attempt) || 1);
+    const noticeId = String(alert.noticeId || ('P-STALL-' + slotLabel + '-' + ticketId + '-a' + attempt)).trim();
+    const nowTs = alert.alertedAt || (typeof opts.nowFn === 'function' ? opts.nowFn() : Date.now());
+    const nowStr = formatLocalTime(nowTs).slice(0, 16);
+    const elapsedTxt = flowLoggerMod.formatDurationHuman(alert.elapsedMs);
+    const silentTxt = flowLoggerMod.formatDurationHuman(alert.silentMs);
+    const title = '[Worker 静默卡死告警] ' + (alert.roleId || '') + ' 执行 ' + ticketId + ' 已静默 ' + silentTxt;
+    const block = [
+      '### [PENDING] ' + noticeId + ' | ' + title,
+      '- **from**: AutoDriver',
+      '- **to**: PM',
+      '- **priority**: P1',
+      '- **created**: ' + nowStr,
+      '- **ref**: `SimpleFileBrain/Agent_Inbox/auto-driver-state.json`',
+      '- **detail**: 槽位 `' + slotLabel + '`（`runId=' + (alert.runId || '') + '`）中角色 `' + (alert.roleId || '') + '` 执行工单 `' + ticketId + '`（第 ' + attempt + ' 次尝试，会话 `' + (alert.sessionId || '') + '`）已累计运行 ' + elapsedTxt + '，且连续静默 ' + silentTxt + '。哨兵遵循克制底线未强杀进程，请顶层 PM 第一时间排查介入。',
+      '- **reply**: （请顶层 PM 排查该 Worker 会话后决定继续等待、疏通或取消重派，处理完毕标为 [DONE]）',
+    ].join('\n') + '\n';
+
+    const pmInboxFile = path.join(coreInbox, 'inbox-PM.md');
+    let written = false;
+    let alreadyExists = false;
+    try {
+      const updRes = atomicStore.atomicUpdateFileSync(pmInboxFile, (existing, exists) => {
+        const cur = exists && existing ? existing : '# 收件箱 — PM\n\n> 协议说明：见 `./README.md`\n';
+        const dupRe = new RegExp('^###\\s+\\[(?:PENDING|DISPATCHED|DONE|REJECTED)\\]\\s+' + noticeId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*\\|', 'm');
+        if (dupRe.test(cur)) {
+          alreadyExists = true;
+          return undefined;
+        }
+        const eol = cur.includes('\r\n') ? '\r\n' : '\n';
+        const normBlock = eol === '\r\n' ? block.replace(/\n/g, '\r\n') : block;
+        const prefix = cur.length === 0 ? '' : (cur.endsWith(eol + eol) ? '' : (cur.endsWith(eol) ? eol : (eol + eol)));
+        return cur + prefix + normBlock;
+      });
+      written = Boolean(updRes && updRes.written);
+      if (written) {
+        flowLogger.appendEvent({
+          ts: nowTs,
+          scope: slotLabel === 'core' ? '中台' : slotLabel,
+          action: '卡死告警',
+          project: alert.projectName || '',
+          summary: (alert.roleId || '') + ' ' + ticketId + ' 静默 ' + silentTxt + '，已写入 ' + noticeId + ' 并唤醒 PM',
+        }).catch((err) => {
+          log('[ag] stall alert flowLogger error: ' + (err && err.message));
+        });
+      }
+    } catch (err) {
+      log('[ag] handleWorkerStallAlert write failed: ' + (err && err.message));
+      return { written: false, woken: false, noticeId, error: err && err.message };
+    }
+
+    if (opts.disableStallPmWake || alreadyExists) {
+      return { written, alreadyExists, woken: false, noticeId };
+    }
+    if (!hasMappedRoleSession('PM')) {
+      log('[ag] worker stall PM wake skipped: PM role not mapped (notice ' + noticeId + ' persisted)');
+      return { written, alreadyExists, woken: false, noticeId, wakeSkipped: 'unmapped' };
+    }
+
+    const wakePrompt = buildWorkerStallPmWakePrompt(Object.assign({}, alert, { noticeId }));
+    const watcher = typeof getIdleInboxWatcher === 'function' ? getIdleInboxWatcher() : null;
+    if (watcher && typeof watcher.wakeRole === 'function') {
+      try {
+        const wakeRes = watcher.wakeRole({
+          roleId: 'PM',
+          project: '',
+          ticketId: noticeId,
+          priority: 'P1',
+          status: 'PENDING',
+          from: 'AutoDriver',
+          title,
+          inboxDisplayPath: 'SimpleFileBrain/Agent_Inbox/inbox-PM.md',
+          prompt: wakePrompt,
+          source: 'worker-stall-watchdog',
+          flowScope: '中台',
+          flowAction: '唤醒',
+          flowSummary: 'Worker 静默卡死已唤醒顶层 PM 排查 ' + noticeId,
+        });
+        return { written, alreadyExists, woken: Boolean(wakeRes && wakeRes.status === 'woken'), wakeStatus: wakeRes && wakeRes.status, noticeId };
+      } catch (wakeErr) {
+        log('[ag] worker stall PM wake error: ' + (wakeErr && wakeErr.message));
+        return { written, alreadyExists, woken: false, noticeId, error: wakeErr && wakeErr.message };
+      }
+    }
+    try {
+      const { targetSession } = resolveOrCreateRoleSession('PM');
+      if (targetSession && targetSession.status !== 'running') {
+        sendUserMessage(targetSession, wakePrompt);
+        return { written, alreadyExists, woken: true, noticeId };
+      }
+    } catch (wakeErr) {
+      log('[ag] worker stall direct PM wake error: ' + (wakeErr && wakeErr.message));
+    }
+    return { written, alreadyExists, woken: false, noticeId };
+  }
+
   function createSlotDriverInstance(projectName) {
     const prj = String(projectName || '').trim();
     return autoDriverMod.createAutoDriver({
@@ -445,6 +564,8 @@ function createDriverSlotsManager(ctx) {
       hasRoleSession: hasMappedRoleSession,
       flowLogger,
       onRestartRecoveryPaused: handleRestartRecoveryPaused,
+      onWorkerStallAlert: handleWorkerStallAlert,
+      workerStallWarnMs: opts.workerStallWarnMs,
       restartResumeDelayMs: opts.restartResumeDelayMs,
       maxRestartAutoResumes: opts.maxRestartAutoResumes,
       autoResumeOnRestart: opts.autoResumeOnRestart,
@@ -573,6 +694,34 @@ function createDriverSlotsManager(ctx) {
     };
   }
 
+  function getStallWatchdogSummary() {
+    const activeAlerts = [];
+    let warnMs = opts.workerStallWarnMs != null && Number.isFinite(Number(opts.workerStallWarnMs))
+      ? Math.max(0, Number(opts.workerStallWarnMs))
+      : autoDriverMod.DEFAULT_WORKER_STALL_WARN_MS;
+    const collectFrom = (slot) => {
+      if (!slot || typeof slot.getStatus !== 'function') return;
+      const st = slot.getStatus();
+      if (st && st.stallWatchdog) {
+        if (st.stallWatchdog.warnMs != null) warnMs = st.stallWatchdog.warnMs;
+        if (Array.isArray(st.stallWatchdog.activeAlerts)) {
+          for (const a of st.stallWatchdog.activeAlerts) {
+            if (a) activeAlerts.push(a);
+          }
+        }
+      }
+    };
+    collectFrom(autoDriver);
+    for (const slot of projectDriverSlots.values()) {
+      collectFrom(slot);
+    }
+    return {
+      warnMs,
+      totalActiveAlerts: activeAlerts.length,
+      activeAlerts,
+    };
+  }
+
   function getDriverSlot(projectName) {
     const prj = String(projectName || '').trim();
     if (!prj || prj.toLowerCase() === 'core') return autoDriver;
@@ -664,6 +813,8 @@ function createDriverSlotsManager(ctx) {
     handleCoreDriverStop,
     handleRestartRecoveryPaused,
     getRestartRecoverySummary,
+    handleWorkerStallAlert,
+    getStallWatchdogSummary,
     getProjectsForSlot,
     createSlotDriverInstance,
     getDriverSlot,
