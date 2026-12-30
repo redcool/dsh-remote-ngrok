@@ -23,6 +23,15 @@
         "default_conversation_id": ""
       },
       {
+        "id": "FTEngineSystems",
+        "name": "FT 引擎系统专家",
+        "aliases": ["_FT引擎系统专家_", "FT引擎系统专家", "引擎系统专家", "引擎物理专家", "FTEngineSystems", "ft-role:FTEngineSystems"],
+        "cwd": "/path/to/studio",
+        "sync_file": "/path/to/studio/SimpleFileBrain/Human_AI_Sync_Info/Agent同步状态-FT引擎系统专家.md",
+        "default_model": "gemini-4-neon-xhigh",
+        "default_conversation_id": ""
+      },
+      {
         "id": "FTEngineQA",
         "name": "FT 引擎测试专家",
         "aliases": ["_FT引擎测试专家_", "FT引擎测试专家", "FTEngineQA", "ft-role:FTEngineQA"],

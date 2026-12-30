@@ -325,10 +325,12 @@ test('4. auto-driver 全生命周期审计自动落盘至当日 FlowLogs（启�
     driver.emergencyStop('unit_test_done');
     driver.shutdown();
 
-    // 等待异步原子写队列全部刷盘
-    await sleep(80);
-
+    // 等待异步原子写队列全部刷盘（并行跑全套单测时磁盘 IO 较忙，轮询等待至停机行落盘或最多 2s）
     const logFile = path.join(tmpDir, 'SimpleFileBrain', 'ProjectManager', 'FlowLogs', '流程日志-2026-12-10.md');
+    for (let i = 0; i < 100; i++) {
+      if (fs.existsSync(logFile) && fs.readFileSync(logFile, 'utf8').includes('[中台·停机]')) break;
+      await sleep(20);
+    }
     assert.equal(fs.existsSync(logFile), true);
     const content = fs.readFileSync(logFile, 'utf8');
     assert.ok(content.includes('[中台·启动]'), 'missing 启动:\n' + content);

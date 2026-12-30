@@ -115,12 +115,42 @@ function sanitizeExplicitWriteDomain(rawValue) {
   return /^[a-z0-9][a-z0-9:_-]{1,79}$/.test(cleaned) ? cleaned : '';
 }
 
+function normalizeWriteDomain(domain) {
+  return String(domain || '').trim().toLowerCase().replace(/:+$/, '');
+}
+
 /**
- * 决策 #31 + 决策 #49 + 决策 #150：正交角色写域与中台分仓真并发写域解析。
- * - 若工单元数据显式标注 `write_domain:`（如 `code:ftengine`），经安全清洗后优先采信；
- * - 中台共享专家按真实仓库职责区分独立写域，消除根 cwd = openGamePrj 上的伪碰撞：
+ * 决策 #156：细粒度层级写域冲突判定。
+ * - 任一写域为空 -> false（不冲突）；
+ * - 同名写域（如 code:ftengine:editor vs code:ftengine:editor）-> true（严格互斥）；
+ * - 祖先/子域前缀关系（如根域 code:ftengine 与任意子域 code:ftengine:render/systems/editor/core，或更深层嵌套）-> true（严格互斥）；
+ * - 同级兄弟子域（如 code:ftengine:render vs code:ftengine:systems vs code:ftengine:editor vs code:ftengine:core vs code:tools）-> false（允许真并行）。
+ */
+function writeDomainsConflict(a, b) {
+  const na = normalizeWriteDomain(a);
+  const nb = normalizeWriteDomain(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  if (na.startsWith(nb + ':') || nb.startsWith(na + ':')) return true;
+  return false;
+}
+
+function hasConflictingWriteDomain(activeDomains, candidateDomain) {
+  const cand = normalizeWriteDomain(candidateDomain);
+  if (!cand || !activeDomains) return false;
+  for (const existing of activeDomains) {
+    if (writeDomainsConflict(existing, cand)) return true;
+  }
+  return false;
+}
+
+/**
+ * 决策 #31 + 决策 #49 + 决策 #150 + 决策 #156：正交角色写域与中台分仓/细粒度子目录真并发写域解析。
+ * - 若工单元数据显式标注 `write_domain:`（如 `code:ftengine:render` / `code:ftengine:editor` / `code:ftengine`），经安全清洗后最高优先采信；
+ * - 中台共享专家按真实仓库/子域职责区分默认写域，消除根 cwd = openGamePrj 上的伪碰撞：
  *     FTEngineMaster / FTEngineQA -> code:ftengine
- *     TechArt                     -> design:ux（工单显式标 write_domain: code:ftengine 时与引擎双席串行互斥）
+ *     FTEngineSystems             -> code:ftengine:systems
+ *     TechArt                     -> design:ux（工单显式标 write_domain: code:ftengine:* 时按层级写域判定互斥/并行）
  *     ToolsDev                    -> code:tools
  *     AssetDev                    -> assets:sharedassets
  *     WorldWriter                 -> lore:worldlore
@@ -153,6 +183,7 @@ function resolveRoleWriteDomain(roleId, cwd, brainDir, studioRoot, ticket) {
   if (/^QA(?:_|$)/i.test(rid)) return 'qa:' + brainKey;
   if (/^WorldWriter$/i.test(rid)) return 'lore:worldlore';
   if (/^AssetDev$/i.test(rid)) return 'assets:sharedassets';
+  if (/^FTEngineSystems$/i.test(rid)) return 'code:ftengine:systems';
   if (/^FTEngine(?:Master|QA)$/i.test(rid)) return 'code:ftengine';
   if (/^ToolsDev$/i.test(rid)) return 'code:tools';
   if (/^(?:Dev(?:_|$)|FeiTuGame|FeiTuTeam|FeiTuFortress|FeiTuCart)/i.test(rid)) {
@@ -1785,7 +1816,7 @@ function createAutoDriver(deps) {
         }
         const roleCwd = projMap.get(roleId).cwd || '';
         const domain = resolveRoleWriteDomain(roleId, roleCwd, curBrainDir, curStudioRoot, t);
-        if (domain && activeWriteDomains.has(domain)) return false;
+        if (domain && hasConflictingWriteDomain(activeWriteDomains, domain)) return false;
         return true;
       });
 
@@ -1801,7 +1832,7 @@ function createAutoDriver(deps) {
         if (activeRoles.has(roleId)) continue;
         const roleCwd = projMap.get(roleId).cwd || '';
         const domain = resolveRoleWriteDomain(roleId, roleCwd, curBrainDir, curStudioRoot, picked);
-        if (domain && activeWriteDomains.has(domain)) continue;
+        if (domain && hasConflictingWriteDomain(activeWriteDomains, domain)) continue;
         const rMeta = retryMetaMap[picked.id] || null;
         try {
           dispatchNow(roleId, buildWorkerBoundedPrompt(picked, rMeta), 'worker', picked.id, picked);
@@ -2389,6 +2420,7 @@ module.exports = {
   resolveEffectiveMode,
   resolveNightLogFile,
   resolveRoleWriteDomain,
+  writeDomainsConflict,
   appendNightDecisionRecord,
   ticketMatchesScope,
   formatDateYmd,

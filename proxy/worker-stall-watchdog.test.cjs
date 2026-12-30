@@ -294,7 +294,7 @@ test('T-20261230-014 (5): End-to-end adapter exposes status.stallWatchdog, write
     },
   }, null, 2), 'utf8');
 
-  let fakeNow = Date.UTC(2026, 11, 30, 10, 0, 0);
+  let fakeNow = Date.now() + 60 * 1000;
   const pmPrompts = [];
   const spawnedProcs = [];
   const spawnFn = () => {
