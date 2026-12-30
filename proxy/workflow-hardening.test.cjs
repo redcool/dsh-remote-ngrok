@@ -284,6 +284,115 @@ test('3. 中台分仓真并发写域：FTEngineMaster + ToolsDev + AssetDev 同�
   }
 });
 
+test('3B. 决策#150：TechArt (design:ux) 与 FTEngineQA (code:ftengine) 写域映射、并发不冲突、显式互斥及 config.json.temp 模板校验', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-techart-domain-'));
+  try {
+    const inboxDir = path.join(tmpDir, 'SimpleFileBrain', 'Agent_Inbox');
+    fs.mkdirSync(inboxDir, { recursive: true });
+
+    // 1. 纯函数映射校验
+    assert.equal(resolveRoleWriteDomain('TechArt', tmpDir), 'design:ux');
+    assert.equal(resolveRoleWriteDomain('FTEngineQA', tmpDir), 'code:ftengine');
+    assert.equal(resolveRoleWriteDomain('FTEngineMaster', tmpDir), 'code:ftengine');
+    assert.equal(
+      resolveRoleWriteDomain('TechArt', tmpDir, { write_domain: 'code:ftengine' }),
+      'code:ftengine'
+    );
+
+    // 2. 实战并发验证：TechArt (默认 design:ux) + FTEngineMaster (code:ftengine) 同根 cwd 必须安全并发
+    writeText(path.join(inboxDir, 'inbox-FTEngineMaster.md'), [
+      '### [DISPATCHED] T-TA-1 | 引擎渲染管线优化',
+      '- **from**: PM', '- **to**: FTEngineMaster', '- **priority**: P0', '- **created**: 2026-12-30 15:10', '- **detail**: engine',
+    ].join('\n') + '\n');
+    writeText(path.join(inboxDir, 'inbox-TechArt.md'), [
+      '### [DISPATCHED] T-TA-2 | 编辑器 UI/UX 视觉方案',
+      '- **from**: PM', '- **to**: TechArt', '- **priority**: P0', '- **created**: 2026-12-30 15:10', '- **detail**: ux',
+    ].join('\n') + '\n');
+    writeText(path.join(inboxDir, 'inbox-FTEngineQA.md'), [
+      '### [DISPATCHED] T-TA-3 | 引擎核心回归测试',
+      '- **from**: PM', '- **to**: FTEngineQA', '- **priority**: P0', '- **created**: 2026-12-30 15:10', '- **detail**: qa',
+    ].join('\n') + '\n');
+
+    const sessionsMap = new Map();
+    const dispatched = [];
+    const drv = createAutoDriver({
+      getInboxDir: () => inboxDir,
+      getProjects: () => [
+        { id: 'PM_Ops', name: '执行PM', cwd: tmpDir },
+        { id: 'FTEngineMaster', name: 'FT 引擎开发大师', cwd: tmpDir },
+        { id: 'FTEngineQA', name: 'FT 引擎测试专家', cwd: tmpDir },
+        { id: 'TechArt', name: '技术艺术', cwd: tmpDir },
+      ],
+      hasRoleSession: () => true,
+      getSessionById: (sid) => sessionsMap.get(sid) || null,
+      dispatchRolePrompt: ({ roleId, ticketId }) => {
+        const sid = 's_' + roleId + '_' + ticketId;
+        sessionsMap.set(sid, { id: sid, status: 'running', messages: [] });
+        dispatched.push({ roleId, ticketId });
+        return { sessionId: sid, cwd: tmpDir };
+      },
+      disableTimer: true,
+      disableCommandWatcher: true,
+    });
+
+    drv.start({
+      initiator: 'PM',
+      mode: 'day',
+      ticketIds: ['T-TA-1', 'T-TA-2'],
+      maxConcurrency: 2,
+      maxTotalDispatches: 10,
+    });
+    assert.equal(dispatched.length, 2, 'TechArt (design:ux) 与 FTEngineMaster (code:ftengine) 必须可安全并发');
+    assert.deepEqual(dispatched.map((d) => d.roleId).sort(), ['FTEngineMaster', 'TechArt']);
+    drv.emergencyStop('done-ta-parallel');
+
+    // 3. FTEngineMaster + FTEngineQA 同属 code:ftengine 必须严格互斥
+    dispatched.length = 0;
+    sessionsMap.clear();
+    drv.start({
+      initiator: 'PM',
+      mode: 'day',
+      ticketIds: ['T-TA-1', 'T-TA-3'],
+      maxConcurrency: 2,
+      maxTotalDispatches: 10,
+    });
+    assert.equal(dispatched.length, 1, 'FTEngineMaster 与 FTEngineQA 默认同域 code:ftengine 必须串行互斥');
+    drv.emergencyStop('done-eng-mutex');
+
+    // 4. TechArt 显式声明 write_domain: code:ftengine 时与 FTEngineMaster 必须严格互斥
+    writeText(path.join(inboxDir, 'inbox-TechArt.md'), [
+      '### [DISPATCHED] T-TA-4 | 直改 FTEngine/editor 样式',
+      '- **from**: PM', '- **to**: TechArt', '- **priority**: P0', '- **created**: 2026-12-30 15:11',
+      '- **write_domain**: code:ftengine', '- **detail**: editor css',
+    ].join('\n') + '\n');
+    dispatched.length = 0;
+    sessionsMap.clear();
+    drv.start({
+      initiator: 'PM',
+      mode: 'day',
+      ticketIds: ['T-TA-1', 'T-TA-4'],
+      maxConcurrency: 2,
+      maxTotalDispatches: 10,
+    });
+    assert.equal(dispatched.length, 1, 'TechArt 显式声明 code:ftengine 时必须与 FTEngineMaster 串行互斥');
+    drv.shutdown();
+
+    // 5. config.json.temp 脱敏模板完整性与零真实凭据校验
+    const tplRaw = fs.readFileSync(path.join(__dirname, '..', 'config.json.temp'), 'utf8');
+    const tpl = JSON.parse(tplRaw);
+    assert.equal(tpl.ngrok_token, 'YOUR_NGROK_TOKEN_HERE');
+    const projs = (tpl.antigravity && tpl.antigravity.projects) || [];
+    const masterTpl = projs.find((p) => p && p.id === 'FTEngineMaster');
+    const qaTpl = projs.find((p) => p && p.id === 'FTEngineQA');
+    const techArtTpl = projs.find((p) => p && p.id === 'TechArt');
+    assert.ok(masterTpl && masterTpl.default_model === 'gemini-4-neon-xhigh');
+    assert.ok(qaTpl && qaTpl.default_model === 'gemini-4-neon-high');
+    assert.ok(techArtTpl && techArtTpl.default_model === 'gemini-4-neon-xhigh');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('4. FlowLogs [归档·完成] 摘要美化：彻底清除 JSON 碎片，输出整洁 1 行统计', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-flowlog-clean-'));
   try {

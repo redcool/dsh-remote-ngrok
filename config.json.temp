@@ -14,9 +14,36 @@
     "extra_dirs": ["（可选）附加到工作区的共享目录，避免跨兄弟目录读文件被拒"],
     "projects": [
       {
+        "id": "FTEngineMaster",
+        "name": "FT 引擎开发大师",
+        "aliases": ["_FT引擎开发大师_", "FT引擎开发大师", "FTEngineMaster", "ft-role:FTEngineMaster"],
+        "cwd": "/path/to/studio",
+        "sync_file": "/path/to/studio/SimpleFileBrain/Human_AI_Sync_Info/Agent同步状态-FT引擎开发大师.md",
+        "default_model": "gemini-4-neon-xhigh",
+        "default_conversation_id": ""
+      },
+      {
+        "id": "FTEngineQA",
+        "name": "FT 引擎测试专家",
+        "aliases": ["_FT引擎测试专家_", "FT引擎测试专家", "FTEngineQA", "ft-role:FTEngineQA"],
+        "cwd": "/path/to/studio",
+        "sync_file": "/path/to/studio/SimpleFileBrain/Human_AI_Sync_Info/Agent同步状态-FT引擎测试专家.md",
+        "default_model": "gemini-4-neon-high",
+        "default_conversation_id": ""
+      },
+      {
+        "id": "TechArt",
+        "name": "技术艺术",
+        "aliases": ["_技术艺术_", "技术艺术", "TechArt", "ft-role:TechArt"],
+        "cwd": "/path/to/studio",
+        "sync_file": "/path/to/studio/SimpleFileBrain/Human_AI_Sync_Info/Agent同步状态-技术艺术.md",
+        "default_model": "gemini-4-neon-xhigh",
+        "default_conversation_id": ""
+      },
+      {
         "id": "my-project",
         "name": "示例项目",
-        "cwd": "H:/path/to/project",
+        "cwd": "/path/to/project",
         "sync_file": "（可选）项目记忆交接 Markdown 文件路径",
         "default_model": "",
         "default_conversation_id": ""

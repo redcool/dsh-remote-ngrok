@@ -115,14 +115,15 @@ function sanitizeExplicitWriteDomain(rawValue) {
 }
 
 /**
- * 决策 #31 + 决策 #49：正交角色写域与中台分仓真并发写域解析。
+ * 决策 #31 + 决策 #49 + 决策 #150：正交角色写域与中台分仓真并发写域解析。
  * - 若工单元数据显式标注 `write_domain:`（如 `code:ftengine`），经安全清洗后优先采信；
  * - 中台共享专家按真实仓库职责区分独立写域，消除根 cwd = openGamePrj 上的伪碰撞：
- *     FTEngineMaster -> code:ftengine
- *     ToolsDev       -> code:tools
- *     AssetDev       -> assets:sharedassets
- *     WorldWriter    -> lore:worldlore
- *     PM / PM_Ops    -> pm:<brain>
+ *     FTEngineMaster / FTEngineQA -> code:ftengine
+ *     TechArt                     -> design:ux（工单显式标 write_domain: code:ftengine 时与引擎双席串行互斥）
+ *     ToolsDev                    -> code:tools
+ *     AssetDev                    -> assets:sharedassets
+ *     WorldWriter                 -> lore:worldlore
+ *     PM / PM_Ops                 -> pm:<brain>
  * - 子项目与游戏仓仍按同仓 `code:<projectCwd>` 严格互斥，绝不放松单仓防冲突红线！
  */
 function resolveRoleWriteDomain(roleId, cwd, brainDir, studioRoot, ticket) {
@@ -146,11 +147,12 @@ function resolveRoleWriteDomain(roleId, cwd, brainDir, studioRoot, ticket) {
 
   if (/^(?:PM|PM_Ops(?:_|$))/i.test(rid)) return 'pm:' + brainKey;
   if (/^(?:Designer(?:_|$)|GameDesigner$|GD(?:_|$))/i.test(rid)) return 'design:' + brainKey;
+  if (/^TechArt$/i.test(rid)) return 'design:ux';
   if (/^(?:Art(?:_|$)|ArtDirector$)/i.test(rid)) return 'art:' + brainKey;
   if (/^QA(?:_|$)/i.test(rid)) return 'qa:' + brainKey;
   if (/^WorldWriter$/i.test(rid)) return 'lore:worldlore';
   if (/^AssetDev$/i.test(rid)) return 'assets:sharedassets';
-  if (/^FTEngineMaster$/i.test(rid)) return 'code:ftengine';
+  if (/^FTEngine(?:Master|QA)$/i.test(rid)) return 'code:ftengine';
   if (/^ToolsDev$/i.test(rid)) return 'code:tools';
   if (/^(?:Dev(?:_|$)|FeiTuGame|FeiTuTeam|FeiTuFortress|FeiTuCart)/i.test(rid)) {
     return 'code:' + cwdKey;
