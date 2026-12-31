@@ -694,7 +694,8 @@ test('决策#47 场景 4 & 5：STOPPED_BY_HUMAN/非 PM 发起不写单不唤醒�
     assert.equal(rNonPm1.written, false);
     assert.equal(rNonPm2.written, false);
 
-    // 场景 5：子项目槽位停机仍只写中台 inbox-PM_Ops.md 并唤醒 PM_Ops，inbox-PM.md 0 写入、PM 0 唤醒
+    // 场景 5（决策 #159 升级）：子项目槽位由 PM 发起停机时，除写 R-UP 至 inbox-PM_Ops.md 并唤醒 PM_Ops 外，
+    // 还必须同步落盘 P-UP-<prj>-<runId> 至核心 inbox-PM.md（不误写 P-UP-CORE-）并温和唤醒空闲顶层 PM 1 次
     const rSub = h.adapter._internal.handleSubprojectDriverStop('FeiTuGameWorld', {
       status: 'GOAL_SATISFIED',
       runId: 'ad_sub0001',
@@ -705,15 +706,16 @@ test('决策#47 场景 4 & 5：STOPPED_BY_HUMAN/非 PM 发起不写单不唤醒�
     });
     assert.equal(rSub.written, true);
     assert.equal(rSub.woken, true);
+    assert.ok(rSub.pmReport && rSub.pmReport.written === true && rSub.pmReport.noticeId === 'P-UP-FeiTuGameWorld-ad_sub0001');
 
     await waitMs(80);
 
     const pmInboxText = fs.readFileSync(path.join(h.coreInbox, 'inbox-PM.md'), 'utf8');
     const pmOpsInboxText = fs.readFileSync(path.join(h.coreInbox, 'inbox-PM_Ops.md'), 'utf8');
-    assert.equal(pmInboxText.includes('P-UP-CORE-'), false, '场景 4 & 5 不得写入 inbox-PM.md');
-    assert.equal(pmInboxText.includes('ad_sub0001'), false);
+    assert.equal(pmInboxText.includes('P-UP-CORE-'), false, '子项目停机不得误写 P-UP-CORE-');
+    assert.ok(pmInboxText.includes('### [PENDING] P-UP-FeiTuGameWorld-ad_sub0001 |'), '决策#159：子项目停机应写入 P-UP-<prj>-<runId> 至 inbox-PM.md');
     assert.ok(pmOpsInboxText.includes('R-UP-FeiTuGameWorld-ad_sub0001'), '子项目停机仍应写入 inbox-PM_Ops.md');
-    assert.equal(h.wakes.filter((w) => w.role === 'PM').length, 0, '顶层 PM 必须 0 唤醒');
+    assert.equal(h.wakes.filter((w) => w.role === 'PM').length, 1, '决策#159：顶层 PM 应被温和唤醒 1 次');
     assert.equal(h.wakes.filter((w) => w.role === 'PM_Ops').length, 1, '中台 PM_Ops 应被唤醒 1 次');
   } finally {
     h.cleanup();

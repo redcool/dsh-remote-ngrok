@@ -372,7 +372,8 @@ test('决策#32 子项目 auto-driver 停机自动向中台写原子回执并异
   const pmOpsSess = adapter._internal.createSession({ projectId: 'PM_Ops', cwd: studioDir, title: '_PM_Ops_ 执行PM' });
   const gwSlot = adapter._internal.getDriverSlot('FeiTuGameWorld');
 
-  // 场景 1：子项目槽 GOAL_SATISFIED -> 原子写入 P1 回执 R-UP-FeiTuGameWorld-<runId>（幂等不重复）并异步唤醒空闲 PM_Ops，绝不唤醒 PM
+  // 场景 1：子项目槽 GOAL_SATISFIED（全槽空闲）-> 原子写入 P1 回执 R-UP-FeiTuGameWorld-<runId> 给 PM_Ops 并唤醒 PM_Ops；
+  // 同时按决策 #159 写入 P1 请示 P-UP-FeiTuGameWorld-<runId> 至 inbox-PM.md 并温和唤醒空闲顶层 PM（R-UP 不写入 inbox-PM.md）
   const st1 = gwSlot.start({
     initiator: 'PM_Ops_FeiTuGameWorld',
     mode: 'day',
@@ -385,14 +386,17 @@ test('决策#32 子项目 auto-driver 停机自动向中台写原子回执并异
   const pmOpsMd1 = fs.readFileSync(path.join(coreInbox, 'inbox-PM_Ops.md'), 'utf8');
   const pmMd1 = fs.readFileSync(path.join(coreInbox, 'inbox-PM.md'), 'utf8');
   const receiptId1 = 'R-UP-FeiTuGameWorld-' + runId1;
+  const pmNoticeId1 = 'P-UP-FeiTuGameWorld-' + runId1;
   assert.ok(pmOpsMd1.includes('### [PENDING] ' + receiptId1 + ' |'), '应向中台 inbox-PM_Ops.md 写入结项回执');
   assert.ok(pmOpsMd1.includes('- **priority**: P1'), 'GOAL_SATISFIED 应使用 P1 优先级');
   assert.ok(pmOpsMd1.includes('- **from**: PM_Ops_FeiTuGameWorld'));
   assert.ok(pmOpsMd1.includes('v0.2.1.0 已推仓 abc1234'));
-  assert.equal(pmMd1.includes(receiptId1), false, '严禁直接向顶层 inbox-PM.md 写向上回执');
-  assert.equal(pmSess.messages.filter((m) => m.role === 'user').length, 0, '绝不得唤醒顶层 PM');
+  assert.equal(pmMd1.includes(receiptId1), false, 'R-UP 回执仅归属 inbox-PM_Ops.md');
+  assert.ok(pmMd1.includes('### [PENDING] ' + pmNoticeId1 + ' |'), '决策#159：全槽空闲停机应向顶层 inbox-PM.md 落盘 P-UP 请示');
+  assert.equal(pmSess.messages.filter((m) => m.role === 'user').length, 1, '决策#159：全槽空闲停机应温和唤醒空闲顶层 PM 1 次');
   assert.equal(pmOpsSess.messages.filter((m) => m.role === 'user').length, 1, '应异步唤醒空闲中台 PM_Ops');
-  assert.ok(wokenPrompts[0].includes(receiptId1) && wokenPrompts[0].includes('FeiTuGameWorld/SimpleFileBrain/Agent_Inbox/board.md'));
+  assert.ok(wokenPrompts.some((p) => p.includes(receiptId1) && p.includes('FeiTuGameWorld/SimpleFileBrain/Agent_Inbox/board.md')));
+  assert.ok(wokenPrompts.some((p) => p.includes(pmNoticeId1) && p.includes('FeiTuGameWorld/SimpleFileBrain/Agent_Inbox/board.md')));
 
   // 验证重复写入同一 runId 幂等不重复追加
   const prevCount = (pmOpsMd1.match(new RegExp(receiptId1, 'g')) || []).length;
@@ -418,8 +422,9 @@ test('决策#32 子项目 auto-driver 停机自动向中台写原子回执并异
   assert.equal(wokenPrompts.length, prevWakeCount, 'PM_Ops 忙碌态不得强行打断或二次发送');
   assert.equal(pmOpsSess.status, 'running');
 
-  // 恢复 PM_Ops 空闲，验证场景 3：STOPPED_BY_HUMAN 不写向上回执、不唤醒 PM_Ops
+  // 恢复 PM_Ops 与 PM 空闲，验证场景 3：STOPPED_BY_HUMAN 不写向上回执、不唤醒 PM_Ops 与 PM
   pmOpsSess.status = 'idle';
+  pmSess.status = 'idle';
   const st3 = gwSlot.start({
     initiator: 'PM_Ops_FeiTuGameWorld',
     mode: 'day',

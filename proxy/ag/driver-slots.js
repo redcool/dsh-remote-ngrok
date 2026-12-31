@@ -46,6 +46,8 @@ function createDriverSlotsManager(ctx) {
   function buildUpwardWakePrompt(prj, receiptId, info) {
     const status = String((info && info.status) || 'GOAL_SATISFIED');
     const isAlert = status !== 'GOAL_SATISFIED';
+    const runId = String((info && info.runId) || 'unknown').trim() || 'unknown';
+    const pmNoticeId = 'P-UP-' + prj + '-' + runId;
     return [
       '【子项目自治槽位停机向上回传 · ' + prj + '（' + status + '）】',
       '- **回执编号**：`' + receiptId + '`（已原子写入 `SimpleFileBrain/Agent_Inbox/inbox-PM_Ops.md`）',
@@ -56,8 +58,205 @@ function createDriverSlotsManager(ctx) {
       '1. 查阅 `SimpleFileBrain/Agent_Inbox/inbox-PM_Ops.md` 中刚收到的 `' + receiptId + '` 结项回执及 `' + prj + '/SimpleFileBrain/Agent_Inbox/board.md`；',
       '2. 将 `' + prj + '` 最新版本号、commit 与里程碑状态同步更新至全局 `SimpleFileBrain/Agent_Inbox/board.md`；',
       '3. 检查子项目是否有待转中台的需求缺口需要统筹分单或上呈顶层 `PM`/人类；',
-      '4. 完成后将 `' + receiptId + '` 标为 `[DONE]` 并在 `SimpleFileBrain/Agent_Inbox/inbox-PM.md` 留一句轻量摘要（绝不直接强行唤醒顶层 `PM` 打扰人类对话）。',
+      '4. 完成后将 `' + receiptId + '` 标为 `[DONE]`；若发现待人类确认事项或跨项目阻断需求，应向 `SimpleFileBrain/Agent_Inbox/inbox-PM.md` 补写 `[PENDING] [P1]`；正常结项平台已自动落盘 `' + pmNoticeId + '` 通知顶层 `PM` 验收，避免重复刷屏。',
     ].filter(Boolean).join('\n');
+  }
+
+  function areAllStudioSlotsIdle(stoppedPrj) {
+    try {
+      const coreStatus = autoDriver && typeof autoDriver.getStatus === 'function' ? autoDriver.getStatus() : null;
+      const coreSt = String((coreStatus && coreStatus.state && coreStatus.state.status) || 'IDLE').toUpperCase();
+      if (coreSt === 'RUNNING') return false;
+      for (const [key, slot] of projectDriverSlots.entries()) {
+        if (stoppedPrj && key === stoppedPrj) continue;
+        const stObj = slot && typeof slot.getStatus === 'function' ? slot.getStatus() : null;
+        const st = String((stObj && stObj.state && stObj.state.status) || 'IDLE').toUpperCase();
+        if (st === 'RUNNING') return false;
+      }
+      const allSlots = listAllDriverSlots();
+      for (const slot of allSlots) {
+        const prjKey = String((slot && slot.project) || '').trim();
+        if (stoppedPrj && prjKey === stoppedPrj) continue;
+        const st = String((slot && slot.state && slot.state.status) || 'IDLE').toUpperCase();
+        if (st === 'RUNNING') return false;
+      }
+      return true;
+    } catch (err) {
+      log('[ag] areAllStudioSlotsIdle check error: ' + (err && err.message));
+      return false;
+    }
+  }
+
+  function buildSubprojectStopPmWakePrompt(prj, noticeId, info, triggerReasons) {
+    const status = String((info && info.status) || 'GOAL_SATISFIED').toUpperCase();
+    const isAlert = status !== 'GOAL_SATISFIED';
+    const counters = (info && info.counters) || {};
+    const round = Number(counters.round) || 0;
+    const totalDispatches = Number(counters.totalDispatches) || 0;
+    const triggerText = Array.isArray(triggerReasons) && triggerReasons.length > 0 ? triggerReasons.join(' + ') : status;
+    return [
+      '【子项目收官请示 · 自动上报顶层 PM】子项目 `' + prj + '` 自治槽位已' + (isAlert ? ('异常停机（' + status + '）') : '达成目标顺利收官（GOAL_SATISFIED）') + '：',
+      '- **请示编号**：`' + noticeId + '`（已原子写入 `SimpleFileBrain/Agent_Inbox/inbox-PM.md`）',
+      '- **来源项目**：`' + prj + '` · **runId**：`' + ((info && info.runId) || '') + '` · **轮次/派单**：`' + round + '/' + totalDispatches + '` · **触发条件**：' + triggerText,
+      '- **停机原因**：' + String((info && info.reason) || status).replace(/[\r\n]+/g, ' '),
+      (info && info.mission) ? ('- **本轮目标**：' + String(info.mission).replace(/[\r\n]+/g, ' ').slice(0, 200)) : '',
+      (info && info.pmSummary) ? ('- **项目执行 PM 总结**：' + String(info.pmSummary).replace(/[\r\n]+/g, ' ').slice(0, 360)) : '',
+      '- **项目看板**：`' + prj + '/SimpleFileBrain/Agent_Inbox/board.md`',
+      '',
+      '请你作为顶层 `PM` 审阅 `SimpleFileBrain/Agent_Inbox/inbox-PM.md` 中的 `' + noticeId + '` 及 `' + prj + '/SimpleFileBrain/Agent_Inbox/board.md`：',
+      isAlert
+        ? '1. 本轮为子项目异常停机告警，请优先核查停机原因并决定排查/止损或汇报人类拍板；'
+        : '1. 核对子项目本轮里程碑成果、推送状态与中台同步情况，并向人类汇报验收或批示下一阶段任务；',
+      '2. 处理完毕后请将 `' + noticeId + '` 标为 `[DONE]`（本自动上报遵循单 ID 幂等防刷屏，仅唤醒 1 次）。',
+    ].filter(Boolean).join('\n');
+  }
+
+  // 决策 #159：子项目槽位停机时幂等向顶层 PM 上报 P-UP-<prj>-<runId> 并温和唤醒空闲 PM（绝不打断 running 会话）
+  function notifyCorePmOnSubprojectStop(prj, info) {
+    if (!prj || !info) return { written: false, woken: false, skipped: 'core-or-empty' };
+    const st = String(info.status || '').toUpperCase();
+    if (!UPWARD_CALLBACK_STATUSES.has(st)) {
+      return { written: false, woken: false, skipped: 'non-callback-status:' + st };
+    }
+    const initiator = String(info.initiator || '').trim().toUpperCase();
+    const isPmInitiated = initiator === 'PM';
+    const isAbnormalStop = st !== 'GOAL_SATISFIED';
+    const allSlotsIdle = areAllStudioSlotsIdle(prj);
+    if (!isPmInitiated && !isAbnormalStop && !allSlotsIdle) {
+      return { written: false, woken: false, skipped: 'trigger-not-met' };
+    }
+    const coreInbox = getInboxDir();
+    if (!coreInbox) return { written: false, woken: false, skipped: 'no-core-inbox' };
+
+    const triggerReasons = [];
+    if (isPmInitiated) triggerReasons.push('initiator=PM');
+    if (isAbnormalStop) triggerReasons.push('异常停机:' + st);
+    if (allSlotsIdle) triggerReasons.push('全工作室所有槽位均已停机空闲');
+
+    const runId = String(info.runId || 'unknown').trim() || 'unknown';
+    const noticeId = 'P-UP-' + prj + '-' + runId;
+    const priority = st === 'GOAL_SATISFIED' ? 'P1' : 'P0';
+    const fromRole = String(info.reviewRoleId || ('PM_Ops_' + prj)).trim();
+    const counters = info.counters || {};
+    const round = Number(counters.round) || 0;
+    const totalDispatches = Number(counters.totalDispatches) || 0;
+    const stopTs = info.stoppedAt != null
+      ? info.stoppedAt
+      : (typeof opts.nowFn === 'function' ? opts.nowFn() : Date.now());
+    const nowStr = formatLocalTime(stopTs).slice(0, 16);
+    const titleTag = st === 'GOAL_SATISFIED' ? '子项目里程碑收官请示' : ('子项目异常停机告警 · ' + st);
+    const title = '[' + titleTag + '] ' + prj + ' 槽位停机（' + runId + '）';
+    const refText = '`' + prj + '/SimpleFileBrain/Agent_Inbox/board.md`, `' + prj + '/SimpleFileBrain/Agent_Inbox/auto-driver-state.json`';
+    const detailParts = [
+      '子项目 `' + prj + '` 自治槽位（`runId=' + runId + '`）已停机，状态=`' + st + '`',
+      '触发条件：' + triggerReasons.join(' + '),
+      '原因：' + String(info.reason || st).replace(/[\r\n]+/g, ' '),
+      '轮次/派单：' + round + '/' + totalDispatches,
+    ];
+    if (info.mission) detailParts.push('目标：' + String(info.mission).replace(/[\r\n]+/g, ' ').slice(0, 200));
+    if (info.pmSummary) detailParts.push('项目执行 PM 总结：' + String(info.pmSummary).replace(/[\r\n]+/g, ' ').slice(0, 320));
+    const block = [
+      '### [PENDING] ' + noticeId + ' | ' + title,
+      '- **from**: ' + fromRole,
+      '- **to**: PM',
+      '- **priority**: ' + priority,
+      '- **created**: ' + nowStr,
+      '- **ref**: ' + refText,
+      '- **detail**: ' + detailParts.join('；'),
+      '- **reply**: （待顶层 PM 审阅子项目成果/异常并批示下一阶段后标为 [DONE]）',
+    ].join('\n') + '\n';
+
+    const pmInboxFile = path.join(coreInbox, 'inbox-PM.md');
+    let written = false;
+    let alreadyExists = false;
+    try {
+      const updRes = atomicStore.atomicUpdateFileSync(pmInboxFile, (existing, exists) => {
+        const cur = exists && existing ? existing : '# 收件箱 — PM\n\n> 协议说明：见 `./README.md`\n';
+        const dupRe = new RegExp('^###\\s+\\[(?:PENDING|DISPATCHED|DONE|REJECTED)\\]\\s+' + noticeId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*\\|', 'm');
+        if (dupRe.test(cur)) {
+          alreadyExists = true;
+          return undefined;
+        }
+        const eol = cur.includes('\r\n') ? '\r\n' : '\n';
+        const normalizedBlock = eol === '\r\n' ? block.replace(/\n/g, '\r\n') : block;
+        const prefix = cur.length === 0 ? '' : (cur.endsWith(eol + eol) ? '' : (cur.endsWith(eol) ? eol : (eol + eol)));
+        return cur + prefix + normalizedBlock;
+      });
+      written = Boolean(updRes && updRes.written);
+      log('[ag] subproject PM report ' + (alreadyExists ? 'already exists (skipped)' : 'persisted') + ': ' + noticeId + ' -> ' + pmInboxFile);
+      if (written) {
+        flowLogger.appendEvent({
+          ts: stopTs,
+          scope: prj,
+          action: '上报',
+          project: prj,
+          summary: '子项目停机(' + st + ')上报顶层 PM：' + noticeId + '（' + round + '/' + totalDispatches + '）',
+        }).catch((err) => {
+          log('[ag] subproject PM report flowLogger error: ' + (err && err.message));
+        });
+      }
+    } catch (e) {
+      log('[ag] subproject PM report write failed [' + prj + ']: ' + (e && e.message));
+      return { written: false, woken: false, noticeId, error: e && e.message };
+    }
+
+    if (disableUpwardWake || disableCoreStopWake || alreadyExists) {
+      return { written, alreadyExists, woken: false, noticeId, triggerReasons };
+    }
+
+    if (!hasMappedRoleSession('PM')) {
+      log('[ag] subproject PM wake skipped: top-level PM role not mapped (report ' + noticeId + ' persisted)');
+      return { written, alreadyExists, woken: false, noticeId, triggerReasons, wakeSkipped: 'unmapped' };
+    }
+
+    const timer = setTimeout(() => {
+      upwardWakeTimers.delete(timer);
+      try {
+        const wakePrompt = buildSubprojectStopPmWakePrompt(prj, noticeId, info, triggerReasons);
+        const watcher = typeof getIdleInboxWatcher === 'function' ? getIdleInboxWatcher() : null;
+        if (watcher && typeof watcher.wakeRole === 'function') {
+          const wakeRes = watcher.wakeRole({
+            roleId: 'PM',
+            project: '',
+            ticketId: noticeId,
+            priority,
+            status: 'PENDING',
+            from: fromRole,
+            title,
+            inboxDisplayPath: 'SimpleFileBrain/Agent_Inbox/inbox-PM.md',
+            prompt: wakePrompt,
+            source: 'subproject-stop',
+            flowScope: prj,
+            flowAction: '唤醒',
+            flowSummary: '已异步温和唤醒空闲顶层 PM 验收子项目请示 ' + noticeId,
+          });
+          log('[ag] subproject PM wake result [' + noticeId + ']: ' + ((wakeRes && wakeRes.status) || 'unknown'));
+          return;
+        }
+        if (!hasMappedRoleSession('PM')) return;
+        const { targetSession } = resolveOrCreateRoleSession('PM');
+        if (!targetSession || targetSession.status === 'running') {
+          log('[ag] subproject PM wake skipped: top-level PM is busy (report ' + noticeId + ' persisted)');
+          return;
+        }
+        sendUserMessage(targetSession, wakePrompt);
+        flowLogger.appendEvent({
+          ts: typeof opts.nowFn === 'function' ? opts.nowFn() : Date.now(),
+          scope: prj,
+          action: '唤醒',
+          project: prj,
+          summary: '已异步温和唤醒空闲顶层 PM 验收子项目请示 ' + noticeId,
+        }).catch((err) => {
+          log('[ag] subproject PM wake flowLogger error: ' + (err && err.message));
+        });
+        log('[ag] subproject PM wake dispatched directly to idle top-level PM for ' + noticeId);
+      } catch (wakeErr) {
+        log('[ag] subproject PM wake non-fatal error [' + noticeId + ']: ' + (wakeErr && wakeErr.message));
+      }
+    }, upwardWakeDelayMs);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    upwardWakeTimers.add(timer);
+    return { written, alreadyExists, woken: true, noticeId, triggerReasons };
   }
 
   function handleSubprojectDriverStop(prj, info) {
@@ -130,13 +329,16 @@ function createDriverSlotsManager(ctx) {
       return { written: false, woken: false, error: e && e.message };
     }
 
+    // 决策 #159：同步执行子项目停机顶层 PM 幂等上报与温和唤醒（即使 PM_Ops 未映射或 R-UP 已存在也不漏报）
+    const pmReport = notifyCorePmOnSubprojectStop(prj, info);
+
     if (disableUpwardWake || alreadyExists) {
-      return { written, alreadyExists, woken: false, receiptId };
+      return { written, alreadyExists, woken: false, receiptId, pmReport };
     }
 
     if (!hasMappedRoleSession('PM_Ops')) {
       log('[ag] upward wake skipped: core PM_Ops role not mapped (receipt ' + receiptId + ' persisted)');
-      return { written, alreadyExists, woken: false, receiptId, wakeSkipped: 'unmapped' };
+      return { written, alreadyExists, woken: false, receiptId, wakeSkipped: 'unmapped', pmReport };
     }
 
     const timer = setTimeout(() => {
@@ -159,7 +361,9 @@ function createDriverSlotsManager(ctx) {
           action: '回传',
           project: prj,
           summary: '已异步唤醒空闲中台 PM_Ops 受理子项目结项回执 ' + receiptId,
-        }).catch(() => {});
+        }).catch((err) => {
+          log('[ag] upward wake flowLogger error: ' + (err && err.message));
+        });
         log('[ag] upward wake dispatched to idle core PM_Ops for ' + receiptId);
       } catch (wakeErr) {
         log('[ag] upward wake non-fatal error [' + receiptId + ']: ' + (wakeErr && wakeErr.message));
@@ -167,7 +371,7 @@ function createDriverSlotsManager(ctx) {
     }, upwardWakeDelayMs);
     if (timer && typeof timer.unref === 'function') timer.unref();
     upwardWakeTimers.add(timer);
-    return { written, alreadyExists, woken: true, receiptId };
+    return { written, alreadyExists, woken: true, receiptId, pmReport };
   }
 
   function buildCoreStopWakePrompt(receiptId, info) {
@@ -808,6 +1012,8 @@ function createDriverSlotsManager(ctx) {
     autoDriver,
     subprojectCmdTimer,
     buildUpwardWakePrompt,
+    buildSubprojectStopPmWakePrompt,
+    notifyCorePmOnSubprojectStop,
     handleSubprojectDriverStop,
     buildCoreStopWakePrompt,
     handleCoreDriverStop,
