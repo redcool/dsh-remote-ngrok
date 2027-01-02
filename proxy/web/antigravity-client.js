@@ -46,6 +46,9 @@
       scopeId: '',
       scopeLabel: '',
       loadedWorkspaceKey: '',
+      loadingWorkspaceKey: '',
+      treeLoading: false,
+      loadSeq: 0,
       roots: [],
       rootIndex: 0,
       showHidden: false,
@@ -4375,21 +4378,23 @@
     if (!elFilesMask || elFilesMask.className.indexOf('open') < 0) return;
     var nextWsKey = resolveActiveSessionWorkspaceKey();
     var curWsKey = state.files.loadedWorkspaceKey || '';
-    // 同工作区切换会话：保持文件区原状（不刷新目录树、不关闭当前正在阅读/朗读的文件）
-    if (curWsKey && nextWsKey && curWsKey === nextWsKey) {
+    var hasRootTreeLoaded = Array.isArray(state.files.cache['']);
+    var isSameWsInFlight = Boolean(state.files.treeLoading && state.files.loadingWorkspaceKey && nextWsKey && state.files.loadingWorkspaceKey === nextWsKey);
+    // 同工作区切换会话（或同工作区目录树正在加载中）：保持文件区原状，绝不重复重置导致清空正在加载的目录树
+    if (isSameWsInFlight || (curWsKey && nextWsKey && curWsKey === nextWsKey && hasRootTreeLoaded)) {
       if (state.files.scopeType === 'session' && state.activeId) {
         state.files.scopeId = state.activeId;
       }
       return;
     }
-    // 切换到不同工作区的会话：自动刷新文件区到新工作区
+    // 切换到不同工作区的会话（或同工作区但根目录树尚未加载）：自动刷新文件区
     if (state.activeId) {
       state.files.scopeType = 'session';
       state.files.scopeId = state.activeId;
       state.files.scopeLabel = '';
       if (elFilesModalTitle) elFilesModalTitle.textContent = '📁 工作区文件';
     }
-    initFilesPanel(true);
+    initFilesPanel(Boolean(curWsKey && nextWsKey && curWsKey !== nextWsKey));
   }
 
   function openFilesModal(open, fromPopstate) {
@@ -4399,12 +4404,16 @@
       if (state.activeId) {
         var nextWsKey = resolveActiveSessionWorkspaceKey();
         var curWsKey = state.files.loadedWorkspaceKey || '';
+        var hasRootTreeLoaded = Array.isArray(state.files.cache['']);
+        var isSameWsInFlight = Boolean(state.files.treeLoading && state.files.loadingWorkspaceKey && nextWsKey && state.files.loadingWorkspaceKey === nextWsKey);
         state.files.scopeType = 'session';
         state.files.scopeId = state.activeId;
         state.files.scopeLabel = '';
         if (elFilesModalTitle) elFilesModalTitle.textContent = '📁 工作区文件';
-        if (curWsKey && nextWsKey) {
-          if (curWsKey === nextWsKey && state.files.roots && state.files.roots.length > 0) {
+        if (isSameWsInFlight) {
+          skipReloadSameWs = true;
+        } else if (curWsKey && nextWsKey) {
+          if (curWsKey === nextWsKey && state.files.roots && state.files.roots.length > 0 && hasRootTreeLoaded) {
             skipReloadSameWs = true;
           } else if (curWsKey !== nextWsKey) {
             needResetFiles = true;
@@ -4439,7 +4448,13 @@
     var isReading = elFileEditorView && elFileEditorView.className.indexOf('open') >= 0;
     elFilesMask.className = open ? ('modal-mask files-dock open' + (isReading ? ' reading-file' : '')) : 'modal-mask files-dock';
     updatePanelButtons();
-    if (open && !skipReloadSameWs) initFilesPanel(needResetFiles);
+    if (open) {
+      if (!skipReloadSameWs) {
+        initFilesPanel(needResetFiles);
+      } else if (Array.isArray(state.files.cache[''])) {
+        renderFileTree();
+      }
+    }
   }
 
   function openWorkspaceFilesModal(wsId, wsName) {
@@ -4488,6 +4503,10 @@
     ensureFilesGitUi();
     var base = getFilesApiBase();
     if (!base) return;
+    var seq = (state.files.loadSeq || 0) + 1;
+    state.files.loadSeq = seq;
+    state.files.treeLoading = true;
+    state.files.loadingWorkspaceKey = resolveActiveSessionWorkspaceKey();
     if (resetRoot) {
       state.files.rootIndex = 0;
       state.files.expanded = {};
@@ -4499,8 +4518,15 @@
       fileGitState.activeDiff = null;
       showFileTreeView();
     }
+    if (!Array.isArray(state.files.cache['']) && elFileTreeView) {
+      elFileTreeView.innerHTML = '<div class="item-sub" style="padding:14px;text-align:center">正在加载目录…</div>';
+    }
     api('GET', base + '/roots').then(function(d) {
+      if (seq !== state.files.loadSeq) return;
       state.files.roots = d.roots || [];
+      if (state.files.rootIndex < 0 || state.files.rootIndex >= state.files.roots.length) {
+        state.files.rootIndex = 0;
+      }
       var root0Path = (state.files.roots[0] && state.files.roots[0].path) ? state.files.roots[0].path : '';
       var fallbackKey = resolveActiveSessionWorkspaceKey();
       state.files.loadedWorkspaceKey = normalizeFilesWorkspaceKey(root0Path) || fallbackKey;
@@ -4511,23 +4537,47 @@
       }
       elFilesRootSel.innerHTML = html;
       elFilesRootSel.value = String(state.files.rootIndex || 0);
-      loadTreeDir('');
+      loadTreeDir('', seq);
       loadWorkspaceGitChanges(true);
     }).catch(function(err) {
+      if (seq !== state.files.loadSeq) return;
+      state.files.treeLoading = false;
+      state.files.loadingWorkspaceKey = '';
       elFileTreeView.innerHTML = '<div class="item-sub" style="padding:12px">读取目录失败：' + escHtml(err.message) + '</div>';
     });
   }
 
-  function loadTreeDir(relPath) {
+  function loadTreeDir(relPath, expectedSeq) {
     var base = getFilesApiBase();
     if (!base) return Promise.resolve();
+    var targetPath = relPath || '';
+    var mySeq = expectedSeq || state.files.loadSeq || 0;
+    if (targetPath === '') {
+      state.files.treeLoading = true;
+      if (!Array.isArray(state.files.cache['']) && elFileTreeView) {
+        elFileTreeView.innerHTML = '<div class="item-sub" style="padding:14px;text-align:center">正在加载目录…</div>';
+      }
+    }
     var q = '?root=' + encodeURIComponent(state.files.rootIndex) +
-      '&path=' + encodeURIComponent(relPath || '') +
+      '&path=' + encodeURIComponent(targetPath) +
       '&showHidden=' + (state.files.showHidden ? '1' : '0');
     return api('GET', base + '/tree' + q).then(function(d) {
-      state.files.cache[relPath || ''] = d.entries || [];
+      if (mySeq && mySeq !== state.files.loadSeq) return;
+      if (targetPath === '') {
+        state.files.treeLoading = false;
+        state.files.loadingWorkspaceKey = '';
+      }
+      state.files.cache[targetPath] = (d && Array.isArray(d.entries)) ? d.entries : [];
       renderFileTree();
     }).catch(function(err) {
+      if (mySeq && mySeq !== state.files.loadSeq) return;
+      if (targetPath === '') {
+        state.files.treeLoading = false;
+        state.files.loadingWorkspaceKey = '';
+        if (!Array.isArray(state.files.cache['']) && elFileTreeView) {
+          elFileTreeView.innerHTML = '<div class="item-sub" style="padding:12px">读取目录失败：' + escHtml(err.message) + '</div>';
+        }
+      }
       showToast('展开目录失败：' + err.message, 3000);
     });
   }
@@ -4584,6 +4634,12 @@
   }
 
   function renderFileTree() {
+    if (!Array.isArray(state.files.cache[''])) {
+      if (state.files.treeLoading && elFileTreeView) {
+        elFileTreeView.innerHTML = '<div class="item-sub" style="padding:14px;text-align:center">正在加载目录…</div>';
+      }
+      return;
+    }
     var html = renderTreeBranch('', 0);
     elFileTreeView.innerHTML = html || '<div class="item-sub" style="padding:14px;text-align:center">空目录</div>';
   }
@@ -6044,7 +6100,11 @@
       elFilesMask.className = 'modal-mask files-dock open';
       updatePanelButtons();
       state.files.openedFrom = 'chat';
-      state.files.rootIndex = best.rootIndex;
+      if (state.files.rootIndex !== best.rootIndex) {
+        state.files.rootIndex = best.rootIndex;
+        state.files.expanded = {};
+        state.files.cache = {};
+      }
       if (elFilesRootSel) elFilesRootSel.value = String(best.rootIndex);
       openWorkspaceFile(best.relPath, lineNum || 0);
     }

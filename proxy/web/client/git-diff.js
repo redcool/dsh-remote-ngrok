@@ -384,7 +384,7 @@
         elFilesGitCntPill.style.display = cnt > 0 ? 'inline-flex' : 'none';
       }
       if (fileGitState.mode === 'git') renderGitChangesView();
-      else renderFileTree();
+      else if (Array.isArray(state.files.cache[''])) renderFileTree();
       if (state.files.currentFile) updateFilePreviewGitControls();
     }).catch(function(err) {
       fileGitState.loading = false;

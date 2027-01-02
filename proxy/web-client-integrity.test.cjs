@@ -338,3 +338,56 @@ test('Account modal renders cleanly with signed-in groups & Codex quota (regress
   assert.ok(els.acctQuotaGroups.innerHTML.includes('Gemini'), 'AGY quota group should render');
   assert.ok(els.acctQuotaGroups.innerHTML.includes('OpenAI Codex'), 'Codex quota group should render');
 });
+
+test('File manager first-open guard: git-status completion before root tree load never renders fake 空目录 & skipReloadSameWs requires cached root tree', async () => {
+  // 1. Live VM test on git-diff.js: when /git-status resolves before /tree populates state.files.cache[""],
+  //    renderFileTree MUST NOT be invoked (preventing premature "空目录").
+  let renderTreeCalls = 0;
+  const fakeTreeEl = { id: 'fileTreeView', style: {}, parentNode: { insertBefore() {} } };
+  const fakeMask = { querySelector() { return null; } };
+  const doc = {
+    getElementById() { return null; },
+    createElement() { return { className: '', id: '', style: {}, innerHTML: '', addEventListener() {} }; },
+  };
+  const win = { document: doc };
+  const ctx = vm.createContext({ window: win, document: doc, Array, Object, String, Number, Boolean, Math, Date, RegExp, encodeURIComponent, Promise });
+  vm.runInContext(fs.readFileSync(path.join(CLIENT_DIR, 'git-diff.js'), 'utf8'), ctx);
+
+  const state = { files: { rootIndex: 0, cache: {}, currentFile: null, editMode: false, diffMode: false } };
+  const gitCtrl = win.AgGitDiff.create({
+    state,
+    api: () => Promise.resolve({ totalChanged: 1, repos: [{ repoName: 'repo', branch: 'master', files: [{ status: 'M', relPath: 'a.js', fullRelPath: 'a.js' }] }] }),
+    escHtml: s => String(s || ''),
+    showToast() {},
+    autoResize() {},
+    updateComposerButtons() {},
+    getFilesApiBase: () => '/ag/api/sessions/s1/files',
+    openFilesModal() {},
+    openWorkspaceFile() {},
+    renderCurrentFile() {},
+    renderFileTree() { renderTreeCalls++; },
+    saveFileScrollPos() {},
+    elFilesMask: fakeMask,
+    elFileTreeView: fakeTreeEl,
+    elFileEditorView: { className: 'file-pane' },
+    elFileCurPath: null,
+    elBtnFileMdToggle: null,
+    elInput: { value: '', focus() {} },
+  });
+
+  gitCtrl.loadWorkspaceGitChanges(true);
+  await new Promise(r => setImmediate(r));
+  assert.equal(renderTreeCalls, 0, 'git-status finishing before tree load must NOT trigger renderFileTree()');
+
+  // Once root tree cache is populated, git-status refresh SHOULD re-render tree badges
+  state.files.cache[''] = [{ name: 'a.js', relPath: 'a.js', isDir: false, size: 12 }];
+  gitCtrl.loadWorkspaceGitChanges(true);
+  await new Promise(r => setImmediate(r));
+  assert.equal(renderTreeCalls, 1, 'git-status finishing after tree load should refresh tree badges');
+
+  // 2. Verify antigravity-client.js guards skipReloadSameWs, in-flight race, and renderFileTree loading state
+  const clientSrc = fs.readFileSync(path.join(WEB_DIR, 'antigravity-client.js'), 'utf8');
+  assert.ok(clientSrc.includes("Array.isArray(state.files.cache[''])"), 'must check root cache array before skipping reload or rendering 空目录');
+  assert.ok(clientSrc.includes('正在加载目录…'), 'must render loading state while fetching root tree');
+  assert.ok(clientSrc.includes('isSameWsInFlight'), 'must guard in-flight workspace tree load against duplicate reset');
+});
